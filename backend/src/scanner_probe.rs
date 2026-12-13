@@ -15,6 +15,8 @@ pub struct StreamingRootScanner {
     root: PathBuf,
     dir_queue: VecDeque<PathBuf>,
     pending_groups: VecDeque<Vec<PathBuf>>,
+    pub(crate) snapshot: crate::scan_cache::Snapshot,
+    pub(crate) incomplete: bool,
 }
 
 impl StreamingRootScanner {
@@ -24,8 +26,11 @@ impl StreamingRootScanner {
         }
         let mut dir_queue = VecDeque::new();
         dir_queue.push_back(root.clone());
-        Ok(Self { root, dir_queue, pending_groups: VecDeque::new() })
+        let snapshot = crate::scan_cache::Snapshot::new(&root)?;
+        Ok(Self { root, dir_queue, pending_groups: VecDeque::new(), snapshot, incomplete:false })
     }
+
+    pub(crate) fn check_online(&self) -> Result<()> { self.snapshot.check_online(&self.root) }
 
     pub fn is_done(&self) -> bool {
         self.dir_queue.is_empty() && self.pending_groups.is_empty()
@@ -44,6 +49,8 @@ impl StreamingRootScanner {
                 for path in group {
                     if let Some(item) = scan_single_file(&self.root, path) {
                         batch.push(item);
+                    } else {
+                        self.incomplete = true;
                     }
                 }
                 continue;
@@ -56,15 +63,21 @@ impl StreamingRootScanner {
     }
 
     fn enqueue_directory(&mut self, dir: &Path) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        match self.snapshot.visit(&self.root,dir) {
+            Ok(true) => (),
+            Ok(false) => return,
+            Err(_) => { self.incomplete = true; return; }
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { self.incomplete = true; return };
         let mut subdirs = Vec::new();
         let mut groups = BTreeMap::<String, Vec<PathBuf>>::new();
-        for entry in entries.filter_map(Result::ok) {
+        for entry in entries {
+            let Ok(entry) = entry else { self.incomplete = true; continue };
             let name = entry.file_name();
             if name.to_str().is_some_and(should_skip_name) {
                 continue;
             }
-            let Ok(ft) = entry.file_type() else { continue };
+            let Ok(ft) = entry.file_type() else { self.incomplete = true; continue };
             if ft.is_symlink() {
                 continue;
             }

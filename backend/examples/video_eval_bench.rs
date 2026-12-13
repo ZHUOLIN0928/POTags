@@ -1,16 +1,20 @@
 use anyhow::Result;
+#[cfg(target_os = "macos")]
 use potags_core::{
     model_lifecycle::{force_unload_all_models, unload_idle_models},
     models::*,
     siglip2, video_analysis, Engine,
 };
+#[cfg(target_os = "macos")]
 use rusqlite::Connection;
+#[cfg(target_os = "macos")]
 use std::{
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "macos")]
 fn current_rss_mb() -> f64 {
     let pid = std::process::id().to_string();
     std::process::Command::new("ps")
@@ -23,6 +27,12 @@ fn current_rss_mb() -> f64 {
         .unwrap_or(0.0)
 }
 
+#[cfg(not(target_os = "macos"))]
+fn main() -> Result<()> {
+    anyhow::bail!("video_eval_bench requires the macOS media and inference frameworks")
+}
+
+#[cfg(target_os = "macos")]
 fn main() -> Result<()> {
     let src_dir = Path::new("/Volumes/ZHUOLIN/Project/POTags/POTags-v2/test-media/from-ext-downloads");
     // 精选 5 段不同来源与体积的真实视频（短片 2.3MB / 5.3MB / 22MB / DJI 航拍 68MB / iPhone 长视频 216MB）

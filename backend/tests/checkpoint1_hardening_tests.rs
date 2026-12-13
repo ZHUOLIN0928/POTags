@@ -472,7 +472,7 @@ fn scheduler_completes_mixed_stub_video_vault_and_cross_column_fts_works() {
         .unwrap();
     assert_eq!(hit["total_matched"], 1);
 
-    // Run scheduler ticks -> all jobs MUST complete cleanly without infinite thumbnail retry!
+    // All runnable jobs must complete cleanly without infinite thumbnail retries.
     for _ in 0..5 {
         engine.run_scheduler_once().unwrap();
     }
@@ -481,7 +481,20 @@ fn scheduler_completes_mixed_stub_video_vault_and_cross_column_fts_works() {
             library_id: lib.clone(),
         })
         .unwrap();
-    for job in jobs["jobs"].as_array().unwrap() {
+    let jobs = jobs["jobs"].as_array().unwrap();
+    for kind in ["blake3_hash", "thumbnail_gen", "ocr_extract", "ai_provenance"] {
+        assert!(jobs.iter().any(|job| job["job_type"] == kind), "missing {kind}");
+    }
+    for job in jobs {
+        // Without the Apple analysis worker, there are no capability records.
+        // jobs.status must not report the scheduler's bookkeeping as real OCR.
+        #[cfg(not(target_os = "macos"))]
+        if matches!(job["job_type"].as_str(), Some("ocr_extract" | "ai_provenance")) {
+            assert_eq!(job["status"], "queued");
+            assert_eq!(job["processed_items"], 0);
+            assert_eq!(job["total_items"], 2);
+            continue;
+        }
         assert_eq!(
             job["status"], "completed",
             "job {} must finish cleanly, got {}",

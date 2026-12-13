@@ -2,13 +2,13 @@ use crate::{
     db::Database,
     engine::{uuid, Engine},
     query_ops::ensure_library,
-    scanner,
+    scan_cache::{root_key, Snapshot}, scan_index, scanner,
     vault_ops::req_str,
 };
 use anyhow::{anyhow, ensure, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::Path};
+use std::path::Path;
 
 impl Engine {
     /// 列出当前 `.sqlite` 数据库文件内包含的全部资源库及默认主库 ID（支撑 Obsidian 式多库切换与打开已有库目录）。
@@ -100,6 +100,7 @@ impl Engine {
             .is_some();
         ensure!(exists, "ASSET_NOT_FOUND");
 
+        scan_index::transfer_on_detach(&tx,root_id)?;
         let affected_assets: Vec<String> = {
             let mut stmt = tx.prepare("SELECT DISTINCT asset_id FROM file_instances WHERE watch_root_id = ?1")?;
             let rows = stmt
@@ -180,7 +181,7 @@ impl Engine {
                 }
                 continue;
             }
-            let (added, missing, recovered) = self.rescan_single_root(lib_id, &root_id, Path::new(&abs_path))?;
+            let (added, missing, recovered) = self.rescan_single_root(lib_id, &root_id, Path::new(&abs_path),false)?;
             total_added += added;
             total_missing += missing;
             total_recovered += recovered;
@@ -195,14 +196,14 @@ impl Engine {
 
     /// 检测所有监听目录在磁盘上的真实上下线状态（外置盘热插拔感知），返回状态变更的目录数。
     pub fn sync_watch_roots_online_state(&self, library_id: Option<&str>) -> Result<usize> {
-        let roots: Vec<(String, String, i64)> = {
+        let roots: Vec<(String, String, i64, Option<String>)> = {
             let db = self.db.lock().unwrap();
             let mut stmt = if library_id.is_some() {
-                db.conn.prepare("SELECT root_id, abs_path, is_online FROM watch_roots WHERE library_id = ?1")?
+                db.conn.prepare("SELECT r.root_id, r.abs_path, r.is_online, s.identity FROM watch_roots r LEFT JOIN scan_roots s USING(root_id) WHERE r.library_id = ?1")?
             } else {
-                db.conn.prepare("SELECT root_id, abs_path, is_online FROM watch_roots")?
+                db.conn.prepare("SELECT r.root_id, r.abs_path, r.is_online, s.identity FROM watch_roots r LEFT JOIN scan_roots s USING(root_id)")?
             };
-            let map_row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?));
+            let map_row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<String>>(3)?));
             if let Some(lid) = library_id {
                 stmt.query_map([lid], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?
             } else {
@@ -213,8 +214,9 @@ impl Engine {
         // 磁盘目录探测放在锁外，防止休眠外置盘阻塞全局 SQLite 互斥锁
         let updates: Vec<(String, i64)> = roots
             .into_iter()
-            .filter_map(|(root_id, abs_path, was_online)| {
-                let now_online = i64::from(Path::new(&abs_path).is_dir());
+            .filter_map(|(root_id, abs_path, was_online, binding)| {
+                let now_online = i64::from(root_key(Path::new(&abs_path))
+                    .is_some_and(|key| binding.as_ref().is_none_or(|old| *old == key)));
                 (now_online != was_online).then_some((root_id, now_online))
             })
             .collect();
@@ -226,6 +228,7 @@ impl Engine {
         let now = Database::now();
         let db = self.db.lock().unwrap();
         for (root_id, now_online) in updates {
+            db.conn.execute("DELETE FROM scan_events WHERE root_id=?1", [&root_id])?;
             if now_online == 1 {
                 db.conn.execute(
                     "UPDATE watch_roots SET is_online = 1, last_seen_at = ?1 WHERE root_id = ?2",
@@ -258,94 +261,73 @@ impl Engine {
             rows
         };
         for (lib_id, root_id, abs_path) in auto_roots {
-            if let Ok((added, missing, recovered)) = self.rescan_single_root(&lib_id, &root_id, Path::new(&abs_path)) {
+            if let Ok((added, missing, recovered)) = self.rescan_single_root(&lib_id, &root_id, Path::new(&abs_path),true) {
                 events += added + missing + recovered;
             }
         }
         Ok(events)
     }
 
-    fn rescan_single_root(&self, library_id: &str, root_id: &str, root_path: &Path) -> Result<(usize, usize, usize)> {
+    fn rescan_single_root(&self, library_id: &str, root_id: &str, root_path: &Path, automatic: bool) -> Result<(usize, usize, usize)> {
         let Some(_scan_guard) = self.try_begin_root_scan(root_id) else {
             return Ok((0, 0, 0));
         };
-        let existing: HashMap<String, (String, String, bool, i64, i64)> = {
-            let db = self.db.lock().unwrap();
-            let mut stmt = db.conn.prepare(
-                "SELECT f.rel_path, f.file_id, f.hash_state, a.vault_state != 'none', f.byte_size, f.mtime_ns
-                 FROM file_instances f
-                 JOIN logical_assets a ON a.asset_id = f.asset_id
-                 WHERE f.watch_root_id = ?1",
-            )?;
-            let rows = stmt
-                .query_map([root_id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))))?
-                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-            rows
-        };
-        let known_meta: HashMap<String, (i64, i64)> = existing
-            .iter()
-            .map(|(rel, (_, _, _, sz, mt))| (rel.clone(), (*sz, *mt)))
-            .collect();
-        let (changed_files, scanned_rels) = scanner::scan_root_incremental(root_path, &known_meta)?;
-        let new_files: Vec<scanner::ScannedFile> = changed_files
-            .into_iter()
-            .filter(|f| !existing.contains_key(&f.rel_path))
-            .collect();
-
+        let mut snapshot = Snapshot::new(root_path)?;
+        if automatic && snapshot.unchanged(self, root_path, root_id)? {
+            return Ok((0, 0, 0));
+        }
+        let existing = scan_index::existing(&self.db.lock().unwrap().conn, root_id)?;
+        let (mut files, seen) = scanner::scan_selected(root_path, &mut snapshot, |rel,size,time,key| {
+            existing.get(rel).is_some_and(|old| old.unchanged(size,time,key))
+        })?;
         let mut db = self.db.lock().unwrap();
-        let tx = db.tx()?;
+        let tx = db.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A detach/remap while filesystem work was in progress invalidates the result.
+        let alive:bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM watch_roots r LEFT JOIN scan_roots s USING(root_id)
+             WHERE r.library_id=?1 AND r.root_id=?2 AND r.abs_path=?3 AND r.is_online=1
+               AND (s.identity IS NULL OR s.identity=?4))",
+            params![library_id, root_id, root_path.to_string_lossy(),snapshot.key], |r| r.get(0)
+        )?;
+        ensure!(alive, "ROOT_OFFLINE");
         let now = Database::now();
-        let added = if new_files.is_empty() {
-            0
-        } else {
-            let n = scanner::insert_scanned(&tx, library_id, root_id, &new_files)?;
-            if n > 0 {
-                for (jtype, title) in [
-                    ("blake3_hash", "计算内容指纹与精确去重"),
-                    ("thumbnail_gen", "生成离线高清缩略图"),
-                    ("ocr_extract", "识别图片与视频内文字 (OCR)"),
-                    ("ai_provenance", "识别 AI 来源、物体与人脸"),
-                    ("semantic_embed", "提取语义检索向量与自动标签"),
-                ] {
-                    let updated = tx.execute(
-                        "UPDATE background_jobs
-                         SET total_items = total_items + ?1,
-                             status = CASE WHEN status = 'completed' THEN 'queued' ELSE status END,
-                             updated_at = ?2
-                         WHERE job_id = (
-                             SELECT job_id FROM background_jobs
-                             WHERE library_id = ?3 AND job_type = ?4
-                             ORDER BY created_at DESC LIMIT 1
-                         )",
-                        params![n as i64, now, library_id, jtype],
+        let (marked_missing,recovered,modified) = scan_index::reconcile(
+            &tx,library_id,root_id,&existing,&seen,&files
+        )?;
+        files.retain(|f| !existing.contains_key(&f.rel_path));
+        let added = scanner::insert_scanned(&tx, library_id, root_id, &files)?;
+        let n = added + modified;
+        if n > 0 {
+            for (jtype, title) in [
+                ("blake3_hash", "计算内容指纹与精确去重"),
+                ("thumbnail_gen", "生成离线高清缩略图"),
+                ("ocr_extract", "识别图片与视频内文字 (OCR)"),
+                ("ai_provenance", "识别 AI 来源、物体与人脸"),
+                ("semantic_embed", "提取语义检索向量与自动标签"),
+            ] {
+                let updated = tx.execute(
+                    "UPDATE background_jobs
+                     SET total_items = total_items + ?1,
+                         status = CASE WHEN status = 'completed' THEN 'queued' ELSE status END,
+                         updated_at = ?2
+                     WHERE job_id = (
+                         SELECT job_id FROM background_jobs
+                         WHERE library_id = ?3 AND job_type = ?4
+                         ORDER BY created_at DESC LIMIT 1
+                     )",
+                    params![n as i64, now, library_id, jtype],
+                )?;
+                if updated == 0 {
+                    tx.execute(
+                        "INSERT INTO background_jobs(job_id, library_id, job_type, title, status, schedule_policy, total_items, processed_items, failed_items, created_at, updated_at)
+                         VALUES(?1, ?2, ?3, ?4, 'queued', 'idle_only', ?5, 0, 0, ?6, ?6)",
+                        params![format!("job-{}", uuid()), library_id, jtype, title, n as i64, now],
                     )?;
-                    if updated == 0 {
-                        tx.execute(
-                            "INSERT INTO background_jobs(job_id, library_id, job_type, title, status, schedule_policy, total_items, processed_items, failed_items, created_at, updated_at)
-                             VALUES(?1, ?2, ?3, ?4, 'queued', 'idle_only', ?5, 0, 0, ?6, ?6)",
-                            params![format!("job-{}", uuid()), library_id, jtype, title, n as i64, now],
-                        )?;
-                    }
                 }
             }
-            n
-        };
-
-        let mut marked_missing = 0usize;
-        let mut recovered = 0usize;
-        for (rel, (file_id, hash_state, is_vaulted, _, _)) in existing {
-            if is_vaulted {
-                continue;
-            }
-            if !scanned_rels.contains(&rel) && hash_state != "missing" {
-                tx.execute("UPDATE file_instances SET hash_state = 'missing' WHERE file_id = ?1", [&file_id])?;
-                marked_missing += 1;
-            } else if scanned_rels.contains(&rel) && hash_state == "missing" {
-                tx.execute("UPDATE file_instances SET hash_state = 'pending' WHERE file_id = ?1", [&file_id])?;
-                recovered += 1;
-            }
         }
-        tx.execute("UPDATE watch_roots SET last_seen_at = ?1 WHERE root_id = ?2", params![now, root_id])?;
+        snapshot.save(&tx,library_id,root_id)?;
+        tx.execute("UPDATE watch_roots SET last_seen_at=?1, last_scanned_at=?1 WHERE root_id=?2", params![now, root_id])?;
         tx.commit()?;
         Ok((added, marked_missing, recovered))
     }

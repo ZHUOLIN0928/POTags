@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-type RootEntry = (String, String, String, i64);
+type RootEntry = (String, String, String, Option<String>);
+type PhysicalAlias = (usize, String, String);
 type RemapIndex = HashMap<(u8, String), Vec<usize>>;
 
 impl Engine {
@@ -110,7 +111,7 @@ impl Engine {
         let assets = json_maps(&pkg, "logical_assets")?;
         let mut files_by = group_by_asset(json_maps(&pkg, "file_instances")?);
         let mut sigs_by = group_by_asset(json_maps(&pkg, "asset_signals").unwrap_or_default());
-        let (roots, cands, index) = scan_remap_targets(&p.target_root_paths)?;
+        let (roots, cands, index, aliases) = scan_remap_targets(&p.target_root_paths)?;
         let mut claimed = vec![false; cands.len()];
         let now = Database::now();
         let mut db = self.db.lock().unwrap();
@@ -131,13 +132,20 @@ impl Engine {
                 now
             ],
         )?;
-        for (rid, name, abs_path, online) in &roots {
+        for (rid, name, abs_path, key) in &roots {
             tx.execute(
                 "INSERT INTO watch_roots(root_id, library_id, display_name, abs_path, is_online, auto_ingest_new, last_scanned_at, last_seen_at, created_at)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?5, ?6, ?6, ?6)",
-                params![rid, library_id, name, abs_path, online, now],
+                params![rid, library_id, name, abs_path, key.is_some(), now],
             )?;
+            if let Some(identity) = key {
+                tx.execute(
+                    "INSERT INTO scan_roots(root_id,library_id,identity) VALUES(?1,?2,?3)",
+                    params![rid, library_id, identity],
+                )?;
+            }
         }
+        let mut local_files = Vec::new();
         let (mut remapped, mut missing) = (0i64, 0i64);
         let (mut id_map, mut used_assets, mut used_sigs) =
             (HashMap::new(), HashSet::new(), HashSet::new());
@@ -193,6 +201,7 @@ impl Engine {
                 if let Some(idx) = hit {
                     remapped += 1;
                     let (ridx, ref sf) = cands[idx];
+                    local_files.push((sf.identity.clone(), str_val(&file, "file_id").to_string()));
                     let hs = match str_val(&file, "hash_state") {
                         "" | "missing" => "pending",
                         s => s,
@@ -214,6 +223,14 @@ impl Engine {
         }
         insert_rows(&tx, "logical_assets", asset_rows, None)?;
         insert_rows(&tx, "file_instances", file_rows, None)?;
+        // Package metadata is portable. Device/inode ownership is not: derive
+        // it exclusively from this machine's successfully remapped files.
+        for (identity, file_id) in local_files {
+            tx.prepare_cached(
+                "INSERT INTO scan_files(library_id,identity,file_id)
+                 SELECT ?1,?2,file_id FROM file_instances WHERE file_id=?3"
+            )?.execute(params![library_id,identity,file_id])?;
+        }
         insert_rows(&tx, "asset_signals", sig_rows, None)?;
         restore_albums(
             &tx,
@@ -235,6 +252,9 @@ impl Engine {
         for (ridx, list) in by_root {
             scanner::insert_scanned(&tx, &library_id, &roots[ridx].0, &list)?;
         }
+        for (ridx, key, rel) in aliases {
+            crate::scan_index::alias(&tx, &library_id, &key, &roots[ridx].0, &rel)?;
+        }
         tx.commit()?;
         Ok(json!({
             "library_id": library_id,
@@ -247,22 +267,28 @@ impl Engine {
 
 fn scan_remap_targets(
     paths: &[String],
-) -> Result<(Vec<RootEntry>, Vec<(usize, ScannedFile)>, RemapIndex)> {
-    for abs_path in paths {
-        if !Path::new(abs_path).is_dir() {
-            return Err(anyhow!("ROOT_OFFLINE"));
-        }
-    }
+) -> Result<(Vec<RootEntry>, Vec<(usize, ScannedFile)>, RemapIndex, Vec<PhysicalAlias>)> {
     let (mut roots, mut cands, mut index) = (Vec::new(), Vec::new(), RemapIndex::new());
-    for abs_path in paths {
+    let mut aliases = Vec::new();
+    let mut root_keys = HashSet::new();
+    let mut file_keys = HashSet::new();
+    for path in paths {
+        let dir = Path::new(path).canonicalize().map_err(|_| anyhow!("ROOT_OFFLINE"))?;
+        let key = crate::scan_cache::root_key(&dir).ok_or_else(|| anyhow!("ROOT_OFFLINE"))?;
+        if !root_keys.insert(key.clone()) { continue; }
+        let abs_path = dir.to_str().ok_or_else(|| anyhow!("ROOT_OFFLINE"))?;
         let ridx = roots.len();
         roots.push((
             format!("root-{}", uuid()),
             path_name(abs_path).into(),
-            abs_path.clone(),
-            1,
+            abs_path.to_string(),
+            Some(key),
         ));
-        for file in scanner::scan_root(Path::new(abs_path))? {
+        for file in scanner::scan_root(&dir)? {
+            if !file_keys.insert(file.identity.clone()) {
+                aliases.push((ridx, file.identity, file.rel_path));
+                continue;
+            }
             let pos = cands.len();
             for key in remap_keys(&file.rel_path, file.byte_size, &file.quick_hash) {
                 index.entry(key).or_default().push(pos);
@@ -271,9 +297,9 @@ fn scan_remap_targets(
         }
     }
     if roots.is_empty() {
-        roots.push((format!("root-{}", uuid()), "离线目录".into(), String::new(), 0));
+        roots.push((format!("root-{}", uuid()), "离线目录".into(), String::new(), None));
     }
-    Ok((roots, cands, index))
+    Ok((roots, cands, index, aliases))
 }
 
 fn remap_keys(rel: &str, size: i64, quick_hash: &str) -> [(u8, String); 3] {

@@ -313,7 +313,7 @@ struct SettingsAdvancedPane: View {
                             Task {
                                 let (ok, msg) = await store.testAndSwitchToUnixSocketRPC(switchImmediately: true)
                                 feedbackIsError = !ok
-                                feedbackMessage = ok ? "已连接：\(msg)" : msg
+                                feedbackMessage = msg
                             }
                         }
                         .buttonStyle(PrimaryActionButtonStyle())

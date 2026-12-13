@@ -144,6 +144,10 @@ struct LibraryManagerAndPackageDTests {
         #expect(detail.files.first?.absPath == "/Volumes/ExternalDrive/Photos/TripA/IMG_0001.JPG")
         #expect(detail.files.first?.rootAbsPath == "/Volumes/ExternalDrive/Photos/TripA")
         #expect(detail.files.first?.isOnline == true)
+        let file = "/Volumes/ExternalDrive/Photos/TripA/IMG_0001.JPG"
+        #expect(DaemonLibraryBinding.matches(detail, assetId: "b3:dup1", filePath: file))
+        #expect(!DaemonLibraryBinding.matches(detail, assetId: "b3:dup2", filePath: file))
+        #expect(!DaemonLibraryBinding.matches(detail, assetId: "b3:dup1", filePath: file.replacingOccurrences(of: "TripA", with: "TripB")))
 
         let search = try await client.searchQuery(SearchQueryParams(libraryId: "lib-real-01", query: "跨江大桥"))
         #expect(search.items.first?.matchedSegment?.startMs == 6200)
@@ -152,11 +156,13 @@ struct LibraryManagerAndPackageDTests {
 
     @Test("Live potagsd multi-library isolation, library.list/list_roots, and duplicate-filename abs_path disambiguation")
     func livePotagsdMultiLibraryAndAbsPathIntegration() async throws {
-        let binaryPath = "/Volumes/ExternalDrive/POTags/.dev/cargo-target/debug/potagsd"
+        let env = ProcessInfo.processInfo.environment
         let fm = FileManager.default
-        guard fm.isExecutableFile(atPath: binaryPath) else { return }
+        let target = env["CARGO_TARGET_DIR"].map { $0 + "/debug/potagsd" }
+        guard let binaryPath = env["POTAGS_TEST_DAEMON_BIN"] ?? target else { return }
+        try #require(fm.isExecutableFile(atPath: binaryPath), "Build potagsd before running the socket test")
 
-        let tempBase = fm.temporaryDirectory.appendingPathComponent("potags-live-e2e-\(UUID().uuidString)", isDirectory: true)
+        let tempBase = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("potags-live-e2e-\(UUID().uuidString)", isDirectory: true)
         let libADir = tempBase.appendingPathComponent("LibA", isDirectory: true)
         let libBDir = tempBase.appendingPathComponent("LibB", isDirectory: true)
         let folder1 = tempBase.appendingPathComponent("Folder1", isDirectory: true)
@@ -183,7 +189,8 @@ struct LibraryManagerAndPackageDTests {
             let logHandle = FileHandle(forWritingAtPath: logPath)!
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: binaryPath)
-            proc.arguments = ["--db", dbPath, "--socket", sockPath]
+            proc.currentDirectoryURL = URL(fileURLWithPath: dbDir, isDirectory: true)
+            proc.arguments = ["--db", "./potags.sqlite", "--socket", sockPath]
             proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = logHandle
             proc.standardError = logHandle
@@ -218,7 +225,9 @@ struct LibraryManagerAndPackageDTests {
         let rootsA = try await clientA.libraryListRoots(LibraryListRootsParams(libraryId: created.libraryId))
         #expect(rootsA.roots.count == 2)
 
-        let assetsA = try await clientA.assetsList(AssetsListParams(libraryId: created.libraryId, limit: 50))
+        let binding = try DaemonLibraryBinding(ping: #require(pingA), listing: listA)
+        #expect(binding.library.libraryId == created.libraryId)
+        let assetsA = try await clientA.assetsList(AssetsListParams(libraryId: binding.library.libraryId, limit: 50))
         #expect(assetsA.items.count == 2)
 
         var absPaths: Set<String> = []
@@ -230,6 +239,17 @@ struct LibraryManagerAndPackageDTests {
         }
         #expect(absPaths.contains(POTagsDaemonPaths.standardizeFile(img1Path)))
         #expect(absPaths.contains(POTagsDaemonPaths.standardizeFile(img2Path)))
+
+        let first = try #require(assetsA.items.first)
+        let change = try await clientA.assetsUpdate(AssetsUpdateParams(assetId: first.assetId, isFavorite: true, rating: 4))
+        #expect(change.asset.isFavorite)
+        let persisted = try await clientA.assetsDetail(AssetsDetailParams(assetId: first.assetId))
+        #expect(persisted.asset.rating == 4)
+        #expect(persisted.asset.isFavorite)
+        let second = try #require(assetsA.items.last)
+        let untouched = try await clientA.assetsDetail(AssetsDetailParams(assetId: second.assetId))
+        #expect(!untouched.asset.isFavorite)
+        #expect(untouched.asset.rating == 0)
 
         // Read-only SQLite inspector should read LibA cleanly
         let inspectedA = LibraryDirectoryInspector.inspectReadOnly(dbDir: libADir.path)

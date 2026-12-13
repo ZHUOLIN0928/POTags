@@ -37,15 +37,23 @@ pub mod provenance;
 pub mod query_meta;
 pub mod query_ops;
 pub mod rpc;
+mod scan_cache;
+mod scan_events;
+mod scan_index;
 pub mod scanner;
 pub(crate) mod scanner_probe;
 pub mod scheduler;
 #[cfg(target_os = "macos")]
 pub mod scheduler_analysis;
+#[cfg(not(target_os = "macos"))]
+mod scheduler_quality;
 pub mod search_hybrid;
 pub mod semantic_tags;
 #[cfg(target_os = "macos")]
 pub mod siglip2;
+pub mod siglip2_vectors;
+#[cfg(not(target_os = "macos"))]
+pub use siglip2_vectors as siglip2;
 pub mod speech_asr;
 pub mod tag_lexicon;
 pub mod text_index;

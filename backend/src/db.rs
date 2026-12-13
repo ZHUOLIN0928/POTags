@@ -328,6 +328,8 @@ pub fn init_connection(conn: &Connection, on_disk: bool) -> Result<()> {
     }
     conn.execute_batch(SCHEMA_V1)
         .context("执行 schema_v1.sql 失败")?;
+    conn.execute_batch(include_str!("scan_index.sql"))
+        .context("创建本机扫描快照表失败")?;
     conn.execute_batch(ANALYSIS_SCHEMA)
         .context("创建分析与优化索引表失败")?;
     Ok(())

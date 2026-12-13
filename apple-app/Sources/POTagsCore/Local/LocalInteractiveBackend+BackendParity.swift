@@ -304,11 +304,15 @@ public extension LocalInteractiveBackend {
 
     /// 批量写入 Apple CoreLocation 精修后的地名并失效对应搜索语料缓存
     func updateAssetLocationLabels(_ updates: [String: String]) {
-        guard !updates.isEmpty else { return }
+        updateAssetLocationLabels(updates, forLibrary: currentLibraryMetadata().id)
+    }
+
+    package func updateAssetLocationLabels(_ updates: [String: String], forLibrary libraryID: String) {
+        guard !updates.isEmpty, !Task.isCancelled, currentLibraryMetadata().id == libraryID else { return }
         for (aid, label) in updates {
             guard var asset = assetsById[aid] else { continue }
             if asset.locationLabel != label {
-                asset.locationLabel = label
+                asset.setResolvedPlace(label)
                 assetsById[aid] = asset
                 searchCorpusByAssetId.removeValue(forKey: aid)
             }

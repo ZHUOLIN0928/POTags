@@ -6,6 +6,7 @@ import POTagsCore
 @MainActor
 public extension AppStore {
     func cancelBackgroundWorkers() {
+        placesState.resetForLibrarySwitch()
         autoOCRTask?.cancel()
         autoOCRTask = nil
         faceDetectTask?.cancel()
@@ -16,35 +17,6 @@ public extension AppStore {
         thumbPrewarmTask = nil
         jobTickerTask?.cancel()
         jobTickerTask = nil
-    }
-
-    func ensureJobTickerRunning() {
-        guard dataSourceMode != .unixSocketRPC else { return }
-        guard jobTickerTask == nil else { return }
-        let hasActiveWork = jobsState.hasRunningOrQueuedJobs || daemonBridge.hasRunningOrQueuedDaemonJobs
-        guard jobsState.status.globalPolicy != .paused && hasActiveWork else { return }
-
-        jobTickerTask = Task(priority: .utility) { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard let self, !Task.isCancelled else { break }
-                let active = self.jobsState.hasRunningOrQueuedJobs || self.daemonBridge.hasRunningOrQueuedDaemonJobs
-                if self.dataSourceMode == .unixSocketRPC
-                    || self.jobsState.status.globalPolicy == .paused
-                    || !active {
-                    break
-                }
-                let completedJobs = await self.localBackend.tickBackgroundJobs()
-                await self.refreshJobs()
-                for job in completedJobs {
-                    let msg = job.totalItems > 0
-                        ? "\(job.title)已完成 · 共 \(job.totalItems) 项"
-                        : "\(job.title)已完成"
-                    self.showSuccessToast(msg)
-                }
-            }
-            self?.jobTickerTask = nil
-        }
     }
 
     func setJobPolicy(_ policy: JobPolicy) async {
@@ -70,8 +42,12 @@ public extension AppStore {
 
     func toggleJobPause(jobId: String) async {
         if dataSourceMode == .unixSocketRPC {
-            _ = try? await rpcBackend.jobsTogglePause(JobIdParams(jobId: jobId))
-            await refreshJobs()
+            do {
+                _ = try await rpcBackend.jobsTogglePause(JobIdParams(jobId: jobId))
+                await refreshJobs()
+            } catch {
+                showToast(error.localizedDescription, isError: true)
+            }
             return
         }
         if jobId == "job-semantic" || jobId == "job-video-timeline" || jobId == "job-thumbnail-gen" {
@@ -94,8 +70,12 @@ public extension AppStore {
 
     func retryJob(jobId: String) async {
         if dataSourceMode == .unixSocketRPC {
-            _ = try? await rpcBackend.jobsRetry(JobIdParams(jobId: jobId))
-            await refreshJobs()
+            do {
+                _ = try await rpcBackend.jobsRetry(JobIdParams(jobId: jobId))
+                await refreshJobs()
+            } catch {
+                showToast(error.localizedDescription, isError: true)
+            }
             return
         }
         await localBackend.retryJob(jobId: jobId)
@@ -104,9 +84,13 @@ public extension AppStore {
     }
 
     func refreshJobs() async {
+        let requestedLibrary = activeLibraryId
+        let requestedBackend = rpcBackend
         do {
             let baseStatus = try await activeClient.jobsStatus(JobsStatusParams(libraryId: activeLibraryId))
+            guard !Task.isCancelled, requestedLibrary == activeLibraryId, requestedBackend === rpcBackend else { return }
             let status = await mergeDaemonJobsIntoLocalStatus(baseStatus)
+            guard !Task.isCancelled, requestedLibrary == activeLibraryId, requestedBackend === rpcBackend else { return }
             let running = status.jobs.first(where: { $0.status == .running })
             let queued = status.jobs.first(where: { $0.status == .queued })
             let paused = status.jobs.first(where: { $0.status == .paused })
@@ -141,6 +125,7 @@ public extension AppStore {
                 resourceBudget: status.resourceBudget,
                 jobs: status.jobs
             )
+            if dataSourceMode == .unixSocketRPC { ensureJobTickerRunning() }
         } catch {
             // Preserve last known status
         }

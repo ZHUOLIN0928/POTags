@@ -26,21 +26,6 @@ public struct BackgroundTasksDetailView: View {
         self.leadingSafeInset = leadingSafeInset
     }
 
-    private func priorityRank(_ status: JobStatus) -> Int {
-        switch status {
-        case .running: return 0
-        case .failed: return 1
-        case .queued: return 2
-        case .paused: return 3
-        case .completed: return 4
-        }
-    }
-
-    private func isEffectivelyCompleted(_ job: BackgroundJob) -> Bool {
-        job.totalItems > 0 && job.failedItems == 0
-            && (job.status == .completed || job.processedItems >= job.totalItems)
-    }
-
     private func isReanalyzable(_ job: BackgroundJob) -> Bool {
         let ids: Set<String> = ["job-semantic", "job-video-timeline", "job-ocr", "job-quality-dedup", "job-face-detect", "job-thumbnail-gen"]
         let types: Set<String> = ["semantic_embed", "ocr_extract", "ai_provenance", "thumbnail_gen", "video_timeline"]
@@ -48,18 +33,11 @@ public struct BackgroundTasksDetailView: View {
     }
 
     private var activeJobs: [BackgroundJob] {
-        store.jobsState.status.jobs
-            .filter { !isEffectivelyCompleted($0) }
-            .sorted { lhs, rhs in
-                let lr = priorityRank(lhs.status)
-                let rr = priorityRank(rhs.status)
-                if lr != rr { return lr < rr }
-                return lhs.progress > rhs.progress
-            }
+        store.jobsState.status.jobs.filter { !$0.isFinishedSuccessfully }.sorted { $0.precedesInQueue($1) }
     }
 
     private var completedJobs: [BackgroundJob] {
-        store.jobsState.status.jobs.filter { isEffectivelyCompleted($0) }
+        store.jobsState.status.jobs.filter { $0.isFinishedSuccessfully }
     }
 
     private var filteredJobs: [BackgroundJob] {
@@ -81,33 +59,45 @@ public struct BackgroundTasksDetailView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    HStack(spacing: 12) {
-                        statusFilterBar
-                        Spacer()
-                        semanticReanalyzeMenu
-                        PolicySegmentedControl(selected: status.globalPolicy) { policy in
-                            Task { await store.setJobPolicy(policy) }
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) {
+                            statusFilterBar
+                            Spacer()
+                            semanticReanalyzeMenu
+                            policyPicker
                         }
-                        .frame(width: 312)
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                statusFilterBar
+                                Spacer()
+                                semanticReanalyzeMenu
+                            }
+                            policyPicker
+                        }
                     }
 
                     if let budget = status.resourceBudget {
-                        HStack(spacing: 20) {
-                            budgetMetric(title: "引擎内存", value: "\(budget.memoryFootprintMb) MB")
-                            if let cpu = budget.cpuUsagePct {
-                                budgetMetric(title: "系统 CPU", value: "\(Int(cpu.rounded()))%")
+                        DisclosureGroup {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), alignment: .leading)], spacing: 14) {
+                                budgetMetric(title: "引擎内存", value: "\(budget.memoryFootprintMb) MB")
+                                if let cpu = budget.cpuUsagePct {
+                                    budgetMetric(title: "系统 CPU", value: "\(Int(cpu.rounded()))%")
+                                }
+                                if let avail = budget.availableMemoryPct {
+                                    budgetMetric(title: "可用内存", value: "\(Int(avail.rounded()))%")
+                                }
+                                budgetMetric(title: "供电状态", value: budget.onAcPower ? "外接电源" : "电池节能")
+                                budgetMetric(
+                                    title: "调度状态",
+                                    value: status.globalPolicy == .auto
+                                        ? (budget.autoTierLabel ?? "智能均衡")
+                                        : status.globalPolicy.shortLabel
+                                )
                             }
-                            if let avail = budget.availableMemoryPct {
-                                budgetMetric(title: "可用内存", value: "\(Int(avail.rounded()))%")
-                            }
-                            budgetMetric(title: "供电状态", value: budget.onAcPower ? "外接电源" : "电池节能")
-                            budgetMetric(
-                                title: "调度状态",
-                                value: status.globalPolicy == .auto
-                                    ? (budget.autoTierLabel ?? "智能均衡")
-                                    : status.globalPolicy.shortLabel
-                            )
-                            Spacer()
+                            .padding(.top, 12)
+                        } label: {
+                            Label("资源使用", systemImage: "memorychip")
+                                .font(POTagsTheme.fontBodyMedium)
                         }
                         .padding(16)
                         .quietSurfaceCard(cornerRadius: 16)
@@ -116,8 +106,7 @@ public struct BackgroundTasksDetailView: View {
                     if filteredJobs.isEmpty {
                         POTagsEmptyStateView(
                             symbol: "checkmark.circle",
-                            title: "当前筛选下暂无任务",
-                            subtitle: "后台索引、BLAKE3 校验、OCR、人脸检测与导出任务会在这里实时呈现进度。"
+                            title: "当前筛选下暂无任务"
                         )
                         .frame(minHeight: 220)
                     } else if statusFilter == .all {
@@ -138,7 +127,8 @@ public struct BackgroundTasksDetailView: View {
                     }
 
                     if !store.jobsState.logs.isEmpty {
-                        logsSection
+                        DisclosureGroup("近期活动") { logsSection }
+                            .font(POTagsTheme.fontBodyMedium)
                     }
                 }
                 .padding(.horizontal, 24)
@@ -180,6 +170,13 @@ public struct BackgroundTasksDetailView: View {
         }
     }
 
+    private var policyPicker: some View {
+        PolicySegmentedControl(selected: store.jobsState.status.globalPolicy) { policy in
+            Task { await store.setJobPolicy(policy) }
+        }
+        .frame(width: 312)
+    }
+
     private var semanticReanalyzeMenu: some View {
         Menu {
             Button {
@@ -190,7 +187,7 @@ public struct BackgroundTasksDetailView: View {
             Button {
                 Task { await store.reanalyzeSemanticIndex(forceAll: true) }
             } label: {
-                Label("全库重新做一遍语义识别", systemImage: "sparkles")
+                Label("重新识别全库", systemImage: "sparkles")
             }
         } label: {
             Label("重新语义识别", systemImage: "sparkles")
@@ -204,7 +201,7 @@ public struct BackgroundTasksDetailView: View {
             Capsule(style: .continuous)
                 .fill(POTagsTheme.elevatedSurface(for: colorScheme))
         )
-        .help("手动补跑缺失项，或清空旧向量后全库重新做一遍语义识别")
+        .help("手动补跑缺失项，或清空旧向量后重新识别全库")
     }
 
     private var statusFilterBar: some View {
@@ -244,9 +241,6 @@ public struct BackgroundTasksDetailView: View {
                         .font(POTagsTheme.fontBodyMedium)
                         .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
                     Spacer()
-                    Text(showCompletedSection ? "收起" : "展开")
-                        .font(POTagsTheme.fontCaption)
-                        .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
                     Image(systemName: "chevron.right")
                         .font(POTagsTheme.iconMicro)
                         .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
@@ -269,7 +263,7 @@ public struct BackgroundTasksDetailView: View {
     }
 
     private func jobRow(_ job: BackgroundJob) -> some View {
-        let done = isEffectivelyCompleted(job)
+        let done = job.isFinishedSuccessfully
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 if done {
@@ -281,9 +275,9 @@ public struct BackgroundTasksDetailView: View {
                     HStack(spacing: 8) {
                         Text(job.title)
                             .font(POTagsTheme.fontBodyStrong)
-                        Text(done ? "已完成" : job.status.displayName)
+                        Text(done ? "已完成" : (job.needsAttention ? "需重试" : job.status.displayName))
                             .font(POTagsTheme.fontMicro)
-                            .foregroundStyle(job.status == .failed ? Color.red : (done ? Color.green : POTagsTheme.secondaryText(for: colorScheme)))
+                            .foregroundStyle(job.needsAttention ? Color.red : (done ? Color.green : POTagsTheme.secondaryText(for: colorScheme)))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(Capsule(style: .continuous).fill(POTagsTheme.elevatedSurface(for: colorScheme)))
@@ -298,12 +292,12 @@ public struct BackgroundTasksDetailView: View {
 
                 Spacer()
 
-                Text(done ? "已完成 · \(job.totalItems)" : "\(job.processedItems) / \(job.totalItems)")
+                Text(done ? "\(job.totalItems) 项" : job.countLabel)
                     .font(POTagsTheme.fontFootnoteMedium)
                     .monospacedDigit()
                     .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
 
-                if !done {
+                if !done && job.status != .failed && job.status != .completed {
                     Button {
                         Task { await store.toggleJobPause(jobId: job.jobId) }
                     } label: {
@@ -314,9 +308,15 @@ public struct BackgroundTasksDetailView: View {
                     .help((job.status == .running || job.status == .queued) ? "暂停任务" : "继续任务")
                 }
 
-                if job.status == .failed || job.failedItems > 0 || isReanalyzable(job) {
+                if job.needsAttention || isReanalyzable(job) {
                     Button {
-                        Task { await store.reanalyzeJob(job, forceAll: done) }
+                        Task {
+                            if job.status == .failed {
+                                await store.retryJob(jobId: job.jobId)
+                            } else {
+                                await store.reanalyzeJob(job, forceAll: done)
+                            }
+                        }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(POTagsTheme.iconSmall)
@@ -329,7 +329,7 @@ public struct BackgroundTasksDetailView: View {
             if !done {
                 ProgressView(value: job.progress)
                     .progressViewStyle(.linear)
-                    .tint(job.status == .failed ? Color.red : POTagsTheme.primaryText(for: colorScheme))
+                    .tint(job.needsAttention ? Color.red : POTagsTheme.primaryText(for: colorScheme))
             }
         }
         .padding(16)
@@ -338,26 +338,20 @@ public struct BackgroundTasksDetailView: View {
 
     private var logsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("近期事件日志")
-                .font(POTagsTheme.fontCaptionSemibold)
-                .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
-
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(store.jobsState.logs.prefix(12)) { entry in
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text(entry.timestamp)
-                            .font(POTagsTheme.fontCaption)
-                            .monospacedDigit()
-                            .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
-                        Text(entry.message)
-                            .font(POTagsTheme.fontFootnote)
-                            .foregroundStyle(entry.isError ? Color.red : POTagsTheme.primaryText(for: colorScheme))
-                        Spacer()
-                    }
+            ForEach(store.jobsState.logs.prefix(12)) { entry in
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(entry.timestamp)
+                        .font(POTagsTheme.fontCaption)
+                        .monospacedDigit()
+                        .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
+                    Text(entry.message)
+                        .font(POTagsTheme.fontFootnote)
+                        .foregroundStyle(entry.isError ? Color.red : POTagsTheme.primaryText(for: colorScheme))
+                    Spacer()
                 }
             }
-            .padding(16)
-            .quietSurfaceCard(cornerRadius: 16)
         }
+        .padding(16)
+        .quietSurfaceCard(cornerRadius: 16)
     }
 }

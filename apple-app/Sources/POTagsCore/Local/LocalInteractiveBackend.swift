@@ -223,59 +223,35 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
         taskLogs.removeAll()
 
         var rootIds: [String] = []
+        let loading = activeLibraryId
+        var seen = Set<String>()
         for path in rootPaths {
-            let url = URL(fileURLWithPath: path)
+            let url = LocalScanIndex.canonical(URL(fileURLWithPath: path))
+            guard seen.insert(url.path).inserted else { continue }
             let rootId = "root-\(nextSeq())"
-            rootIds.append(rootId)
             let scanned = await scanner.scanDirectoryReadOnly(
-                rootURL: url,
-                rootId: rootId,
-                libraryId: activeLibraryId,
-                onProgress: onProgress
+                rootURL: url, rootId: rootId, libraryId: loading, indexDirectory: dbDir, onProgress: onProgress
             )
-            let info = WatchRootInfo(
-                rootId: rootId,
-                originLibraryId: activeLibraryId,
-                displayName: url.lastPathComponent,
-                absPath: url.path,
-                isOnline: FileManager.default.fileExists(atPath: url.path),
-                assetCount: scanned.count,
-                autoIngestNew: true
-            )
-            watchRoots.append(info)
-
-            for item in scanned where assetsById[item.summary.assetId] == nil {
-                var enriched = item.summary
-                applySeedMetadataIfMatched(&enriched)
-                assetsById[enriched.assetId] = enriched
-                assetOrder.append(enriched.assetId)
-                assetFileURLById[enriched.assetId] = item.primaryAbsPath
-                if let livePath = item.liveVideoAbsPath {
-                    assetLiveVideoURLById[enriched.assetId] = livePath
-                }
-                assetRootById[enriched.assetId] = rootId
+            guard loading == activeLibraryId, !Task.isCancelled else {
+                return LibraryCreateResult(libraryId: loading, watchRootIds: [], initialScanJobId: "job-quick-scan")
             }
-            rebuildPeopleClusters()
-            appendLog("只读扫描完成：\(url.lastPathComponent) 共索引 \(scanned.count) 项媒体资产", jobId: "job-scan")
+            rootIds.append(rootId)
+            let added = registerScanned(scanned, rootId: rootId)
+            assetOrder.append(contentsOf: added)
+            watchRoots.append(WatchRootInfo(
+                rootId: rootId, originLibraryId: loading, displayName: url.lastPathComponent, absPath: url.path,
+                isOnline: FileManager.default.fileExists(atPath: url.path), assetCount: added.count, autoIngestNew: true
+            ))
+            appendLog("只读索引：\(url.lastPathComponent) 共 \(added.count) 项媒体资产", jobId: "job-scan")
         }
+        rebuildPeopleClusters()
 
         let totalCount = assetOrder.count
         let nowISO = isoNow()
-        let blakeProcessed = min(totalCount, max(0, Int(Double(totalCount) * 0.35)))
-        let aiProcessed = min(totalCount, max(0, Int(Double(totalCount) * 0.60)))
-        let firstPendingName = assetOrder.compactMap { assetsById[$0]?.primaryFilename }.first ?? "准备就绪"
-
-        // Mark initial slice as verified so user immediately sees both verified and pending states
-        for (idx, id) in assetOrder.enumerated() where idx < blakeProcessed {
-            if var asset = assetsById[id] {
-                asset.hashState = .verified
-                if var files = asset.files {
-                    for fIdx in files.indices { files[fIdx].hashState = .verified }
-                    asset.files = files
-                }
-                assetsById[id] = asset
-            }
-        }
+        // Opening the index is not equivalent to verifying a file's hash.
+        let blakeProcessed = assetsById.values.lazy.filter { $0.hashState == .verified }.count
+        let aiProcessed = assetsById.values.lazy.filter { $0.aiProvenanceKind != .unknown }.count
+        let firstPendingName = assetOrder.first.flatMap { assetsById[$0]?.primaryFilename } ?? "准备就绪"
 
         let photoCount = assetOrder.reduce(0) { acc, id in acc + (assetsById[id]?.mediaKind == .video ? 0 : 1) }
         let videoCount = totalCount - photoCount
@@ -324,41 +300,46 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
         )
     }
 
+    private func registerScanned(_ scanned: [LocalMediaScanner.ScannedAsset], rootId: String) -> [String] {
+        var inserted: [String] = []
+        inserted.reserveCapacity(scanned.count)
+        let registeredPaths = Set(assetFileURLById.values)
+        for item in scanned where assetsById[item.summary.assetId] == nil && !registeredPaths.contains(item.primaryAbsPath) {
+            var enriched = item.summary
+            if enriched.assetId.hasPrefix("temp:qh_") { applySeedMetadataIfMatched(&enriched) }
+            assetsById[enriched.assetId] = enriched
+            inserted.append(enriched.assetId)
+            assetFileURLById[enriched.assetId] = item.primaryAbsPath
+            assetLiveVideoURLById[enriched.assetId] = item.liveVideoAbsPath
+            assetRootById[enriched.assetId] = rootId
+        }
+        return inserted
+    }
+
     public func libraryMountRoot(_ params: LibraryMountRootParams) async throws -> LibraryMountRootResult {
         guard params.libraryId == activeLibraryId || activeLibraryId.isEmpty else {
             throw POTagsBackendError.rpc(code: .libraryNotFound, rawCode: -32001, message: "未找到资源库 \(params.libraryId)")
         }
-        let url = URL(fileURLWithPath: params.absPath)
+        let url = LocalScanIndex.canonical(URL(fileURLWithPath: params.absPath))
+        let loading = activeLibraryId
+        if let existing = watchRoots.first(where: { $0.absPath == url.path }) {
+            return LibraryMountRootResult(rootId: existing.rootId, scanJobId: "job-quick-scan")
+        }
         let rootId = "root-\(nextSeq())"
         let scanned = await scanner.scanDirectoryReadOnly(
-            rootURL: url,
-            rootId: rootId,
-            libraryId: activeLibraryId
+            rootURL: url, rootId: rootId, libraryId: loading, indexDirectory: activeLibraryDbDir
         )
+        guard loading == activeLibraryId, !Task.isCancelled else { throw CancellationError() }
+        if let existing = watchRoots.first(where: { $0.absPath == url.path }) {
+            return LibraryMountRootResult(rootId: existing.rootId, scanJobId: "job-quick-scan")
+        }
+        let newlyInsertedIds = registerScanned(scanned, rootId: rootId)
         let info = WatchRootInfo(
-            rootId: rootId,
-            originLibraryId: activeLibraryId,
-            displayName: params.displayName ?? url.lastPathComponent,
-            absPath: url.path,
-            isOnline: FileManager.default.fileExists(atPath: url.path),
-            assetCount: scanned.count,
-            autoIngestNew: params.autoIngestNew ?? true
+            rootId: rootId, originLibraryId: loading, displayName: params.displayName ?? url.lastPathComponent,
+            absPath: url.path, isOnline: FileManager.default.fileExists(atPath: url.path),
+            assetCount: newlyInsertedIds.count, autoIngestNew: params.autoIngestNew ?? true
         )
         watchRoots.append(info)
-
-        var newlyInsertedIds: [String] = []
-        newlyInsertedIds.reserveCapacity(scanned.count)
-        for item in scanned where assetsById[item.summary.assetId] == nil {
-            var enriched = item.summary
-            applySeedMetadataIfMatched(&enriched)
-            assetsById[enriched.assetId] = enriched
-            newlyInsertedIds.append(enriched.assetId)
-            assetFileURLById[enriched.assetId] = item.primaryAbsPath
-            if let livePath = item.liveVideoAbsPath {
-                assetLiveVideoURLById[enriched.assetId] = livePath
-            }
-            assetRootById[enriched.assetId] = rootId
-        }
         if !newlyInsertedIds.isEmpty {
             assetOrder.insert(contentsOf: newlyInsertedIds, at: 0)
             pendingHashCursor = 0
@@ -1324,7 +1305,8 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
                 continue
             }
             if hasRealLocalFiles && (
-                job.jobType == "ocr_extract"
+                job.jobType == "blake3_hash"
+                    || job.jobType == "ocr_extract"
                     || job.jobType == "face_cluster"
                     || job.jobType == "quality_dedup"
                     || job.jobType == "semantic_embed"

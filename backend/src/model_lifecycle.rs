@@ -113,12 +113,17 @@ impl<T> ModelSlot<T> {
             });
         }
         let cached = guard.as_mut().expect("model loaded");
+        // 推理时间不是闲置时间；失败的推理也可能长时间占用会话。
+        let result = f(&mut cached.value);
         cached.last_used = Instant::now();
-        f(&mut cached.value)
+        result
     }
 
     pub fn unload_if_idle(&self, ttl: Duration) -> bool {
-        let mut guard = self.inner.lock().unwrap();
+        // 搜索可能正在持有文本模型；后台巡检不等待正在执行的推理。
+        let Ok(mut guard) = self.inner.try_lock() else {
+            return false;
+        };
         let expired = guard
             .as_ref()
             .is_some_and(|entry| entry.last_used.elapsed() >= ttl);
@@ -235,6 +240,9 @@ pub fn sample_system_metrics() -> SystemMetrics {
     extern "C" {
         fn potags_sample_system_metrics(out: *mut SystemMetrics);
     }
+    // 原生采样器维护 CPU 差分计数；与 jobs.status 并发调用会竞争同一份状态。
+    static SAMPLE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = SAMPLE_LOCK.lock().unwrap();
     let mut metrics = SystemMetrics::default();
     unsafe { potags_sample_system_metrics(&mut metrics) };
     metrics
@@ -257,16 +265,37 @@ pub fn classify_auto_tier(m: SystemMetrics) -> AutoTier {
 }
 
 pub fn plan_for_policy(policy: &str, m: SystemMetrics, tick_seq: u64, ignore_idle_gate: bool) -> AdaptiveBatchPlan {
-    let cfg = runtime_performance_config();
+    plan_for_config(policy, m, tick_seq, ignore_idle_gate, runtime_performance_config())
+}
+
+fn plan_for_config(
+    policy: &str,
+    m: SystemMetrics,
+    tick_seq: u64,
+    ignore_idle_gate: bool,
+    cfg: RuntimePerformanceConfig,
+) -> AdaptiveBatchPlan {
     let conc = cfg.worker_concurrency.clamp(1, 8);
     let over_mem_limit = cfg.max_memory_mb > 0 && m.process_rss_mb >= cfg.max_memory_mb;
     let high_mem_budget = cfg.max_memory_mb == 0 || cfg.max_memory_mb >= 3072;
 
+    // 手动触发只能越过空闲窗口，不能绕过内存预算。仅保留单路流式哈希，
+    // 不在内存紧张时同时解码大图、抽视频帧或重新加载刚释放的模型。
+    if over_mem_limit && matches!(policy, "auto" | "idle_only" | "immediate") {
+        return AdaptiveBatchPlan {
+            tier: AutoTier::Throttled,
+            hash_batch: 1,
+            thumb_batch: 0,
+            image_batch: 0,
+            video_batch: 0,
+            sleep_ms: 2000,
+            relieve_memory: true,
+        };
+    }
+
     match policy {
         "immediate" => {
-            let img_batch = if over_mem_limit {
-                1
-            } else if high_mem_budget {
+            let img_batch = if high_mem_budget {
                 (conc * 3).clamp(6, 24)
             } else {
                 (conc * 2).clamp(4, 12)
@@ -277,14 +306,14 @@ pub fn plan_for_policy(policy: &str, m: SystemMetrics, tick_seq: u64, ignore_idl
                 thumb_batch: (conc * 12).clamp(20, 64),
                 image_batch: img_batch,
                 video_batch: if high_mem_budget { conc.clamp(2, 4) } else { 1 },
-                sleep_ms: if over_mem_limit { 250 } else { 10 },
-                relieve_memory: over_mem_limit,
+                sleep_ms: 10,
+                relieve_memory: false,
             }
         }
         "idle_only" => {
             let power_ok = !cfg.idle_require_ac_power || m.on_ac_power != 0;
             let cpu_ok = m.cpu_usage_pct <= cfg.idle_max_cpu_pct;
-            let allow_heavy = ignore_idle_gate || (is_system_idle() && power_ok && cpu_ok && !over_mem_limit);
+            let allow_heavy = ignore_idle_gate || (is_system_idle() && power_ok && cpu_ok);
             AdaptiveBatchPlan {
                 tier: if allow_heavy { AutoTier::Balanced } else { AutoTier::Throttled },
                 hash_batch: if power_ok { (conc * 4).clamp(8, 24) } else { 4 },
@@ -292,7 +321,7 @@ pub fn plan_for_policy(policy: &str, m: SystemMetrics, tick_seq: u64, ignore_idl
                 image_batch: if allow_heavy { conc.min(4) } else { 0 },
                 video_batch: if allow_heavy { 1 } else { 0 },
                 sleep_ms: if allow_heavy { 250 } else { 1500 },
-                relieve_memory: over_mem_limit,
+                relieve_memory: false,
             }
         }
         "auto" => {
@@ -307,12 +336,7 @@ pub fn plan_for_policy(policy: &str, m: SystemMetrics, tick_seq: u64, ignore_idl
                     relieve_memory: false,
                 };
             }
-            let effective_tier = if over_mem_limit {
-                AutoTier::Throttled
-            } else {
-                classify_auto_tier(m)
-            };
-            match effective_tier {
+            match classify_auto_tier(m) {
                 AutoTier::HighHeadroom => AdaptiveBatchPlan {
                     tier: AutoTier::HighHeadroom,
                     hash_batch: (conc * 8).clamp(16, 48),
@@ -338,7 +362,7 @@ pub fn plan_for_policy(policy: &str, m: SystemMetrics, tick_seq: u64, ignore_idl
                     image_batch: 0,
                     video_batch: 0,
                     sleep_ms: 2000,
-                    relieve_memory: over_mem_limit || m.available_mem_pct < 12.0 || m.thermal_state >= 3,
+                    relieve_memory: m.available_mem_pct < 12.0 || m.thermal_state >= 3,
                 },
             }
         }
@@ -406,6 +430,53 @@ mod tests {
         assert!(!slot.unload_if_idle(Duration::from_secs(60)));
         assert!(slot.unload_if_idle(Duration::ZERO));
         assert!(!slot.is_loaded());
+    }
+
+    #[test]
+    fn running_inference_is_not_idle_and_ttl_starts_at_completion() {
+        let slot = ModelSlot::new();
+        let finished = slot.with_model(
+            || Ok(42),
+            |_| {
+                assert!(!slot.unload_if_idle(Duration::ZERO));
+                Ok(Instant::now())
+            },
+        ).unwrap();
+        assert!(slot.inner.lock().unwrap().as_ref().unwrap().last_used >= finished);
+        let mut failed_at = Instant::now();
+        let result: Result<()> = slot.with_model(
+            || unreachable!("model should be reused"),
+            |_| {
+                failed_at = Instant::now();
+                anyhow::bail!("synthetic inference failure")
+            },
+        );
+        assert!(result.is_err());
+        assert!(slot.inner.lock().unwrap().as_ref().unwrap().last_used >= failed_at);
+        assert!(slot.unload_if_idle(Duration::ZERO));
+    }
+
+    #[test]
+    fn memory_budget_overrides_immediate_and_manual_but_never_wakes_paused() {
+        let cfg = RuntimePerformanceConfig {
+            max_memory_mb: 1024,
+            worker_concurrency: 8,
+            ..runtime_performance_config()
+        };
+        let metrics = SystemMetrics { process_rss_mb: 1024, ..SystemMetrics::default() };
+        for policy in ["auto", "immediate", "idle_only"] {
+            for manual in [false, true] {
+                let p = plan_for_config(policy, metrics, 0, manual, cfg);
+                assert_eq!(p.tier, AutoTier::Throttled);
+                assert_eq!((p.hash_batch, p.thumb_batch, p.image_batch, p.video_batch), (1, 0, 0, 0));
+                assert!(p.relieve_memory && p.sleep_ms >= 2000);
+            }
+            let unlimited = RuntimePerformanceConfig { max_memory_mb: 0, ..cfg };
+            let p = plan_for_config(policy, metrics, 0, true, unlimited);
+            assert!(p.image_batch > 0 && p.video_batch > 0 && !p.relieve_memory);
+        }
+        let p = plan_for_config("paused", metrics, 0, true, cfg);
+        assert_eq!((p.hash_batch, p.thumb_batch, p.image_batch, p.video_batch), (0, 0, 0, 0));
     }
 
     #[test]

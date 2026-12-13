@@ -154,7 +154,11 @@ public final class ThumbnailCache: @unchecked Sendable {
     public func prefetch(items: [(path: String, mediaKind: MediaKind)], maxPixelSize: Int = 320) {
         let cache = cacheFor(maxPixelSize: maxPixelSize)
         var spawned: [Task<Void, Never>] = []
+        var seen: Set<String> = []
         for item in items {
+            // Never allocate a task per asset in a bulk prefetch request.
+            guard spawned.count < 48, !Task.isCancelled else { break }
+            guard seen.insert(item.path).inserted else { continue }
             let key = "\(item.path)#\(maxPixelSize)" as NSString
             if cache.object(forKey: key) != nil { continue }
             let task = Task(priority: .background) { [weak self] in
@@ -186,6 +190,7 @@ public final class ThumbnailCache: @unchecked Sendable {
         maxPixelSize: Int,
         priority: ThumbnailRequestPriority = .visible
     ) async -> CGImage? {
+        guard !Task.isCancelled else { return nil }
         let keyString = "\(filePath)#\(maxPixelSize)"
         if let cached = cacheFor(maxPixelSize: maxPixelSize).object(forKey: keyString as NSString) {
             return cached.image
@@ -214,7 +219,8 @@ public final class ThumbnailCache: @unchecked Sendable {
         }
 
         return await withTaskCancellationHandler {
-            await joined.task.value
+            let image = await joined.task.value
+            return Task.isCancelled ? nil : image
         } onCancel: {
             Task { await self.inFlight.leave(key: keyString, callerId: callerId) }
         }
@@ -261,12 +267,14 @@ public final class ThumbnailCache: @unchecked Sendable {
                 }
                 return (nil, dFile, FileManager.default.fileExists(atPath: fileURL.path))
             }
+            guard !Task.isCancelled else { return nil }
             if let fastHit {
                 storeInMemory(fastHit, forKey: innerNSKey, maxPixelSize: maxPixelSize)
                 return fastHit
             }
             guard sourceExists, !Task.isCancelled else { return nil }
-            guard let cgImage = await Self.generateVideoThumbnail(url: fileURL, maxPixelSize: maxPixelSize) else {
+            guard let cgImage = await Self.generateVideoThumbnail(url: fileURL, maxPixelSize: maxPixelSize),
+                  !Task.isCancelled else {
                 return nil
             }
             storeInMemory(cgImage, forKey: innerNSKey, maxPixelSize: maxPixelSize)
@@ -289,7 +297,7 @@ public final class ThumbnailCache: @unchecked Sendable {
             return (decoded, false, dFile)
         }
 
-        guard let cgImage = decodeResult.image else { return nil }
+        guard !Task.isCancelled, let cgImage = decodeResult.image else { return nil }
         storeInMemory(cgImage, forKey: innerNSKey, maxPixelSize: maxPixelSize)
 
         if !decodeResult.fromDiskCache, maxPixelSize <= 600, let diskFile = decodeResult.diskFile {
@@ -301,7 +309,7 @@ public final class ThumbnailCache: @unchecked Sendable {
     private func runOnDecodeQueue<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
         await withCheckedContinuation { continuation in
             decodeQueue.async {
-                continuation.resume(returning: work())
+                continuation.resume(returning: autoreleasepool(invoking: work))
             }
         }
     }

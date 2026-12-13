@@ -1,7 +1,7 @@
 import SwiftUI
 import POTagsCore
 
-/// 极简 5 步首次启动引导流：
+/// 3 步引导：照片来源、图库位置、识别与扩展：
 /// - 柔和深炭灰画布 + 高对比三态进度点（当前 1.0 / 已完成 0.58 / 未到达 0.28）；
 /// - 已完成索引且目录未变更时，结束直接保存并返回工作区，不重复播放扫描动画；
 /// - 绝不写死或预填任何测试目录路径，首次启动默认目录列表为空。
@@ -15,7 +15,7 @@ public struct OnboardingWizardView: View {
     @ViewState private var libraryDbDir: String = ""
     @ViewState private var selectedRoots: [String] = []
 
-    private let totalSteps = 5
+    private let totalSteps = 3
 
     public init(store: AppStore) {
         self.store = store
@@ -45,43 +45,23 @@ public struct OnboardingWizardView: View {
                 topBar
                 Spacer(minLength: 12)
 
-                GeometryReader { geo in
-                    let slotW = max(480, geo.size.width)
-                    let contentW = min(560, max(360, slotW - 96))
-                    HStack(spacing: 0) {
-                        OnboardingWelcomePage(onStart: { advanceStep(to: 1) })
-                            .frame(width: contentW)
-                            .frame(width: slotW)
-                        OnboardingFoldersPage(selectedRoots: $selectedRoots)
-                            .frame(width: contentW)
-                            .frame(width: slotW)
-                        OnboardingLibraryLocationPage(libraryName: $libraryName, libraryDbDir: $libraryDbDir)
-                            .frame(width: contentW)
-                            .frame(width: slotW)
-                        OnboardingPreferencesPage(store: store)
-                            .frame(width: contentW)
-                            .frame(width: slotW)
-                        OnboardingExtensionsPage(store: store)
-                            .frame(width: contentW)
-                            .frame(width: slotW)
+                ScrollView {
+                    Group {
+                        switch step {
+                        case 0:
+                            OnboardingFoldersPage(selectedRoots: $selectedRoots)
+                        case 1:
+                            OnboardingLibraryLocationPage(libraryName: $libraryName, libraryDbDir: $libraryDbDir)
+                        default:
+                            OnboardingPreferencesPage(store: store)
+                        }
                     }
-                    .frame(maxHeight: .infinity, alignment: .center)
-                    .offset(x: -CGFloat(step) * slotW)
-                    .animation(POTagsTheme.motion(POTagsTheme.springPage, reduceMotion: reduceMotion), value: step)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 12)
                 }
-                .frame(maxWidth: 680, maxHeight: 500)
-                .mask(
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0.0),
-                            .init(color: .black, location: 0.07),
-                            .init(color: .black, location: 0.93),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxWidth: 560, maxHeight: 488)
 
                 Spacer(minLength: 12)
                 bottomBar
@@ -99,7 +79,6 @@ public struct OnboardingWizardView: View {
                     selectedRoots = existing
                 }
             }
-            store.modelDownloads.refresh(modelDir: store.preferences.externalModelDir)
         }
     }
 
@@ -167,37 +146,38 @@ public struct OnboardingWizardView: View {
                     advanceStep(to: step - 1)
                 }
                 .buttonStyle(QuietSecondaryButtonStyle())
+            }
+            Spacer()
 
-                Spacer()
-
-                if step < totalSteps - 1 {
-                    Button("继续") {
-                        advanceStep(to: step + 1)
-                    }
-                    .buttonStyle(PrimaryActionButtonStyle())
-                } else {
-                    Button(finalButtonTitle) {
-                        let name = libraryName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let finalName = name.isEmpty ? "我的图库" : name
-                        if isAlreadyIndexedWithSameConfig {
-                            Task {
-                                await store.finishOnboardingWithoutRescan(libraryName: finalName)
-                            }
-                            return
-                        }
-                        let roots = selectedRoots
-                        let dir = libraryDbDir
-                        store.scanTask?.cancel()
-                        store.scanTask = Task {
-                            await store.startLibraryScanAndEnter(
-                                libraryName: finalName,
-                                dbDir: dir,
-                                rootPaths: roots
-                            )
-                        }
-                    }
-                    .buttonStyle(PrimaryActionButtonStyle())
+            if step < totalSteps - 1 {
+                Button(step == 0 && selectedRoots.isEmpty ? "稍后添加" : "继续") {
+                    advanceStep(to: step + 1)
                 }
+                .buttonStyle(PrimaryActionButtonStyle())
+                .keyboardShortcut(.defaultAction)
+            } else {
+                Button(finalButtonTitle) {
+                    let name = libraryName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let finalName = name.isEmpty ? "我的图库" : name
+                    if isAlreadyIndexedWithSameConfig {
+                        Task {
+                            await store.finishOnboardingWithoutRescan(libraryName: finalName)
+                        }
+                        return
+                    }
+                    let roots = selectedRoots
+                    let dir = libraryDbDir
+                    store.scanTask?.cancel()
+                    store.scanTask = Task {
+                        await store.startLibraryScanAndEnter(
+                            libraryName: finalName,
+                            dbDir: dir,
+                            rootPaths: roots
+                        )
+                    }
+                }
+                .buttonStyle(PrimaryActionButtonStyle())
+                .keyboardShortcut(.defaultAction)
             }
         }
         .frame(maxWidth: 560)

@@ -13,9 +13,14 @@ public struct AsyncThumbnailView: View {
     let fallbackPixelSize: Int?
     let faceRect: FaceNormalizedRect?
 
-    @ViewState private var cgImage: CGImage?
-    @ViewState private var loadedKey: String = ""
-    @ViewState private var decodeFailed: Bool = false
+    private struct Presentation {
+        let key: String
+        let image: CGImage?
+    }
+
+    // Publish the image and its request identity together. A miss (including
+    // an offline miss) must never relabel the previous cell's image.
+    @ViewState private var presentation: Presentation?
 
     public init(
         filePath: String?,
@@ -34,14 +39,15 @@ public struct AsyncThumbnailView: View {
     }
 
     private var currentKey: String {
+        let key = "\(filePath ?? "")#\(mediaKind.rawValue)#\(maxPixelSize)#\(fallbackPixelSize ?? 0)#\(isOnline)"
         if let rect = faceRect {
             let qx = Int((rect.x * 1000).rounded())
             let qy = Int((rect.y * 1000).rounded())
             let qw = Int((rect.width * 1000).rounded())
             let qh = Int((rect.height * 1000).rounded())
-            return "\(filePath ?? "none")#\(maxPixelSize)#\(isOnline)#f:\(qx),\(qy),\(qw),\(qh)"
+            return "\(key)#f:\(qx),\(qy),\(qw),\(qh)"
         }
-        return "\(filePath ?? "none")#\(maxPixelSize)#\(isOnline)#0"
+        return key
     }
 
     private var immediateMemoryImage: CGImage? {
@@ -55,18 +61,13 @@ public struct AsyncThumbnailView: View {
         return ThumbnailCache.shared.cachedMemoryImage(for: filePath, maxPixelSize: maxPixelSize)
     }
 
-    private var finalDisplayedImage: CGImage? {
-        if loadedKey == currentKey, let cgImage {
-            return cgImage
-        }
-        return immediateMemoryImage
-    }
-
     public var body: some View {
+        let key = currentKey
+        let current = presentation?.key == key ? presentation : nil
         ZStack {
             POTagsTheme.surface(for: colorScheme)
 
-            if let img = finalDisplayedImage {
+            if let img = current?.image ?? immediateMemoryImage {
                 Color.clear
                     .overlay {
                         Image(decorative: img, scale: 1.0)
@@ -78,61 +79,46 @@ public struct AsyncThumbnailView: View {
                 Image(systemName: "externaldrive.badge.minus")
                     .font(POTagsTheme.iconLarge)
                     .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
-            } else if decodeFailed || filePath == nil {
+            } else if current != nil || filePath == nil {
                 Image(systemName: mediaKind.systemSymbol)
                     .font(POTagsTheme.iconLarge)
                     .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme).opacity(0.6))
             }
         }
-        .task(id: currentKey) {
-            let key = currentKey
-            decodeFailed = false
-
+        .onDisappear { presentation = nil }
+        .task(id: key) {
+            guard !Task.isCancelled else { return }
             guard let filePath else {
-                cgImage = nil
-                loadedKey = key
+                presentation = nil
                 return
             }
 
-            if let faceRect,
-               let cachedFace = ThumbnailCache.shared.cachedFaceImage(for: filePath, maxPixelSize: maxPixelSize, faceRect: faceRect) {
-                cgImage = cachedFace
-                loadedKey = key
+            let cache = ThumbnailCache.shared
+            if let faceRect, let image = cache.cachedFaceImage(
+                for: filePath, maxPixelSize: maxPixelSize, faceRect: faceRect
+            ) {
+                presentation = Presentation(key: key, image: image)
+                return
+            }
+            if let exact = cache.cachedMemoryImage(for: filePath, maxPixelSize: maxPixelSize) {
+                let image = Self.prepareAndCacheDisplayImage(exact, filePath: filePath, maxPixelSize: maxPixelSize, faceRect: faceRect)
+                presentation = Presentation(key: key, image: image)
                 return
             }
 
-            if let exact = ThumbnailCache.shared.cachedMemoryImage(for: filePath, maxPixelSize: maxPixelSize) {
-                let prepared = Self.prepareAndCacheDisplayImage(exact, filePath: filePath, maxPixelSize: maxPixelSize, faceRect: faceRect)
-                cgImage = prepared
-                loadedKey = key
-                return
-            }
+            let fallback = fallbackPixelSize.flatMap { cache.cachedMemoryImage(for: filePath, maxPixelSize: $0) }
+            let placeholder = fallback.map { Self.prepareDisplayImage($0, faceRect: faceRect) }
+            presentation = placeholder.map { Presentation(key: key, image: $0) }
+            guard isOnline else { return }
 
-            if let fb = fallbackPixelSize,
-               let placeholder = ThumbnailCache.shared.cachedMemoryImage(for: filePath, maxPixelSize: fb) {
-                cgImage = Self.prepareDisplayImage(placeholder, faceRect: faceRect)
-                loadedKey = key
-            }
-
-            guard isOnline else {
-                loadedKey = key
-                return
-            }
-
-            let loaded = await ThumbnailCache.shared.thumbnail(
-                for: filePath,
-                mediaKind: mediaKind,
-                maxPixelSize: maxPixelSize,
-                priority: .visible
+            let loaded = await cache.thumbnail(
+                for: filePath, mediaKind: mediaKind, maxPixelSize: maxPixelSize, priority: .visible
             )
             guard !Task.isCancelled else { return }
-            if let loaded {
-                cgImage = Self.prepareAndCacheDisplayImage(loaded, filePath: filePath, maxPixelSize: maxPixelSize, faceRect: faceRect)
-                decodeFailed = false
-            } else if cgImage == nil {
-                decodeFailed = true
-            }
-            loadedKey = key
+            let image = loaded.map { Self.prepareAndCacheDisplayImage(
+                $0, filePath: filePath, maxPixelSize: maxPixelSize, faceRect: faceRect
+            ) }
+            presentation = Presentation(key: key, image: image ?? placeholder)
         }
     }
 

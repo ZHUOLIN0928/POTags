@@ -40,34 +40,6 @@ public extension AppStore {
         )
     }
 
-    func testAndSwitchToUnixSocketRPC(switchImmediately: Bool) async -> (Bool, String) {
-        replaceRPCBackend(socketPath: rpcSocketPath)
-        do {
-            let ping = try await rpcBackend.systemPing()
-            rpcConnected = true
-            let msg = "已连接 · v\(ping.engineVersion)"
-            rpcPingStatusMessage = msg
-            if switchImmediately {
-                cancelBackgroundWorkers()
-                dataSourceMode = .unixSocketRPC
-                lightboxAssetId = nil
-                selection = .allPhotos
-                selectionState.clear()
-                await refreshAll()
-                showToast("已连接本地引擎")
-            }
-            return (true, msg)
-        } catch {
-            rpcConnected = false
-            let msg = "未检测到运行中的本地服务"
-            rpcPingStatusMessage = msg
-            if switchImmediately {
-                dataSourceMode = .localFolder
-            }
-            return (false, msg)
-        }
-    }
-
     // MARK: - Asset, Album, People & Root Mutations
 
     func resolveLocalFilePath(for assetId: String) async -> String? {
@@ -493,10 +465,15 @@ public extension AppStore {
     }
 
     func toggleFavorite(assetId: String) async {
-        var nowFav = false
+        let source = currentSource
+        guard let index = assetIndexById[assetId], index < assets.count else { return }
+        let nowFav = !assets[index].isFavorite
+        if dataSourceMode == .unixSocketRPC {
+            guard await commitRPCEdit(assetId: assetId, isFavorite: nowFav) else { return }
+        }
         if let idx = assetIndexById[assetId], idx < assets.count {
-            assets[idx].isFavorite.toggle()
-            nowFav = assets[idx].isFavorite
+            guard assets[idx].isFavorite != nowFav else { return }
+            assets[idx].isFavorite = nowFav
             if idx < gridItems.count { gridItems[idx].isFavorite = nowFav }
             if let cIdx = cachedAllAssetIndexById[assetId], cIdx < cachedAllAssets.count {
                 cachedAllAssets[cIdx].isFavorite = nowFav
@@ -512,15 +489,21 @@ public extension AppStore {
         }
         if dataSourceMode != .unixSocketRPC {
             _ = await localBackend.toggleFavorite(assetId: assetId)
+            guard currentSource == source else { return }
+            await mirrorLocalEdit(assetId: assetId, isFavorite: nowFav)
         }
-        await syncAssetUpdateToDaemon(localAssetId: assetId, isFavorite: nowFav)
+        guard currentSource == source else { return }
         if !nowFav && selection == .album("smart-favorites") {
             await refreshAssets()
         }
     }
 
     func setRating(assetId: String, rating: Int) async {
+        let source = currentSource
         let clamped = max(0, min(5, rating))
+        if dataSourceMode == .unixSocketRPC {
+            guard await commitRPCEdit(assetId: assetId, rating: clamped) else { return }
+        }
         if let idx = assetIndexById[assetId], idx < assets.count {
             assets[idx].rating = clamped
         }
@@ -534,8 +517,9 @@ public extension AppStore {
         }
         if dataSourceMode != .unixSocketRPC {
             _ = await localBackend.setRating(assetId: assetId, rating: clamped)
+            guard currentSource == source else { return }
+            await mirrorLocalEdit(assetId: assetId, rating: clamped)
         }
-        await syncAssetUpdateToDaemon(localAssetId: assetId, rating: clamped)
     }
 
     func revealInFinder(assetId: String) async {
