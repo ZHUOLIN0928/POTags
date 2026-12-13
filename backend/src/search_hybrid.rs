@@ -1,10 +1,11 @@
 use crate::{
     engine::asset_json_from_row,
     models::SearchFilters,
-    query_ops::{apply_date_bounds, push_clause, push_param, ASSET_COLS, ASSET_JOIN, LIBRARY_SCOPE, OCR_SQL},
+    query_ops::{push_param, ASSET_COLS, ASSET_JOIN, LIBRARY_SCOPE},
+    search_direct::{build_filter_clauses, direct_metadata_and_people_hits, fuzzy_rank_ids},
     search_ranking::{
-        adaptive_semantic_floor, best_fuzzy_match, classify_query_intent, match_meta_json,
-        QueryIntent, ScoreAccumulator, ScoredCandidate,
+        adaptive_semantic_floor, classify_query_intent, match_meta_json, QueryIntent,
+        ScoreAccumulator, ScoredCandidate,
     },
 };
 use anyhow::Result;
@@ -12,7 +13,6 @@ use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-const FUZZY_MIN_SCORE: f64 = 0.78;
 const SEMANTIC_HARD_FLOOR: f32 = 0.055;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,115 +272,6 @@ fn query_explicit_user_tags(
     Ok((pos, rej))
 }
 
-/// 毫秒级精确文件名、已命名人物、相机型号与拍摄日期直查（即使历史库尚未重建 FTS 也能即刻命中）。
-fn direct_metadata_and_people_hits(
-    conn: &Connection,
-    library_id: &str,
-    query: &str,
-    filters: &SearchFilters,
-    max_candidates: usize,
-) -> Result<Vec<(String, &'static str, f32)>> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut hits = Vec::new();
-    let terms: Vec<&str> = q
-        .split_whitespace()
-        .filter(|t| t.chars().count() >= 2)
-        .take(4)
-        .collect();
-    let like_pat = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-
-    // 1. 精确/包含人物姓名直查（支持完整查询或任一长词命中，按拍摄时间倒序截取）
-    {
-        let (mut clauses, mut values) = build_filter_clauses(library_id, filters);
-        let p_like = push_param(&mut values, SqlValue::Text(like_pat.clone()));
-        let p_lim = push_param(&mut values, SqlValue::Integer(max_candidates as i64));
-        clauses.push(format!(
-            "EXISTS (
-                SELECT 1 FROM analysis_face_observations o
-                JOIN analysis_face_identities i ON i.identity_id = o.identity_id
-                WHERE o.asset_id = a.asset_id
-                  AND i.display_name IS NOT NULL
-                  AND lower(i.display_name) LIKE {p_like} ESCAPE '\\'
-            )"
-        ));
-        let sql = format!(
-            "SELECT a.asset_id FROM logical_assets a WHERE {}
-             ORDER BY COALESCE(a.captured_at, a.imported_at) DESC, a.asset_id ASC LIMIT {p_lim}",
-            clauses.join(" AND ")
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values), |r| r.get::<_, String>(0))?;
-        for aid in rows.flatten() {
-            hits.push((aid, "person", 1.15));
-        }
-    }
-
-    // 2. 文件名 / 相机型号 / 拍摄日期直查（多词联合时要求每个长词分别匹配元数据或人物名）
-    if q.chars().count() >= 2 {
-        let (mut clauses, mut values) = build_filter_clauses(library_id, filters);
-        let mut term_preds = Vec::new();
-        let active_terms: Vec<&str> = if terms.len() >= 2 { terms } else { vec![q.as_str()] };
-        for t in active_terms {
-            let tp = push_param(&mut values, SqlValue::Text(format!("%{}%", t.replace('%', "\\%").replace('_', "\\_"))));
-            term_preds.push(format!(
-                "(lower(a.primary_filename) LIKE {tp} ESCAPE '\\'
-                  OR lower(coalesce(a.camera_make, '') || ' ' || coalesce(a.camera_model, '') || ' ' || coalesce(a.lens_model, '')) LIKE {tp} ESCAPE '\\'
-                  OR coalesce(a.captured_at, '') LIKE {tp} ESCAPE '\\'
-                  OR EXISTS (
-                      SELECT 1 FROM analysis_face_observations o2
-                      JOIN analysis_face_identities i2 ON i2.identity_id = o2.identity_id
-                      WHERE o2.asset_id = a.asset_id AND i2.display_name IS NOT NULL AND lower(i2.display_name) LIKE {tp} ESCAPE '\\'
-                  ))"
-            ));
-        }
-        let p_lim = push_param(&mut values, SqlValue::Integer(max_candidates as i64));
-        clauses.push(format!("({})", term_preds.join(" AND ")));
-        let sql = format!(
-            "SELECT a.asset_id, a.primary_filename FROM logical_assets a WHERE {}
-             ORDER BY COALESCE(a.captured_at, a.imported_at) DESC, a.asset_id ASC LIMIT {p_lim}",
-            clauses.join(" AND ")
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows.flatten() {
-            let (aid, fname) = row;
-            let fn_low = fname.to_lowercase();
-            if fn_low == q || fn_low.starts_with(&q) {
-                hits.push((aid, "filename", 1.30));
-            } else if fn_low.contains(&q) {
-                hits.push((aid, "filename", 1.05));
-            } else {
-                hits.push((aid, "camera", 0.95));
-            }
-        }
-    }
-    Ok(hits)
-}
-
-fn build_filter_clauses(
-    library_id: &str,
-    filters: &SearchFilters,
-) -> (Vec<String>, Vec<SqlValue>) {
-    let mut values = vec![SqlValue::Text(library_id.to_string())];
-    let mut clauses = vec![
-        "a.is_deleted = 0".to_string(),
-        "a.vault_state = 'none'".to_string(),
-        LIBRARY_SCOPE.to_string(),
-    ];
-    push_clause(&mut clauses, &mut values, "a.ai_provenance_kind =", filters.ai_provenance_kind.as_deref());
-    push_clause(&mut clauses, &mut values, "a.media_kind =", filters.media_kind.as_deref());
-    if let Some(has_ocr) = filters.has_ocr {
-        clauses.push(if has_ocr { OCR_SQL.to_string() } else { format!("NOT ({OCR_SQL})") });
-    }
-    apply_date_bounds(&mut clauses, &mut values, filters);
-    (clauses, values)
-}
-
 fn fts_rank_ids(
     conn: &Connection,
     library_id: &str,
@@ -414,69 +305,6 @@ fn fts_rank_ids(
         }
     }
     Ok(unique)
-}
-
-fn fuzzy_rank_ids(
-    conn: &Connection,
-    library_id: &str,
-    query: &str,
-    filters: &SearchFilters,
-    max_candidates: usize,
-) -> Result<Vec<(String, f64)>> {
-    let (clauses, values) = build_filter_clauses(library_id, filters);
-    let sql = format!(
-        "SELECT a.asset_id, a.primary_filename, COALESCE(a.location_label, ''),
-                COALESCE(a.camera_model, ''),
-                COALESCE((SELECT group_concat(s.text_summary, ' ') FROM asset_signals s
-                          WHERE s.asset_id = a.asset_id AND s.signal_type = 'ocr_text'
-                            AND length(trim(coalesce(s.text_summary, ''))) > 0), '')
-         FROM logical_assets a
-         WHERE {} ORDER BY COALESCE(a.captured_at, a.imported_at) DESC LIMIT 2000",
-        clauses.join(" AND ")
-    );
-    let q_terms: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .filter(|t| t.chars().count() >= 2)
-        .collect();
-    if q_terms.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(params_from_iter(values))?;
-    let mut scored: Vec<(String, f64)> = Vec::new();
-    while let Some(row) = rows.next()? {
-        let asset_id: String = row.get(0)?;
-        let haystack = format!(
-            "{} {} {} {}",
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?
-        )
-        .to_ascii_lowercase();
-        let tokens: Vec<&str> = haystack
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| s.chars().count() >= 2)
-            .collect();
-        let mut total_sim = 0.0f64;
-        let mut all_ok = true;
-        for term in &q_terms {
-            let best = best_fuzzy_match(term, &haystack, &tokens);
-            if best < FUZZY_MIN_SCORE {
-                all_ok = false;
-                break;
-            }
-            total_sim += best;
-        }
-        if all_ok {
-            scored.push((asset_id, total_sim / q_terms.len() as f64));
-        }
-    }
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-    scored.truncate(max_candidates);
-    Ok(scored)
 }
 
 fn filter_eligible_ids(

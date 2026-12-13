@@ -15,6 +15,8 @@ struct CachedVideoSegments {
     last_used: Instant,
     /// 与 `matrix` 按行一一对应：`(asset_id, start_ms, end_ms)`
     meta: Vec<(String, u64, u64)>,
+    /// 按 `asset_id` 索引到 `meta`/`matrix` 行下标，供秒级跳转零 SQL 直查
+    by_asset: HashMap<String, Vec<usize>>,
     matrix: Vec<f32>,
 }
 
@@ -110,6 +112,14 @@ fn load_segment_matrix(
     Ok((meta, matrix))
 }
 
+fn build_asset_index(meta: &[(String, u64, u64)]) -> HashMap<String, Vec<usize>> {
+    let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, (aid, _, _)) in meta.iter().enumerate() {
+        map.entry(aid.clone()).or_default().push(idx);
+    }
+    map
+}
+
 fn get_or_load_segments(
     conn: &Connection,
     library_id: &str,
@@ -121,11 +131,13 @@ fn get_or_load_segments(
     }
     let Some(cache_key) = db_cache_key(conn, library_id) else {
         let (meta, matrix) = load_segment_matrix(conn, library_id, dim, fp.0 as usize)?;
+        let by_asset = build_asset_index(&meta);
         return Ok(Some(Arc::new(CachedVideoSegments {
             fingerprint: fp,
             dim,
             last_used: Instant::now(),
             meta,
+            by_asset,
             matrix,
         })));
     };
@@ -140,11 +152,13 @@ fn get_or_load_segments(
         }
     }
     let (meta, matrix) = load_segment_matrix(conn, library_id, dim, fp.0.max(0) as usize)?;
+    let by_asset = build_asset_index(&meta);
     let entry = Arc::new(CachedVideoSegments {
         fingerprint: fp,
         dim,
         last_used: Instant::now(),
         meta,
+        by_asset,
         matrix,
     });
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -215,6 +229,37 @@ pub fn merge_video_segment_max_pool(
     combined.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     combined.truncate(top_k);
     Ok(combined)
+}
+
+/// 命中进程内分段矩阵缓存时，零 SQL 直接定位某条视频的最佳语义跳转片段 `[start_ms, end_ms]`。
+pub fn best_cached_segment(
+    conn: &Connection,
+    asset_id: &str,
+    query_vec: &[f32],
+    min_score: f32,
+) -> Option<Option<(u64, u64, f32)>> {
+    let db_file = conn.path().filter(|p| !p.is_empty() && *p != ":memory:")?;
+    let dim = query_vec.len();
+    let prefix = format!("{db_file}::");
+    let entry = {
+        let cache = VIDEO_SEG_CACHE.get()?;
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .find(|(k, v)| k.starts_with(&prefix) && v.dim == dim && v.by_asset.contains_key(asset_id))
+            .map(|(_, v)| Arc::clone(v))?
+    };
+    let rows = entry.by_asset.get(asset_id)?;
+    let mut best: Option<(u64, u64, f32)> = None;
+    for &idx in rows {
+        let (_, start_ms, end_ms) = entry.meta[idx];
+        let vec = &entry.matrix[idx * dim..(idx + 1) * dim];
+        let score = dot_product(query_vec, vec);
+        if score >= min_score && best.as_ref().is_none_or(|b| score > b.2) {
+            best = Some((start_ms, end_ms, score));
+        }
+    }
+    Some(best)
 }
 
 #[cfg(test)]

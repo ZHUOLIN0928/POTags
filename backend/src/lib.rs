@@ -59,6 +59,7 @@ pub mod scheduler_analysis;
 mod scheduler_writers;
 #[cfg(not(target_os = "macos"))]
 mod scheduler_quality;
+mod search_direct;
 pub mod search_hybrid;
 pub mod search_ranking;
 pub mod semantic_tags;
@@ -77,6 +78,8 @@ pub mod vault_transfer;
 #[cfg(target_os = "macos")]
 pub mod video_analysis;
 pub mod video_io;
+#[cfg(target_os = "macos")]
+mod video_persist;
 pub mod video_pipeline;
 pub mod video_segment_vectors;
 #[cfg(target_os = "macos")]
