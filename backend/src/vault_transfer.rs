@@ -154,7 +154,27 @@ impl Engine {
                 }
                 cleanup_paths.push(src_vault);
                 if let Some(tv) = thumb_vrel {
-                    cleanup_paths.push(vault_dir.join(tv));
+                    let thumb_src = vault_dir.join(tv);
+                    if thumb_src.is_file() {
+                        let thumb_rel: Option<String> = {
+                            let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+                            db.conn
+                                .query_row(
+                                    "SELECT thumb_rel_path FROM logical_assets WHERE asset_id = ?1",
+                                    [&asset_id],
+                                    |r| r.get::<_, Option<String>>(0),
+                                )
+                                .ok()
+                                .flatten()
+                        };
+                        if let Some(rel) = thumb_rel.filter(|s| !s.is_empty()) {
+                            let db_path = self.db_path();
+                            let base = db_path.parent().unwrap_or_else(|| Path::new("."));
+                            let thumb_dst = base.join(&rel);
+                            let _ = decrypt_file_atomic(&master, &thumb_src, &thumb_dst, &format!("thumb|{asset_id}"));
+                        }
+                    }
+                    cleanup_paths.push(thumb_src);
                 }
             }
             {

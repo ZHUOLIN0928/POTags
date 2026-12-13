@@ -10,18 +10,20 @@ use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{self, Cursor, Write},
+    io::{self, Cursor, Read, Write},
     path::{Component, Path, PathBuf},
 };
 use tar::{Archive, Builder, Header};
 
 const ENC_MAGIC_V1: &[u8] = b"POTAGSENC1";
 const ENC_MAGIC_V2: &str = "POTAGSENC2";
-const ARGON2_M_COST: u32 = 19_456;
-const ARGON2_T_COST: u32 = 2;
-const ARGON2_P_COST: u32 = 1;
+pub(crate) const ARGON2_M_COST: u32 = 19_456;
+pub(crate) const ARGON2_T_COST: u32 = 2;
+pub(crate) const ARGON2_P_COST: u32 = 1;
 
-fn derive_cipher(
+pub(crate) use crate::export_stream_crypto::{encrypt_manifest_to_file, unpack_encrypted_archive_file};
+
+pub(crate) fn derive_cipher(
     passphrase: &str,
     salt: &[u8],
     m_cost: u32,
@@ -145,7 +147,7 @@ fn decrypt_archive_v1(rest: &[u8], passphrase: &str) -> Result<Vec<u8>> {
         .map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))
 }
 
-fn parse_kdf_costs(spec: &str) -> Result<(u32, u32, u32)> {
+pub(crate) fn parse_kdf_costs(spec: &str) -> Result<(u32, u32, u32)> {
     let mut nums = spec.split(',');
     let m_cost = nums
         .next()
@@ -195,10 +197,20 @@ pub(crate) fn write_tar<W: Write>(writer: W, manifest: &ExportManifest) -> Resul
 }
 
 pub(crate) fn safe_unpack_tar(tar_bytes: &[u8], restore_dir: &Path) -> Result<()> {
+    safe_unpack_tar_reader(Cursor::new(tar_bytes), restore_dir)
+}
+
+pub(crate) fn safe_unpack_tar_reader<R: Read>(reader: R, restore_dir: &Path) -> Result<()> {
     fs::create_dir_all(restore_dir)?;
-    let mut archive = Archive::new(Cursor::new(tar_bytes));
+    let mut archive = Archive::new(reader);
     for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
+        let mut entry = entry_res.map_err(|e| {
+            if e.to_string().contains("CRYPTO_AUTH_FAILED") {
+                anyhow!("CRYPTO_AUTH_FAILED")
+            } else {
+                anyhow!(e)
+            }
+        })?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
@@ -216,7 +228,13 @@ pub(crate) fn safe_unpack_tar(tar_bytes: &[u8], restore_dir: &Path) -> Result<()
         }
         let dest = restore_dir.join(&rel);
         fs::create_dir_all(dest.parent().unwrap_or(restore_dir))?;
-        io::copy(&mut entry, &mut File::create(&dest)?)?;
+        io::copy(&mut entry, &mut File::create(&dest)?).map_err(|e| {
+            if e.to_string().contains("CRYPTO_AUTH_FAILED") {
+                anyhow!("CRYPTO_AUTH_FAILED")
+            } else {
+                anyhow!(e)
+            }
+        })?;
     }
     Ok(())
 }
@@ -292,16 +310,41 @@ pub(crate) fn build_xmp(asset: &ExportAsset) -> String {
     }
 
     let mut subjects = Vec::new();
-    let candidates = [
+    let mut push_subject = |val: String| {
+        let t = val.trim();
+        if !t.is_empty() && !subjects.iter().any(|s| s == t) {
+            subjects.push(t.to_string());
+        }
+    };
+    for item in [
         (asset.ai_provenance_kind != "unknown").then(|| asset.ai_provenance_kind.clone()),
         asset.is_favorite.then(|| "favorite".to_string()),
         ai_sig,
         asset.location_label.clone(),
-        join_signals(&asset.signals, "face_summary"),
-    ];
-    for item in candidates.into_iter().flatten() {
-        if !subjects.contains(&item) {
-            subjects.push(item);
+    ]
+    .into_iter()
+    .flatten()
+    {
+        push_subject(item);
+    }
+    // 写入真实物体/自动场景标签与已命名人物姓名（剔除“检测到 N 张人脸”模板噪音）
+    for sig in &asset.signals {
+        if matches!(sig.extractor_name.as_str(), "potags_auto_tags" | "opencv_zoo_yolox_s") {
+            if let Some(summary) = sig.text_summary.as_deref() {
+                for tok in summary.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '·' | '/')) {
+                    push_subject(tok.to_string());
+                }
+            }
+        } else if sig.signal_type == "face_summary" {
+            if let Ok(v) = serde_json::from_str::<Value>(&sig.payload_json) {
+                if let Some(faces) = v["faces"].as_array() {
+                    for f in faces {
+                        if let Some(name) = f["display_name"].as_str() {
+                            push_subject(name.to_string());
+                        }
+                    }
+                }
+            }
         }
     }
     if !subjects.is_empty() {

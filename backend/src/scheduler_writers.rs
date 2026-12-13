@@ -42,6 +42,28 @@ pub(crate) fn mark_cap_transient_or_failed(
     Ok(next_status == "failed")
 }
 
+/// 确保资产在 `fts_asset_search` 中拥有正确分词的文件名与地点基线记录（避免中文文件名直接落原串导致无法子串命中）。
+pub(crate) fn ensure_fts_row(tx: &Transaction<'_>, asset_id: &str) -> Result<()> {
+    let row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT primary_filename, coalesce(location_label, '')
+             FROM logical_assets
+             WHERE asset_id = ?1 AND vault_state = 'none' AND is_deleted = 0
+               AND NOT EXISTS (SELECT 1 FROM fts_asset_search f WHERE f.asset_id = logical_assets.asset_id)",
+            [asset_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((fname, loc)) = row {
+        tx.execute(
+            "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
+             VALUES(?1, ?2, ?3, '', '', '')",
+            params![asset_id, crate::text_index::tokenize(&fname), crate::text_index::tokenize(&loc)],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn write_ocr(
     tx: &Transaction<'_>,
     asset_id: &str,

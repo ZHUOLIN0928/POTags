@@ -10,6 +10,7 @@ pub mod eval;
 pub mod export_crypto;
 pub mod export_ops;
 pub mod export_restore;
+mod export_stream_crypto;
 mod resumable_export;
 pub mod face_model;
 pub mod faces;

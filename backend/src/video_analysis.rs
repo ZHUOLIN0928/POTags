@@ -428,6 +428,14 @@ impl Engine {
                          VALUES(?1, ?2, ?3, 'failed', ?4)",
                         params![asset_id, vcap, vver, now],
                     )?;
+                    if siglip2::vision_available() {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at)
+                             VALUES(?1, ?2, ?3, 'failed', ?4)",
+                            params![asset_id, scap, sver, now],
+                        )?;
+                        advance_job(&tx, library_id, "semantic_embed", true, &now)?;
+                    }
                     advance_job(&tx, library_id, "ocr_extract", true, &now)?;
                     advance_job(&tx, library_id, "ai_provenance", true, &now)?;
                 }

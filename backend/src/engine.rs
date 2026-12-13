@@ -39,6 +39,13 @@ impl Drop for RootScanGuard {
 impl Engine {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let db = Database::open(path)?;
+        // 启动清理上次崩溃或强杀残留的保险箱临时解密预览目录，防止明文预览滞留磁盘
+        if let Some(base) = db.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let stale_preview = base.join(".potags-vault").join(".unlocked_preview");
+            if stale_preview.is_dir() {
+                let _ = std::fs::remove_dir_all(&stale_preview);
+            }
+        }
         let now = Database::now();
         // 启动真断点恢复：将上次退出/崩溃中断的 running 计算任务复位为 queued（严禁假标 completed 丢文件），
         // 保留真实 processed_items 与 job_checkpoints 断点游标，由调度器自动续跑。

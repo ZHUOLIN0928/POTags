@@ -1,7 +1,7 @@
 use crate::{
     db::Database,
     engine::{uuid, Engine},
-    export_crypto::{decrypt_archive, join_signals, path_to_slash, safe_rel_path, safe_unpack_tar},
+    export_crypto::{join_signals, path_to_slash, safe_rel_path, unpack_encrypted_archive_file},
     export_ops::{assign_unique_export_paths, resolve_alias_chain, ExportAsset, ExportFile, ExportManifest, ExportSignal},
     models::RestoreParams,
     text_index::tokenize,
@@ -24,10 +24,9 @@ impl Engine {
             return Err(anyhow!("CRYPTO_AUTH_FAILED"));
         }
 
-        let raw = fs::read(archive_path).map_err(|_| anyhow!("INVALID_PARAMS"))?;
         let restore_dir = Path::new(&p.restore_dir);
-        safe_unpack_tar(&decrypt_archive(&raw, &p.passphrase_ref)?, restore_dir)?;
-        let archive_b3 = blake3::hash(&raw).to_hex().to_string();
+        unpack_encrypted_archive_file(archive_path, &p.passphrase_ref, restore_dir)?;
+        let archive_b3 = crate::scanner::full_blake3(archive_path)?;
         let lib_id = format!("lib-{}", uuid());
         let root_id = format!("root-{}", uuid());
         let manifest = fs::read(restore_dir.join("potags-manifest.json"))
@@ -345,6 +344,7 @@ fn restore_from_manifest(
                 tokenize(&tags),
             ],
         )?;
+        let _ = crate::semantic_tags::rebuild_asset_tags_fts(tx, &asset_id);
     }
     Ok(manifest.assets.len())
 }

@@ -119,9 +119,17 @@ pub fn classify_query_intent(query: &str) -> QueryIntent {
     QueryIntent::General
 }
 
-/// 安全的中文/多语言 FTS5 查询构造：去除会截断“里约/到达/存在”等实词的粗暴 `trim_matches`，
-/// 仅剥离常见长口语虚词并生成精准分词子句。
+/// 安全的中文/多语言 FTS5 查询构造：不粗暴截断“在职证明/去年”等实词，支持句中“的”拆词与 4+ 字无空格中文二元切片召回。
 pub fn build_safe_fts_query(query: &str) -> Option<String> {
+    build_fts_query_mode(query, false)
+}
+
+/// 宽松 OR 模式 FTS5 查询（仅在严格多词 AND 交集返回 0 条时作为高召回回退，由 BM25 自然排序）。
+pub fn build_relaxed_fts_query(query: &str) -> Option<String> {
+    build_fts_query_mode(query, true)
+}
+
+fn build_fts_query_mode(query: &str, force_or: bool) -> Option<String> {
     let mut cleaned = query.trim().to_string();
     for filler in [
         "拍摄的照片",
@@ -138,8 +146,25 @@ pub fn build_safe_fts_query(query: &str) -> Option<String> {
             cleaned = cleaned.replace(filler, " ");
         }
     }
-    // 把句中连接虚词（仅在其前后都有实词时）替换为空格，不破坏词头/词尾实词
-    let protected = ["里约", "到达", "存在", "所在", "过去", "下去", "回来", "里面", "那里", "这里"];
+    // 将句中连接字“的”（仅在前后均有汉字/字母数字时）替换为空格，如“海边的日落”->“海边 日落”
+    let chars: Vec<char> = cleaned.chars().collect();
+    if chars.len() >= 3 && chars.contains(&'的') {
+        let mut rebuilt = String::with_capacity(cleaned.len() + 4);
+        for (i, &c) in chars.iter().enumerate() {
+            if c == '的'
+                && i > 0
+                && i + 1 < chars.len()
+                && !chars[i - 1].is_whitespace()
+                && !chars[i + 1].is_whitespace()
+            {
+                rebuilt.push(' ');
+            } else {
+                rebuilt.push(c);
+            }
+        }
+        cleaned = rebuilt;
+    }
+
     let mut parts = Vec::new();
     for raw in cleaned.split(|c: char| {
         c.is_whitespace() || matches!(c, ',' | '，' | '、' | '+' | '/' | ';' | '；' | '|')
@@ -148,14 +173,8 @@ pub fn build_safe_fts_query(query: &str) -> Option<String> {
         if token.is_empty() {
             continue;
         }
-        let is_protected = protected.iter().any(|p| token.contains(p));
-        if !is_protected && token.chars().count() >= 3 {
-            if token.starts_with('在') || token.starts_with('去') {
-                token = token.chars().skip(1).collect();
-            }
-            if token.ends_with('的') && token.chars().count() >= 3 {
-                token.pop();
-            }
+        if token.ends_with('的') && token.chars().count() >= 3 {
+            token.pop();
         }
         let tokenized = crate::text_index::tokenize(&token);
         let words: Vec<&str> = tokenized
@@ -167,7 +186,18 @@ pub fn build_safe_fts_query(query: &str) -> Option<String> {
         }
         let phrase = format!("\"{}\"*", words.join(" "));
         let escaped = token.replace('\0', "").replace('"', "\"\"");
-        if words.len() == 1 && words[0] == escaped {
+        let cjk_chars: Vec<char> = token
+            .chars()
+            .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
+            .collect();
+        // 对 >=4 字无空格中文短语（如“海边日落剪影”）补充重叠二元词 OR 子句，兼顾整词高分与拆词召回
+        if cjk_chars.len() >= 4 && cjk_chars.len() == token.chars().count() {
+            let mut sub = vec![phrase, format!("\"{escaped}\"*")];
+            for win in cjk_chars.windows(2).take(8) {
+                sub.push(format!("\"{} {}\"", win[0], win[1]));
+            }
+            parts.push(format!("({})", sub.join(" OR ")));
+        } else if words.len() == 1 && words[0] == escaped {
             parts.push(phrase);
         } else {
             parts.push(format!("({phrase} OR \"{escaped}\"*)"));
@@ -176,8 +206,7 @@ pub fn build_safe_fts_query(query: &str) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
-    // 多词优先 AND 精确交集；超过 3 个长句词时改用 OR 交由 BM25 与动态权重排序，避免单字未命中导致 FTS 零结果
-    if parts.len() <= 3 {
+    if !force_or && parts.len() <= 3 {
         Some(parts.join(" AND "))
     } else {
         Some(parts.join(" OR "))

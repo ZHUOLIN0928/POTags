@@ -108,9 +108,17 @@ pub fn hybrid_search_phased(
         acc.add(id, channel, strength);
     }
     if let Some(expr) = fts_expr {
-        let fts_hits = fts_rank_ids(conn, library_id, expr, filters, max_candidates)?;
+        let mut fts_hits = fts_rank_ids(conn, library_id, expr, filters, max_candidates)?;
+        let mut base_strength = 0.92f32;
+        // 若严格多词 AND 交集返回 0 命中（例如“海边 日落”中一词在 FTS、一词靠语义），回退到 OR 由 BM25 排序
+        if fts_hits.is_empty() && expr.contains(" AND ") {
+            if let Some(relaxed) = crate::search_ranking::build_relaxed_fts_query(trimmed) {
+                fts_hits = fts_rank_ids(conn, library_id, &relaxed, filters, max_candidates)?;
+                base_strength = 0.72;
+            }
+        }
         for (rank, id) in fts_hits.into_iter().enumerate() {
-            let strength = 0.92 / (1.0 + (rank as f32) * 0.045);
+            let strength = base_strength / (1.0 + (rank as f32) * 0.045);
             acc.add(id, "fts", strength);
         }
     }
@@ -239,16 +247,18 @@ fn query_explicit_user_tags(
          FROM analysis_user_tags u
          JOIN logical_assets a ON a.asset_id = u.asset_id
          WHERE u.tag != '__note__'
+           AND (lower(u.tag) = ?2 OR instr(?2, lower(u.tag)) > 0 OR instr(lower(u.tag), ?2) > 0)
            AND a.is_deleted = 0 AND a.vault_state = 'none'
            AND {LIBRARY_SCOPE}"
     ))?;
-    let mut rows = stmt.query([library_id])?;
+    let mut rows = stmt.query(rusqlite::params![library_id, q])?;
     while let Some(row) = rows.next()? {
         let aid: String = row.get(0)?;
         let tag_low = row.get::<_, String>(1)?.to_lowercase();
         let pol: i64 = row.get(2)?;
         let tag_len = tag_low.chars().count();
         let matched = tag_low == q
+            || (tag_len == 1 && !tag_low.is_ascii() && q.contains(&tag_low))
             || (tag_len >= 2 && q.contains(&tag_low))
             || (q_len >= 2 && tag_low.contains(&q));
         if matched {
@@ -418,7 +428,8 @@ fn fuzzy_rank_ids(
         "SELECT a.asset_id, a.primary_filename, COALESCE(a.location_label, ''),
                 COALESCE(a.camera_model, ''),
                 COALESCE((SELECT group_concat(s.text_summary, ' ') FROM asset_signals s
-                          WHERE s.asset_id = a.asset_id AND s.text_summary IS NOT NULL), '')
+                          WHERE s.asset_id = a.asset_id AND s.signal_type = 'ocr_text'
+                            AND length(trim(coalesce(s.text_summary, ''))) > 0), '')
          FROM logical_assets a
          WHERE {} ORDER BY COALESCE(a.captured_at, a.imported_at) DESC LIMIT 2000",
         clauses.join(" AND ")

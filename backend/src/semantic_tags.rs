@@ -280,12 +280,11 @@ pub fn rebuild_asset_tags_fts(conn: &Connection, asset_id: &str) -> Result<()> {
     }
 
     let mut parts: Vec<String> = Vec::new();
-    // 剔除噪音模板信号（face_summary 的“检测到 N 张人脸”与隐私检测报告）
+    // 剔除噪音模板信号（face_summary 的“检测到 N 张人脸”），保留 potags_privacy_guard 干净的证件/票据类型摘要（如“身份证/发票/车票机票”）进 FTS5 秒搜
     let mut stmt = conn.prepare(
         "SELECT text_summary FROM asset_signals
          WHERE asset_id = ?1
            AND signal_type NOT IN ('ocr_text', 'ai_provenance', 'c2pa_manifest', 'semantic_embedding', 'quality_score', 'phash', 'face_summary')
-           AND extractor_name != 'potags_privacy_guard'
            AND text_summary IS NOT NULL AND trim(text_summary) != ''",
     )?;
     for summary in stmt

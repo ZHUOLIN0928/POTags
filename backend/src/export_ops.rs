@@ -2,7 +2,8 @@ use crate::{
     db::Database,
     engine::{uuid, Engine},
     export_crypto::{
-        build_xmp, encrypt_archive, normalize_rel_key, path_to_slash, safe_rel_path, write_tar,
+        build_xmp, encrypt_manifest_to_file, normalize_rel_key, path_to_slash, safe_rel_path,
+        write_tar,
     },
     export_restore::load_export_assets,
     models::ExportCreateParams,
@@ -150,10 +151,8 @@ impl Engine {
             }
             _ => {
                 let archive_path = resolve_encrypted_target(target)?;
-                let tar_bytes = write_tar(Vec::new(), &manifest)?;
-                let (archive, kdf_params) = encrypt_archive(&tar_bytes, secret.unwrap())?;
-                fs::write(&archive_path, &archive)?;
-                let hash = blake3::hash(&archive).to_hex().to_string();
+                let kdf_params = encrypt_manifest_to_file(&manifest, &archive_path, secret.unwrap())?;
+                let hash = crate::scanner::full_blake3(&archive_path)?;
                 (
                     archive_path.to_string_lossy().into_owned(),
                     Some("xchacha20-poly1305".to_string()),

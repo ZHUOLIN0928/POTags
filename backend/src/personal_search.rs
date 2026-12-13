@@ -55,19 +55,17 @@ pub fn search_personal_feedback(
 
     let mut positive_ids = HashSet::new();
     let mut rejected_ids = HashSet::new();
-    let mut ustmt = conn.prepare(
+    let mut ustmt = conn.prepare(&format!(
         "SELECT u.asset_id, u.tag, u.polarity
          FROM analysis_user_tags u
          JOIN logical_assets a ON a.asset_id = u.asset_id
          WHERE u.tag != '__note__'
+           AND (lower(u.tag) = ?2 OR instr(?2, lower(u.tag)) > 0 OR instr(lower(u.tag), ?2) > 0)
            AND a.is_deleted = 0 AND a.vault_state = 'none'
-           AND (a.origin_library_id = ?1 OR EXISTS (
-               SELECT 1 FROM libraries l
-               WHERE l.library_id = a.origin_library_id AND l.merge_state = 'merged_attached'
-                 AND EXISTS (SELECT 1 FROM libraries p WHERE p.library_id = ?1 AND p.is_primary = 1)
-           ))",
-    )?;
-    let mut urows = ustmt.query([library_id])?;
+           AND {}",
+        crate::query_ops::LIBRARY_SCOPE
+    ))?;
+    let mut urows = ustmt.query(params![library_id, q])?;
     let q_len = q.chars().count();
     while let Some(row) = urows.next()? {
         let aid: String = row.get(0)?;
@@ -75,6 +73,7 @@ pub fn search_personal_feedback(
         let pol: i64 = row.get(2)?;
         let tag_len = tag_low.chars().count();
         let matched = tag_low == q
+            || (tag_len == 1 && !tag_low.is_ascii() && q.contains(&tag_low))
             || (tag_len >= 2 && q.contains(&tag_low))
             || (q_len >= 2 && tag_low.contains(&q));
         if matched {
@@ -117,9 +116,13 @@ pub fn search_personal_concepts_with_rejections(
         let tag_low = tag.to_lowercase();
         let tag_len = tag_low.chars().count();
         let matches = tag_low == q
+            || (tag_len == 1 && !tag_low.is_ascii() && q.contains(&tag_low))
             || (tag_len >= 2 && q.contains(&tag_low))
             || (q_len >= 2 && tag_low.contains(&q))
-            || terms.iter().any(|t| t.chars().count() >= 2 && (tag_low == *t || tag_low.contains(t)));
+            || terms.iter().any(|t| {
+                let tl = t.chars().count();
+                tag_low == *t || (tl >= 2 && tag_low.contains(t))
+            });
         if matches {
             let pos = decode_vec(&row.get::<_, Vec<u8>>(1)?);
             let neg = row.get::<_, Option<Vec<u8>>>(2)?.map(|b| decode_vec(&b));
@@ -215,7 +218,7 @@ pub fn compute_adaptive_threshold(pos_vecs: &[Vec<f32>], centroid: Option<&[f32]
         return DEFAULT_THRESHOLD;
     }
     let min_sim = pos_vecs.iter().map(|v| dot_vec(v, c)).fold(f32::INFINITY, f32::min);
-    (min_sim - 0.08).clamp(0.54, 0.78)
+    (min_sim - 0.08).clamp(0.52, 0.70)
 }
 
 pub fn mean_normalize(vecs: &[Vec<f32>]) -> Option<Vec<f32>> {

@@ -9,13 +9,15 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::Write,
+    io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 const VAULT_FILE_MAGIC: &str = "POTAGSVAULT1";
+const VAULT_STREAM_MAGIC: &str = "POTAGSVAULT2";
+const VAULT_STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const WRAP_AAD: &[u8] = b"POTAGS_VAULT_MASTER_KEY_WRAP_V1";
 const ARGON2_M_COST: u32 = 19_456;
 const ARGON2_T_COST: u32 = 2;
@@ -210,8 +212,33 @@ pub fn setup_vault_config(
     Ok(master_key)
 }
 
-/// 原子加密单个文件到 `.pvault`，写完落盘后才允许移除明文。格式：`POTAGSVAULT1|<aad>\0<24B nonce><AEAD ct>`
+fn chunk_nonce(base: &[u8; 24], index: u64) -> [u8; 24] {
+    let mut n = *base;
+    let idx_bytes = index.to_le_bytes();
+    for i in 0..8 {
+        n[16 + i] ^= idx_bytes[i];
+    }
+    n
+}
+
+fn chunk_aad(header: &[u8], index: u64, is_final: bool) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(header.len() + 9);
+    aad.extend_from_slice(header);
+    aad.extend_from_slice(&index.to_le_bytes());
+    aad.push(u8::from(is_final));
+    aad
+}
+
+/// 原子加密单个文件到 `.pvault`，写完落盘后才允许移除明文：
+/// - `<= 4 MiB`：沿用单块 `POTAGSVAULT1|<aad>\0<24B nonce><AEAD ct>`；
+/// - `> 4 MiB`（如 4K 视频 / ProRAW）：自动切换 4 MiB 分块流式 `POTAGSVAULT2` 恒定内存加解密与校验，严防 16GB OOM。
 pub fn encrypt_file_atomic(master_key: &[u8; 32], src: &Path, dst: &Path, aad: &str) -> Result<u64> {
+    let file_len = fs::metadata(src)
+        .with_context(|| format!("读取待加密原件失败: {}", src.display()))?
+        .len();
+    if file_len > VAULT_STREAM_CHUNK_BYTES as u64 {
+        return encrypt_file_streaming_atomic(master_key, src, dst, aad, VAULT_STREAM_CHUNK_BYTES);
+    }
     let plaintext = fs::read(src).with_context(|| format!("读取待加密原件失败: {}", src.display()))?;
     let mut nonce = [0u8; 24];
     OsRng.fill_bytes(&mut nonce);
@@ -238,7 +265,149 @@ pub fn encrypt_file_atomic(master_key: &[u8; 32], src: &Path, dst: &Path, aad: &
     Ok(plaintext.len() as u64)
 }
 
+pub fn encrypt_file_streaming_atomic(
+    master_key: &[u8; 32],
+    src: &Path,
+    dst: &Path,
+    aad: &str,
+    chunk_size: usize,
+) -> Result<u64> {
+    let chunk_size = chunk_size.max(1024);
+    let mut base_nonce = [0u8; 24];
+    OsRng.fill_bytes(&mut base_nonce);
+    let header = format!("{VAULT_STREAM_MAGIC}|{aad}");
+    let cipher = XChaCha20Poly1305::new_from_slice(master_key).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dst.with_extension("pvault.tmp");
+    let total_plain = {
+        let mut reader = BufReader::new(File::open(src).with_context(|| format!("读取待加密原件失败: {}", src.display()))?);
+        let mut writer = BufWriter::new(File::create(&tmp)?);
+        writer.write_all(header.as_bytes())?;
+        writer.write_all(&[0])?;
+        writer.write_all(&base_nonce)?;
+        let mut buf = vec![0u8; chunk_size];
+        let mut next_buf = vec![0u8; chunk_size];
+        let mut cur_len = read_full_or_eof(&mut reader, &mut buf)?;
+        let mut chunk_idx = 0u64;
+        let mut total = 0u64;
+        loop {
+            let next_len = if cur_len == 0 { 0 } else { read_full_or_eof(&mut reader, &mut next_buf)? };
+            let is_final = next_len == 0;
+            let nonce = chunk_nonce(&base_nonce, chunk_idx);
+            let c_aad = chunk_aad(header.as_bytes(), chunk_idx, is_final);
+            let ct = cipher
+                .encrypt(XNonce::from_slice(&nonce), Payload { msg: &buf[..cur_len], aad: &c_aad })
+                .map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
+            writer.write_all(&[u8::from(is_final)])?;
+            writer.write_all(&(ct.len() as u32).to_le_bytes())?;
+            writer.write_all(&ct)?;
+            total += cur_len as u64;
+            if is_final {
+                break;
+            }
+            std::mem::swap(&mut buf, &mut next_buf);
+            cur_len = next_len;
+            chunk_idx += 1;
+        }
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        total
+    };
+    fs::rename(&tmp, dst)?;
+    // 流式二次校验落盘密文 AEAD 完整性（恒定 4 MiB 内存，绝不整文件读入 RAM）
+    let verified_len = decrypt_stream_to_sink(master_key, dst, aad, &mut std::io::sink())?;
+    ensure!(verified_len == total_plain, "CRYPTO_AUTH_FAILED");
+    Ok(total_plain)
+}
+
+fn read_full_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = reader.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+fn decrypt_stream_to_sink<W: Write>(
+    master_key: &[u8; 32],
+    src: &Path,
+    expected_aad: &str,
+    out: &mut W,
+) -> Result<u64> {
+    let mut reader = BufReader::new(File::open(src).with_context(|| format!("读取保险箱密文失败: {}", src.display()))?);
+    let mut header_bytes = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        if reader.read(&mut b)? == 0 || header_bytes.len() > 4096 {
+            return Err(anyhow!("CRYPTO_AUTH_FAILED"));
+        }
+        if b[0] == 0 {
+            break;
+        }
+        header_bytes.push(b[0]);
+    }
+    let expected_header = format!("{VAULT_STREAM_MAGIC}|{expected_aad}");
+    if header_bytes != expected_header.as_bytes() {
+        return Err(anyhow!("CRYPTO_AUTH_FAILED"));
+    }
+    let mut base_nonce = [0u8; 24];
+    reader.read_exact(&mut base_nonce).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
+    let cipher = XChaCha20Poly1305::new_from_slice(master_key).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
+    let mut chunk_idx = 0u64;
+    let mut total = 0u64;
+    let mut ct_buf = Vec::new();
+    loop {
+        let mut frame = [0u8; 5];
+        reader.read_exact(&mut frame).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
+        let is_final = match frame[0] {
+            0 => false,
+            1 => true,
+            _ => return Err(anyhow!("CRYPTO_AUTH_FAILED")),
+        };
+        let ct_len = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
+        if ct_len < 16 || ct_len > VAULT_STREAM_CHUNK_BYTES + 1024 {
+            return Err(anyhow!("CRYPTO_AUTH_FAILED"));
+        }
+        ct_buf.resize(ct_len, 0);
+        reader.read_exact(&mut ct_buf).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
+        let nonce = chunk_nonce(&base_nonce, chunk_idx);
+        let c_aad = chunk_aad(&header_bytes, chunk_idx, is_final);
+        let plain = cipher
+            .decrypt(XNonce::from_slice(&nonce), Payload { msg: &ct_buf, aad: &c_aad })
+            .map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
+        out.write_all(&plain)?;
+        total += plain.len() as u64;
+        if is_final {
+            let mut trailing = [0u8; 1];
+            if reader.read(&mut trailing)? != 0 {
+                return Err(anyhow!("CRYPTO_AUTH_FAILED"));
+            }
+            break;
+        }
+        chunk_idx += 1;
+    }
+    Ok(total)
+}
+
+fn is_stream_vault_file(src: &Path) -> Result<bool> {
+    let mut f = File::open(src).with_context(|| format!("读取保险箱密文失败: {}", src.display()))?;
+    let mut prefix = [0u8; 13];
+    let n = f.read(&mut prefix)?;
+    Ok(n == 13 && &prefix == b"POTAGSVAULT2|")
+}
+
 pub fn decrypt_file_bytes(master_key: &[u8; 32], src: &Path, expected_aad: &str) -> Result<Vec<u8>> {
+    if is_stream_vault_file(src)? {
+        let mut out = Vec::new();
+        decrypt_stream_to_sink(master_key, src, expected_aad, &mut out)?;
+        return Ok(out);
+    }
     let raw = fs::read(src).with_context(|| format!("读取保险箱密文失败: {}", src.display()))?;
     let nul = raw.iter().position(|&b| b == 0).ok_or_else(|| anyhow!("CRYPTO_AUTH_FAILED"))?;
     if raw.len() < nul + 1 + 24 + 16 {
@@ -258,15 +427,61 @@ pub fn decrypt_file_bytes(master_key: &[u8; 32], src: &Path, expected_aad: &str)
 }
 
 pub fn decrypt_file_atomic(master_key: &[u8; 32], src: &Path, dst: &Path, expected_aad: &str) -> Result<u64> {
-    let plain = decrypt_file_bytes(master_key, src, expected_aad)?;
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
     let tmp = dst.with_extension("potags-restore.tmp");
-    let mut f = File::create(&tmp)?;
-    f.write_all(&plain)?;
-    f.sync_all()?;
-    drop(f);
+    let written = if is_stream_vault_file(src)? {
+        let mut f = BufWriter::new(File::create(&tmp)?);
+        let res = decrypt_stream_to_sink(master_key, src, expected_aad, &mut f);
+        match res {
+            Ok(n) => {
+                f.flush()?;
+                f.get_ref().sync_all()?;
+                n
+            }
+            Err(err) => {
+                drop(f);
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+        }
+    } else {
+        let plain = decrypt_file_bytes(master_key, src, expected_aad)?;
+        let mut f = File::create(&tmp)?;
+        f.write_all(&plain)?;
+        f.sync_all()?;
+        plain.len() as u64
+    };
     fs::rename(&tmp, dst)?;
-    Ok(plain.len() as u64)
+    Ok(written)
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn vault_v2_streaming_roundtrip_and_tamper_rejection() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("big.bin");
+        let enc = dir.path().join("big.pvault");
+        let dec = dir.path().join("restored.bin");
+        let payload: Vec<u8> = (0..(16_384 * 3 + 777)).map(|i| (i % 251) as u8).collect();
+        fs::write(&src, &payload).unwrap();
+        let key = [42u8; 32];
+        let n = encrypt_file_streaming_atomic(&key, &src, &enc, "file|a|f|big.bin", 16_384).unwrap();
+        assert_eq!(n as usize, payload.len());
+        assert!(is_stream_vault_file(&enc).unwrap());
+        decrypt_file_atomic(&key, &enc, &dec, "file|a|f|big.bin").unwrap();
+        assert_eq!(fs::read(&dec).unwrap(), payload);
+
+        // 篡改单字节必须触发 AEAD 失败
+        let mut tampered = fs::read(&enc).unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        fs::write(&enc, &tampered).unwrap();
+        assert!(decrypt_file_atomic(&key, &enc, &dec, "file|a|f|big.bin").is_err());
+    }
 }

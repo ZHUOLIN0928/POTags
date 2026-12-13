@@ -2,7 +2,7 @@ use crate::{
     db::Database,
     media_quality,
     scheduler::{advance_job, complete_job_if_empty},
-    scheduler_writers::{mark_cap_status, mark_cap_transient_or_failed, write_faces, write_ocr, write_provenance},
+    scheduler_writers::{ensure_fts_row, mark_cap_status, mark_cap_transient_or_failed, write_faces, write_ocr, write_provenance},
     semantic_tags::{self, CAP_AUTO_TAGS},
     siglip2, Engine,
 };
@@ -428,13 +428,7 @@ impl Engine {
                 let asset_id = work.asset_id;
                 let vision_faces = item.vision.as_ref().map(|v| v.faces.as_slice()).unwrap_or_default();
 
-                tx.execute(
-                    "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
-                     SELECT asset_id, primary_filename, coalesce(location_label, ''), '', '', '' FROM logical_assets a
-                     WHERE asset_id = ?1 AND a.vault_state = 'none' AND a.is_deleted = 0
-                       AND NOT EXISTS (SELECT 1 FROM fts_asset_search f WHERE f.asset_id = a.asset_id)",
-                    [&asset_id],
-                )?;
+                ensure_fts_row(&tx, &asset_id)?;
 
                 if work.need_core {
                     let text = item.vision.as_ref().map(|v| v.text.as_slice()).unwrap_or_default();
