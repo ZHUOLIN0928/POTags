@@ -356,7 +356,9 @@ public struct AssetSummary: Codable, Sendable, Identifiable, Hashable {
     public let originLibraryId: String
     public let mediaKind: MediaKind
     public let primaryFilename: String
-    public let capturedAt: String?
+    public internal(set) var capturedAt: String?
+    // Local mirror only. The daemon stores the authoritative source timestamp.
+    var clockBaseline: String?
     public let importedAt: String
     public let width: Int?
     public let height: Int?

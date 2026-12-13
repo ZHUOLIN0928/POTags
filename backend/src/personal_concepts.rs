@@ -116,7 +116,7 @@ fn upsert_note(tx: &Transaction<'_>, asset_id: &str, note_text: &str, now: &str)
     Ok(())
 }
 
-fn sync_user_tags_signal(tx: &Transaction<'_>, asset_id: &str, now: &str) -> Result<()> {
+pub(crate) fn sync_user_tags_signal(tx: &Transaction<'_>, asset_id: &str, now: &str) -> Result<()> {
     let (mut pos_tags, mut rejected_tags, mut note) = (Vec::new(), Vec::new(), String::new());
     let mut stmt = tx.prepare(
         "SELECT tag, polarity, note FROM analysis_user_tags WHERE asset_id = ?1 ORDER BY updated_at ASC, tag ASC",

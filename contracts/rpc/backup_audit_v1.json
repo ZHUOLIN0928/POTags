@@ -1,0 +1,29 @@
+{
+  "extends": "potags-local-rpc/1.0.0",
+  "description": "Optional read-only catalog coverage check. No writes to the index or originals and no byte-by-byte reread. Uses a full previously verified BLAKE3 only if file attributes still match. XMP is not a substitute for a media component.",
+  "types": {
+    "Target": {
+      "asset_id": "daemon asset ID; exactly one of asset_id and primary_path is required",
+      "primary_path": "absolute path for a local snapshot; looked up only in the active library's indexed primaries",
+      "live_photo": "optional boolean; true also requires a live_video even if the daemon did not detect it"
+    },
+    "Copy": {
+      "filename": "basename",
+      "location": "display name of indexed root, not a disk identity",
+      "role": ["primary", "live_video", "raw"],
+      "state": ["indexed", "offline", "missing", "unverified", "unknown_device"]
+    },
+    "Finding": {
+      "issues": "array of distinct codes: single_disk, missing_primary, missing_live_video, missing_raw, offline, unverified, unknown_device, hash_conflict, split_set",
+      "copies": "array of Copy; empty on no issues, hidden targets or unresolved mappings"
+    }
+  },
+  "methods": {
+    "assets.backup_audit": {
+      "description": "Client pages the chosen album with assets.list. Each batch returns one Finding per Target in input order. An empty issues list means two or more independent, complete, matching indexed sets with no unresolved copies, not a guarantee of restorability. Physical IDs are never returned or stored. Single-disk counts only confirmed evidence; it may coexist with missing or offline files.",
+      "params": {"library_id": "active library id", "items": "1..128 Targets"},
+      "result": {"items": ["Finding"]},
+      "errors": ["INVALID_PARAMS", "LIBRARY_NOT_FOUND"]
+    }
+  }
+}

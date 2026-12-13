@@ -15,6 +15,12 @@ public extension AppStore {
             guard let path = allFilePathMap[asset.assetId] else { return nil }
             return (asset.assetId, fileKeysByPath[path] ?? path)
         }
+        let library = activeLibraryId
+        let ratings = await analysisCache.batchRatings(for: pairs)
+        guard activeLibraryId == library else { return }
+        await localBackend.restoreCachedRatings(ratings, libraryId: library)
+        guard activeLibraryId == library else { return }
+        for (id, rating) in ratings { patchLocalRating(assetId: id, value: rating) }
         let records = await analysisCache.batchUserTagRecords(for: pairs)
         guard !records.isEmpty else { return }
         let restoredSignals = await localBackend.applyBatchUserTagRecords(records)
@@ -109,6 +115,11 @@ public extension AppStore {
     func batchAddUserTag(_ rawTag: String, to assetIds: [String]) async {
         let tag = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !tag.isEmpty, !assetIds.isEmpty else { return }
+        if libraryToolsID != nil {
+            await editManualBatch(assetIds, action: .addTag(tag))
+            return
+        }
+        // Offline/fixture libraries keep their existing local tag editor; no daemon history is claimed.
         let payload: JSONValue = .object([
             "action": .string("add"),
             "tags": .array([.string(tag)])
@@ -245,7 +256,7 @@ public extension AppStore {
         return collectedSuggestions
     }
 
-    private func parseSuggestedMatches(from userTagsResult: JSONValue?) -> [SuggestedConceptMatch] {
+    internal func parseSuggestedMatches(from userTagsResult: JSONValue?) -> [SuggestedConceptMatch] {
         guard let prototypes = userTagsResult?.objectValue?["prototypes"]?.arrayValue else { return [] }
         let localByFilename: [String: String] = Dictionary(
             cachedAllAssets.map { ($0.primaryFilename.lowercased(), $0.assetId) },
@@ -287,7 +298,7 @@ public extension AppStore {
         return matches
     }
 
-    private func patchLocalUserTagsSignal(assetId: String, signal: AssetSignal) {
+    internal func patchLocalUserTagsSignal(assetId: String, signal: AssetSignal) {
         if let idx = assetIndexById[assetId], idx < assets.count {
             var sigs = assets[idx].signals ?? []
             sigs.removeAll { $0.extractorName == "user_tags" }

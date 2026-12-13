@@ -1,7 +1,7 @@
 use crate::{
     engine::asset_json_from_row,
     models::SearchFilters,
-    query_ops::{push_clause, push_param, ASSET_COLS, ASSET_JOIN, LIBRARY_SCOPE, NORMALIZED_TS_SQL, OCR_SQL},
+    query_ops::{push_clause, push_param, ASSET_COLS, ASSET_JOIN, LIBRARY_SCOPE, apply_date_bounds, OCR_SQL},
 };
 use anyhow::Result;
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
@@ -130,22 +130,7 @@ fn build_filter_clauses(
     if let Some(has_ocr) = filters.has_ocr {
         clauses.push(if has_ocr { OCR_SQL.to_string() } else { format!("NOT ({OCR_SQL})") });
     }
-    let from_expr = format!("({NORMALIZED_TS_SQL}) >=");
-    let to_expr = format!("({NORMALIZED_TS_SQL}) <=");
-    push_clause(&mut clauses, &mut values, &from_expr, filters.date_from.as_deref());
-    let date_to = filters
-        .date_to
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            if s.len() == 10 && !s.contains('T') {
-                format!("{s}T23:59:59.999999999Z")
-            } else {
-                s.to_string()
-            }
-        });
-    push_clause(&mut clauses, &mut values, &to_expr, date_to.as_deref());
+    apply_date_bounds(&mut clauses, &mut values, filters);
     (clauses, values)
 }
 

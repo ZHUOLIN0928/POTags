@@ -1,0 +1,15 @@
+{
+  "items": [
+    {
+      "export_id": "export-1",
+      "target_path": "/Volumes/Archive/Originals",
+      "running": false,
+      "total": 6,
+      "done": 2,
+      "offline": 1,
+      "changed": 1,
+      "conflict": 1,
+      "failed": 1
+    }
+  ]
+}

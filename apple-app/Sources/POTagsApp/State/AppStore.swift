@@ -113,6 +113,7 @@ public final class AppStore {
 
     // MARK: - Modal Sheets
 
+    var presentedLibraryTool: LibraryTool?
     public var showExportSheet: Bool = false
     public var exportInitialTab: Int = 0
     public var showMergeSheet: Bool = false
@@ -354,6 +355,8 @@ public final class AppStore {
     // MARK: - Core Queries
 
     public func refreshAll() async {
+        guard await bindWorkspaceIfNeeded() else { return }
+        await restoreClockProjection(refreshVisible: false)
         await refreshAlbumsAndRoots()
         await refreshAssets()
         await refreshJobs()

@@ -29,6 +29,7 @@ pub struct ScannedFile {
     pub duration_ms: Option<i64>,
     pub camera_make: Option<String>,
     pub camera_model: Option<String>,
+    pub body_digest: Option<blake3::Hash>,
     pub gps_lat: Option<f64>,
     pub gps_lon: Option<f64>,
     pub location_label: Option<String>,
@@ -143,6 +144,7 @@ fn scan_single_file_with_meta(
         duration_ms: None,
         camera_make: None,
         camera_model: None,
+        body_digest: None,
         gps_lat: None,
         gps_lon: None,
         location_label: None,
@@ -168,7 +170,10 @@ fn scan_single_file_with_meta(
 }
 
 pub fn quick_hash(path: &Path, size: u64) -> Result<(String, Vec<u8>)> {
-    let mut file = File::open(path)?;
+    quick_hash_file(&mut File::open(path)?, size)
+}
+
+pub(crate) fn quick_hash_file(file: &mut File, size: u64) -> Result<(String, Vec<u8>)> {
     let sample = QUICK_HASH_HEAD_BYTES;
     let mut head = vec![0; sample.min(size as usize)];
     file.read_exact(&mut head)?;
@@ -234,6 +239,14 @@ pub fn insert_scanned(tx: &Transaction<'_>, library_id: &str, root_id: &str, fil
                 )?.execute(params![asset_id, library_id, media_kind, filename, file.captured_at, now, file.width, file.height, file.duration_ms, file.gps_lat, file.gps_lon, file.location_label, file.camera_make, file.camera_model, file.ai_kind])?;
             if created > 0 {
                 inserted += 1;
+                if let Some(digest) = file.body_digest {
+                    let key = blake3::hash(library_id.as_bytes());
+                    let token = blake3::keyed_hash(key.as_bytes(), digest.as_bytes());
+                    tx.execute(
+                        "INSERT INTO clock_camera_bodies (asset_id, body_token) VALUES (?1, ?2)",
+                        params![asset_id, token.to_hex().as_str()],
+                    )?;
+                }
                 if let Some(signal_type) = &file.signal_type {
                     tx.prepare_cached(
                         "INSERT OR REPLACE INTO asset_signals(signal_id, asset_id, signal_type, extractor_name, extractor_version, confidence, text_summary, payload_json, created_at, updated_at)
@@ -302,7 +315,18 @@ fn read_exif(path: &Path, head: &[u8], item: &mut ScannedFile) {
     };
     item.camera_make = field(Tag::Make);
     item.camera_model = field(Tag::Model);
+    item.body_digest = field(Tag::BodySerialNumber)
+        .filter(|s| crate::clock_preview::meaningful(s))
+        .map(|s| blake3::hash(s.as_bytes()));
     item.captured_at = field(Tag::DateTimeOriginal).and_then(|v| normalize_exif_datetime(&v));
+    if let (Some(raw), Some(zone)) = (&mut item.captured_at, field(Tag::OffsetTimeOriginal)) {
+        // Older cameras omit the offset. Don't invent a UTC timestamp in that case.
+        if !raw.ends_with('Z') && raw.get(19..).is_some_and(|s| !s.contains(['+', '-']))
+            && crate::clock_preview::valid_offset(&zone)
+        {
+            raw.push_str(&zone);
+        }
+    }
     if let Some((lat, lon)) = crate::geo_offline::extract_gps_coords(&exif) {
         item.gps_lat = Some(lat);
         item.gps_lon = Some(lon);

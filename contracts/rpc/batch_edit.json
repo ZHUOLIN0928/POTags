@@ -1,0 +1,24 @@
+{
+  "extends": "protocol_v1.json",
+  "storage": "backend/src/batch_edit.sql",
+  "scope": "Last 50 effective manual batches per active library; no original, EXIF or sidecar writes. Deleted or vaulted assets are removed from history. Ratings and each individual tag have separate conflict tracking.",
+  "methods": {
+    "assets.batch_edit": {
+      "description": "Atomically apply exactly one of rating or tag to exactly one of asset_ids or paths (1…50000). A path must uniquely identify a primary file in this library; duplicate IDs collapse. No-op writes create no history.",
+      "params": {"library_id":"string","asset_ids?":"string[]","paths?":"string[]","rating?":"integer 0…5","tag?":"string 1…256, not __note__"},
+      "result": {"batch_id":"string|null","changes":"change[]","skipped":"integer","tag":"string|null","prototype":"object|null"}
+    },
+    "assets.batch_undo_preview": {
+      "description": "Newest first. Counts are grouped by prior value; sample only names an eligible, non-private photo.",
+      "params": {"library_id":"string"},
+      "result": {"items":[{"batch_id":"string","created_at":"ISO-8601","tag":"string|null","after_value":"integer","total":"integer","eligible":"integer","sample":"string|null","restore_counts":"map<prior value, eligible count>"}]}
+    },
+    "assets.batch_undo": {
+      "description": "Recheck every row and consume the batch in a single transaction. A later field write, even one returning to the same value, is skipped. A stale or foreign ID returns INVALID_PARAMS.",
+      "params": {"library_id":"string","batch_id":"string"},
+      "result": {"batch_id":"string","changes":"change[]","skipped":"integer","tag":"string|null"}
+    }
+  },
+  "change": {"asset_id":"string","paths":"primary absolute path[]","before_value":"integer","after_value":"integer"},
+  "values": "If tag is null, 0 = unrated, 1…5 = stars. Otherwise -1 = rejected, 0 = absent, 1 = added. Undo reports changes in the direction applied."
+}

@@ -221,14 +221,18 @@ public actor UnixSocketRPCBackend: POTagsBackendClient {
             .appendingPathComponent("potagsd.sock").path
     }()
 
+    /// Bound transport, not the potentially edited address in Settings.
+    public nonisolated let boundSocketPath: String?
     private let transport: any RPCFrameTransport
     private var nextRequestSequence: Int = 1
 
     public init(socketPath: String = UnixSocketRPCBackend.defaultSocketPath, timeoutSeconds: TimeInterval = 15.0) {
+        self.boundSocketPath = socketPath
         self.transport = POSIXUnixSocketTransport(socketPath: socketPath, timeoutSeconds: timeoutSeconds)
     }
 
     public init(transport: any RPCFrameTransport) {
+        self.boundSocketPath = (transport as? POSIXUnixSocketTransport)?.socketPath
         self.transport = transport
     }
 

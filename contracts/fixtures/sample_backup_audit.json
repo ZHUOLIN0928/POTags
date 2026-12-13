@@ -1,0 +1,25 @@
+{
+  "request": {
+    "library_id": "actual-library",
+    "items": [
+      {"asset_id": "daemon-id", "live_photo": true},
+      {"primary_path": "/test/Other/IMG.jpg"},
+      {"asset_id": "two-complete-sets"},
+      {"asset_id": "unresolved"}
+    ]
+  },
+  "result": {
+    "items": [
+      {
+        "issues": ["single_disk", "missing_live_video"],
+        "copies": [{"filename": "IMG.jpg", "location": "Exact", "role": "primary", "state": "indexed"}]
+      },
+      {
+        "issues": ["offline"],
+        "copies": [{"filename": "IMG.jpg", "location": "Other", "role": "primary", "state": "offline"}]
+      },
+      {"issues": [], "copies": []},
+      {"issues": ["unverified"], "copies": []}
+    ]
+  }
+}

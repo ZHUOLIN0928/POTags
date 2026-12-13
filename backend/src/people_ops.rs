@@ -1,7 +1,7 @@
 use crate::{
     db::Database,
     engine::{asset_json_from_row, Engine},
-    query_ops::{collect_json, ensure_library, resolve_alias, ASSET_COLS, ASSET_JOIN},
+    query_ops::{collect_json, ensure_library, resolve_alias, ASSET_COLS, ASSET_JOIN, INSTANT_SQL},
     vault_ops::req_str,
 };
 use anyhow::{anyhow, ensure, Result};
@@ -98,7 +98,7 @@ impl Engine {
             "SELECT {ASSET_COLS} FROM logical_assets a {ASSET_JOIN}
              WHERE a.is_deleted = 0 AND a.vault_state = 'none'
                AND EXISTS (SELECT 1 FROM analysis_face_observations o WHERE o.asset_id = a.asset_id AND o.identity_id = ?1)
-             GROUP BY a.asset_id ORDER BY COALESCE(a.captured_at, a.imported_at) DESC LIMIT ?2 OFFSET ?3"
+             GROUP BY a.asset_id ORDER BY {INSTANT_SQL} DESC LIMIT ?2 OFFSET ?3"
         );
         let items = collect_json(&db.conn, &sql, params![person_id, limit, offset], asset_json_from_row)?;
         let next_cursor = (!items.is_empty() && offset + (items.len() as i64) < total)

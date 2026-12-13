@@ -96,6 +96,7 @@ public extension AppStore {
         await syncPerformanceConfigToDaemon()
 
         await refreshDaemonAssetLookup(libraryId: libId, force: true)
+        await restoreClockProjection(refreshVisible: true)
         await syncDaemonPrivacySignals()
         await refreshVaultStatus()
         await refreshJobs()

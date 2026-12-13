@@ -483,21 +483,28 @@ public struct SearchFilters: Codable, Sendable, Equatable {
     public let aiProvenanceKind: AIProvenanceKind?
     public let mediaKind: MediaKind?
     public let hasOcr: Bool?
+    public let dateFrom: String?
+    public let dateTo: String?
 
     enum CodingKeys: String, CodingKey {
         case aiProvenanceKind = "ai_provenance_kind"
         case mediaKind = "media_kind"
         case hasOcr = "has_ocr"
+        case dateFrom = "date_from", dateTo = "date_to"
     }
 
     public init(
         aiProvenanceKind: AIProvenanceKind? = nil,
         mediaKind: MediaKind? = nil,
-        hasOcr: Bool? = nil
+        hasOcr: Bool? = nil,
+        dateFrom: String? = nil,
+        dateTo: String? = nil
     ) {
         self.aiProvenanceKind = aiProvenanceKind
         self.mediaKind = mediaKind
         self.hasOcr = hasOcr
+        self.dateFrom = dateFrom
+        self.dateTo = dateTo
     }
 }
 

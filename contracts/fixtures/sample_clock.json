@@ -1,0 +1,33 @@
+{
+  "request": {
+    "library_id": "shoot",
+    "reference": {"asset_id": "camera-a"},
+    "target": {"asset_id": "camera-b"},
+    "before_minutes": 60,
+    "after_minutes": 60,
+    "utc_offset_minutes": 480
+  },
+  "preview": {
+    "token": "sample-only",
+    "target_id": "camera-b",
+    "offset_ms": 420000,
+    "needs_device_confirmation": true,
+    "needs_zone_confirmation": false,
+    "reference_at": "2026-07-01T00:03:00.000Z",
+    "target_at": "2026-06-30T23:56:00.000Z",
+    "start_at": "2026-06-30T22:56:00.000Z",
+    "end_at": "2026-07-01T00:56:00.000Z",
+    "items": [
+      {"asset_id": "camera-b", "name": "shot.tiff", "original_at": "2026-06-30T23:56:00Z", "corrected_at": "2026-07-01T00:03:00.000Z", "assumed_zone": false}
+    ]
+  },
+  "mutation": {"batch_id": "example", "count": 1},
+  "history": {
+    "batches": [
+      {"batch_id": "example", "created_at": "2026-07-02T16:00:00Z", "model": "Camera", "offset_ms": 420000, "count": 1}
+    ],
+    "changes": [
+      {"path": "/demo/shot.tiff", "byte_size": 128, "captured_at": "2026-07-01T00:03:00.000Z", "model": "Camera"}
+    ]
+  }
+}

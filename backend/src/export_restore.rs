@@ -115,7 +115,10 @@ pub(crate) fn load_export_assets(
          FROM asset_signals WHERE asset_id = ?1 ORDER BY signal_type, extractor_name",
     )?;
     let asset_sql = "
-        SELECT a.asset_id, a.media_kind, a.primary_filename, a.captured_at, a.imported_at,
+        SELECT a.asset_id, a.media_kind, a.primary_filename,
+               COALESCE((SELECT c.original_at FROM clock_adjustments c
+                         WHERE c.asset_id = a.asset_id AND c.corrected_at = a.captured_at), a.captured_at),
+               a.imported_at,
                a.width, a.height, a.duration_ms, a.orientation, a.gps_lat, a.gps_lon,
                a.location_label, a.camera_make, a.camera_model, a.lens_model,
                a.is_favorite, a.rating, a.ai_provenance_kind, a.vault_state

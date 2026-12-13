@@ -6,6 +6,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/speech_asr.m");
         println!("cargo:rerun-if-changed=src/vault_auth.m");
         println!("cargo:rerun-if-changed=src/system_metrics.m");
+        println!("cargo:rerun-if-changed=src/backup_audit/physical_disk.m");
         cc::Build::new()
             .file("src/scan_events.m")
             .file("src/image_io.m")
@@ -13,6 +14,7 @@ fn main() {
             .file("src/speech_asr.m")
             .file("src/vault_auth.m")
             .file("src/system_metrics.m")
+            .file("src/backup_audit/physical_disk.m")
             .flag("-fobjc-arc")
             .compile("potags_image");
         for framework in [

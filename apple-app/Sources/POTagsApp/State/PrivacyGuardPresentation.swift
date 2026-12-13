@@ -129,8 +129,9 @@ public struct PhotoMonthBucket: Identifiable, Equatable, Sendable {
         var currentKey: String?
         var currentItems: [AssetGridItem] = []
 
+        let calendar = Calendar(identifier: .gregorian)
         for idx in gridItems.indices {
-            let key = monthKey(from: assets[idx].capturedAt)
+            let key = assets[idx].capturedAt.map { CatalogTime.monthKey($0, calendar: calendar) } ?? "unknown"
             if key == currentKey {
                 currentItems.append(gridItems[idx])
             } else {
@@ -145,14 +146,6 @@ public struct PhotoMonthBucket: Identifiable, Equatable, Sendable {
             buckets.append(PhotoMonthBucket(key: lastKey, title: formatMonthTitle(lastKey), items: currentItems))
         }
         return buckets
-    }
-
-    private static func monthKey(from iso: String?) -> String {
-        guard let iso, iso.count >= 7 else { return "unknown" }
-        let prefix = String(iso.prefix(7))
-        let bytes = Array(prefix.utf8)
-        guard bytes.count == 7, bytes[4] == 45 else { return "unknown" }
-        return prefix
     }
 
     private static func formatMonthTitle(_ key: String) -> String {
