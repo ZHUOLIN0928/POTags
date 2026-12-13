@@ -8,7 +8,7 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::ffi::{c_char, CString};
 
-const MAX_ASR_JSON_BYTES: usize = 512 * 1024;
+const MAX_ASR_JSON_BYTES: usize = 2 * 1024 * 1024;
 const SEGMENT_PAUSE_GAP_MS: u64 = 700;
 const SEGMENT_MAX_SPAN_MS: u64 = 10_000;
 const MAX_VIDEO_ASR_DURATION_MS: u64 = 15 * 60 * 1000;
@@ -82,35 +82,76 @@ pub fn transcribe_video_offline(path: &Path, duration_ms: u64, has_audio_activit
             let st = if cap.auth_status == "not_determined" { "permission_required" } else { cap.auth_status };
             return empty_transcript(st, cap.on_device_locales.first().copied().unwrap_or("zh-CN"));
         }
-        let Some(&locale) = cap.on_device_locales.first() else {
+        let Some(&primary_locale) = cap.on_device_locales.first() else {
             return empty_transcript("on_device_model_unavailable", "zh-CN");
         };
-        let (Ok(cpath), Ok(cloc)) = (CString::new(path.as_os_str().as_encoded_bytes()), CString::new(locale)) else {
-            return empty_transcript("invalid_path", locale);
+        let Ok(cpath) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+            return empty_transcript("invalid_path", primary_locale);
         };
-        let mut buf = vec![0u8; MAX_ASR_JSON_BYTES];
-        let written = unsafe {
-            potags_speech_transcribe_file_json(cpath.as_ptr(), cloc.as_ptr(), 25, buf.as_mut_ptr() as *mut c_char, buf.len())
-        };
-        match written {
-            -1 => return empty_transcript("permission_required", locale),
-            -2 => return empty_transcript("on_device_model_unavailable", locale),
-            w if w <= 0 => return empty_transcript("no_speech_detected", locale),
-            w => {
-                if let Ok(raw) = serde_json::from_slice::<RawSpeechJson>(&buf[..w as usize]) {
-                    let segments = group_word_segments(&raw.words, &raw.full_text);
-                    let status = if raw.full_text.trim().is_empty() { "no_speech_detected" } else { "completed" };
-                    return VideoTranscript {
-                        status: status.to_string(),
-                        locale: raw.locale,
-                        engine: "apple_speech_on_device".to_string(),
-                        full_text: raw.full_text.trim().to_string(),
-                        segments,
-                    };
+        // 按视频时长自适应超时（30s..300s），避免 >1-2 分钟视频在 25s 硬截断下误判 no_speech_detected
+        let timeout_sec = ((duration_ms as f64 / 1000.0) * 0.6).round().clamp(30.0, 300.0) as u32;
+        let run_locale = |loc: &str| -> VideoTranscript {
+            let Ok(cloc) = CString::new(loc) else {
+                return empty_transcript("invalid_path", loc);
+            };
+            let mut buf = vec![0u8; MAX_ASR_JSON_BYTES];
+            let written = unsafe {
+                potags_speech_transcribe_file_json(
+                    cpath.as_ptr(),
+                    cloc.as_ptr(),
+                    timeout_sec,
+                    buf.as_mut_ptr() as *mut c_char,
+                    buf.len(),
+                )
+            };
+            match written {
+                -1 => empty_transcript("permission_required", loc),
+                -2 => empty_transcript("on_device_model_unavailable", loc),
+                -4 => empty_transcript("timeout", loc),
+                -5 => empty_transcript("buffer_overflow", loc),
+                w if w < 0 => empty_transcript("asr_error", loc),
+                0 => empty_transcript("no_speech_detected", loc),
+                w => {
+                    if let Ok(raw) = serde_json::from_slice::<RawSpeechJson>(&buf[..w as usize]) {
+                        let segments = group_word_segments(&raw.words, &raw.full_text);
+                        let trimmed = raw.full_text.trim().to_string();
+                        let status = if trimmed.is_empty() { "no_speech_detected" } else { "completed" };
+                        return VideoTranscript {
+                            status: status.to_string(),
+                            locale: raw.locale,
+                            engine: "apple_speech_on_device".to_string(),
+                            full_text: trimmed,
+                            segments,
+                        };
+                    }
+                    empty_transcript("parse_failed", loc)
                 }
-                empty_transcript("parse_failed", locale)
+            }
+        };
+
+        let first = run_locale(primary_locale);
+        // 若主语言（如 zh-CN）未识别到文本、置信度偏低或输出以英文 ASCII 为主，且备选语言（如 en-US）就绪，自动双语回退择优
+        let avg_conf = |t: &VideoTranscript| -> f32 {
+            if t.segments.is_empty() {
+                0.0
+            } else {
+                t.segments.iter().map(|s| s.confidence).sum::<f32>() / t.segments.len() as f32
+            }
+        };
+        let need_fallback = first.status == "no_speech_detected"
+            || (first.status == "completed" && (avg_conf(&first) < 0.35 || first.full_text.is_ascii()));
+        if need_fallback && cap.on_device_locales.len() > 1 {
+            let alt_locale = cap.on_device_locales[1];
+            let second = run_locale(alt_locale);
+            if second.status == "completed"
+                && (first.status != "completed"
+                    || avg_conf(&second) > avg_conf(&first) + 0.05
+                    || second.full_text.chars().count() > first.full_text.chars().count() + 6)
+            {
+                return second;
             }
         }
+        first
     }
     #[cfg(not(target_os = "macos"))]
     {

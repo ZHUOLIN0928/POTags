@@ -30,7 +30,7 @@ bool potags_speech_on_device_ready(const char *locale_id) {
 
 // 仅在系统已授权（auth == Authorized）时调用 Apple Speech 本地离线识别，返回 JSON 字节数：
 // {"locale":"zh-CN","full_text":"...","words":[{"start_ms":100,"end_ms":520,"text":"你好","confidence":0.94}]}
-// 返回值：>0 为写入的 JSON 长度；0 表示无有效人声文本；-1 未授权（绝不触发无 Info.plist 的 TCC 崩溃）；-2 离线引擎不可用；-3 识别失败/超时。
+// 返回值：>0 为写入的 JSON 长度；0 表示无有效人声文本；-1 未授权；-2 离线引擎不可用；-3 识别异常；-4 超时；-5 缓冲不足。
 int64_t potags_speech_transcribe_file_json(
     const char *path,
     const char *locale_id,
@@ -76,11 +76,11 @@ int64_t potags_speech_transcribe_file_json(
         }];
         if (!task) return -3;
 
-        uint32_t wait_s = timeout_sec > 0 ? timeout_sec : 25;
+        uint32_t wait_s = timeout_sec > 0 ? timeout_sec : 30;
         long timed_out = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_s * NSEC_PER_SEC));
         if (timed_out != 0) {
             [task cancel];
-            return -3;
+            return -4;
         }
         if (finalError || !finalResult) {
             return 0;
@@ -109,8 +109,11 @@ int64_t potags_speech_transcribe_file_json(
         };
         NSError *jsonErr = nil;
         NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonErr];
-        if (jsonErr || !jsonData || jsonData.length >= out_cap) {
+        if (jsonErr || !jsonData) {
             return -3;
+        }
+        if (jsonData.length >= out_cap) {
+            return -5;
         }
         memcpy(out_buf, jsonData.bytes, jsonData.length);
         out_buf[jsonData.length] = '\0';

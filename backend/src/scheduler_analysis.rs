@@ -100,8 +100,8 @@ pub(crate) fn complete_analysis_jobs_if_empty(
                     )))",
             scap = CAP_SIGLIP2.0,
             sver = CAP_SIGLIP2.1,
-            vcap = crate::video_analysis::CAP_VIDEO_TIMELINE.0,
-            vver = crate::video_analysis::CAP_VIDEO_TIMELINE.1,
+            vcap = crate::video_analysis::CAP_VIDEO_SIGLIP2.0,
+            vver = crate::video_analysis::CAP_VIDEO_SIGLIP2.1,
         );
         complete_job_if_empty(conn, library_id, "semantic_embed", &sem_pending, now)?;
     } else {

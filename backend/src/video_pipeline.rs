@@ -67,10 +67,9 @@ pub fn extract_keyframe_segments(path: &Path, probe: &VideoProbe) -> Result<Vide
     let mut merged_redundant = 0usize;
     let mut segments: Vec<KeyframeSegment> = Vec::new();
 
-    for (idx, &t_ms) in timestamps.iter().enumerate() {
-        let Ok(frame) = video_io::extract_frame(path, t_ms, FRAME_EDGE_PX) else {
-            continue;
-        };
+    // 单 AVAssetImageGenerator 硬件流式批量抽帧，避免 72 次重复打开视频与重建 VideoToolbox 解码器
+    let _ = video_io::extract_frames_streaming(path, &timestamps, FRAME_EDGE_PX, |idx, frame| {
+        let t_ms = timestamps[idx];
         sampled_frames += 1;
         let next_end = timestamps
             .get(idx + 1)
@@ -96,7 +95,7 @@ pub fn extract_keyframe_segments(path: &Path, probe: &VideoProbe) -> Result<Vide
                 } else if fp.is_blurry {
                     dropped_blurry += 1;
                 }
-                continue;
+                return;
             }
         }
 
@@ -110,7 +109,7 @@ pub fn extract_keyframe_segments(path: &Path, probe: &VideoProbe) -> Result<Vide
             dhash_u64: fp.dhash_u64,
             frame,
         });
-    }
+    })?;
 
     // 过滤纯模糊过渡废段（保证整段视频至少保留 1 个最清晰代表帧）
     let sharp_exists = segments.iter().any(|s| !s.is_blurry);

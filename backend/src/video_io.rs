@@ -33,6 +33,15 @@ unsafe extern "C" {
         out_size: *mut u32,
     ) -> bool;
 
+    fn potags_video_frames_batch(
+        path: *const c_char,
+        times_ms: *const u64,
+        count: usize,
+        max_edge: usize,
+        cb: extern "C" fn(*mut std::ffi::c_void, usize, u32, u32, *const u8),
+        ctx: *mut std::ffi::c_void,
+    ) -> usize;
+
     fn potags_video_audio_activity(
         path: *const c_char,
         out_pairs_ms: *mut u64,
@@ -93,6 +102,48 @@ pub fn extract_frame(path: &Path, time_ms: u64, max_edge: u32) -> Result<RgbImag
     Ok(rgb)
 }
 
+/// 复用单个 AVAssetImageGenerator 流式批量抽取多时间点视频帧，消除逐帧重建硬件解码器的开销。
+#[cfg(target_os = "macos")]
+pub fn extract_frames_streaming<F>(path: &Path, times_ms: &[u64], max_edge: u32, mut on_frame: F) -> Result<usize>
+where
+    F: FnMut(usize, RgbImage),
+{
+    if times_ms.is_empty() {
+        return Ok(0);
+    }
+    let edge = max_edge.clamp(64, 1024) as usize;
+    let cpath = CString::new(path.as_os_str().as_encoded_bytes())?;
+
+    extern "C" fn trampoline<F: FnMut(usize, RgbImage)>(
+        ctx: *mut std::ffi::c_void,
+        idx: usize,
+        width: u32,
+        height: u32,
+        rgbx: *const u8,
+    ) {
+        let cb = unsafe { &mut *(ctx as *mut F) };
+        let pixels = (width as usize) * (height as usize);
+        let slice = unsafe { std::slice::from_raw_parts(rgbx, pixels * 4) };
+        let mut rgb = RgbImage::new(width, height);
+        for (pixel, src) in rgb.pixels_mut().zip(slice.chunks_exact(4)) {
+            pixel.0.copy_from_slice(&src[..3]);
+        }
+        cb(idx, rgb);
+    }
+
+    let extracted = unsafe {
+        potags_video_frames_batch(
+            cpath.as_ptr(),
+            times_ms.as_ptr(),
+            times_ms.len(),
+            edge,
+            trampoline::<F>,
+            (&mut on_frame as *mut F).cast(),
+        )
+    };
+    Ok(extracted)
+}
+
 #[cfg(target_os = "macos")]
 pub fn extract_audio_activity(path: &Path, max_segments: usize) -> Vec<(u64, u64)> {
     let Ok(cpath) = CString::new(path.as_os_str().as_encoded_bytes()) else {
@@ -113,6 +164,14 @@ pub fn probe(_path: &Path) -> Result<VideoProbe> {
 
 #[cfg(not(target_os = "macos"))]
 pub fn extract_frame(_path: &Path, _time_ms: u64, _max_edge: u32) -> Result<RgbImage> {
+    anyhow::bail!("视频 AVFoundation 抽帧仅支持 macOS")
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn extract_frames_streaming<F>(_path: &Path, _times_ms: &[u64], _max_edge: u32, _on_frame: F) -> Result<usize>
+where
+    F: FnMut(usize, RgbImage),
+{
     anyhow::bail!("视频 AVFoundation 抽帧仅支持 macOS")
 }
 

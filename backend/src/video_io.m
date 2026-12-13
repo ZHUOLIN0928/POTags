@@ -117,6 +117,66 @@ bool potags_video_frame_rgbx(
     }
 }
 
+// 批量复用单个 AVURLAsset + AVAssetImageGenerator 流式抽取多时间点视频帧（零重复建解码器、单帧缓冲防爆内存）。
+typedef void (*potags_video_frame_cb)(
+    void *ctx,
+    size_t index,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t *rgbx
+);
+
+size_t potags_video_frames_batch(
+    const char *path,
+    const uint64_t *times_ms,
+    size_t count,
+    size_t max_edge,
+    potags_video_frame_cb cb,
+    void *ctx
+) {
+    @autoreleasepool {
+        if (!path || !times_ms || count == 0 || max_edge == 0 || !cb) return 0;
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:videoFileURL(path) options:nil];
+        if (!asset) return 0;
+        AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+        gen.appliesPreferredTrackTransform = YES;
+        gen.maximumSize = CGSizeMake((CGFloat)max_edge, (CGFloat)max_edge);
+        CMTime tolerance = CMTimeMakeWithSeconds(0.25, 600);
+        gen.requestedTimeToleranceBefore = tolerance;
+        gen.requestedTimeToleranceAfter = tolerance;
+
+        uint8_t *buffer = (uint8_t *)malloc(max_edge * max_edge * 4);
+        if (!buffer) return 0;
+        CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+        size_t extracted = 0;
+
+        for (size_t i = 0; i < count; i++) {
+            @autoreleasepool {
+                CMTime requested = CMTimeMake((int64_t)times_ms[i], 1000);
+                CGImageRef image = copyFrameSync(gen, requested);
+                if (!image) continue;
+                size_t width = CGImageGetWidth(image);
+                size_t height = CGImageGetHeight(image);
+                if (width > 0 && height > 0 && width <= max_edge && height <= max_edge) {
+                    CGContextRef cgctx = CGBitmapContextCreate(
+                        buffer, width, height, 8, width * 4, rgb, (CGBitmapInfo)kCGImageAlphaNoneSkipLast
+                    );
+                    if (cgctx) {
+                        CGContextDrawImage(cgctx, CGRectMake(0, 0, (CGFloat)width, (CGFloat)height), image);
+                        CGContextRelease(cgctx);
+                        cb(ctx, i, (uint32_t)width, (uint32_t)height, buffer);
+                        extracted++;
+                    }
+                }
+                CGImageRelease(image);
+            }
+        }
+        CGColorSpaceRelease(rgb);
+        free(buffer);
+        return extracted;
+    }
+}
+
 // 复用 AVAssetReader 提取 16kHz 单声道 PCM 0.5 秒滑窗能量包络，定位有声/人声活跃段 [start_ms, end_ms]。
 size_t potags_video_audio_activity(
     const char *path,
@@ -175,7 +235,7 @@ size_t potags_video_audio_activity(
                         if (in_window >= window_samples) {
                             double rms = sqrt(sum_sq / (double)in_window);
                             uint64_t t_ms = window_idx * 500;
-                            if (rms >= 0.015) {
+                            if (rms >= 0.005) {
                                 if (!active) { active = true; seg_start_ms = t_ms; }
                             } else if (active) {
                                 out_pairs_ms[count * 2] = seg_start_ms;
