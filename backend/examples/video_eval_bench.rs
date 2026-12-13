@@ -34,7 +34,7 @@ fn main() -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn main() -> Result<()> {
-    let src_dir = Path::new("/Volumes/ZHUOLIN/Project/POTags/POTags-v2/test-media/from-ext-downloads");
+    let src_dir = Path::new(std::env::var("POTAGS_TEST_MEDIA").unwrap_or_else(|_| "./test-media".into()).as_str());
     // 精选 5 段不同来源与体积的真实视频（短片 2.3MB / 5.3MB / 22MB / DJI 航拍 68MB / iPhone 长视频 216MB）
     let picks = [
         "20260818_212445_iPhone17.mov",

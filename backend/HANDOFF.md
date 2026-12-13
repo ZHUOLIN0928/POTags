@@ -1,6 +1,6 @@
 # POTags v2 后端交付与 Gemini 接手说明
 
-交付日期为 2026 年 12 月 13 日。工作分支为 `feat/backend-core`。现有 Git worktree 位于 `/Volumes/ZHUOLIN/Project/POTags/POTags-v2/.worktrees/backend-codex`。以此分支的提交为准。前端、冻结契约和原始测试素材由各自目录管理。
+交付日期为 2026 年 12 月 13 日。工作分支为 `feat/backend-core`。现有 Git worktree 位于 `<worktree>/backend`。以此分支的提交为准。前端、冻结契约和原始测试素材由各自目录管理。
 
 ## 当前可用
 
@@ -26,7 +26,7 @@ bash scripts/verify.sh
 cargo run --manifest-path backend/Cargo.toml --bin potagsd -- --db "$TMPDIR/potags-handoff.sqlite" --stdio
 ```
 
-本机若找不到 Cargo，可将 `/Volumes/ZHUOLIN/Project/POTags/旧的文件归档/.dev/rustup/toolchains/stable-aarch64-apple-darwin/bin` 加入 PATH。服务也能通过 `--socket` 传入自定义 Unix socket。MCP 进程通过 `POTAGS_DB` 连接已初始化的库。
+本机若找不到 Cargo，可将 `~/.cargo/bin` 加入 PATH。服务也能通过 `--socket` 传入自定义 Unix socket。MCP 进程通过 `POTAGS_DB` 连接已初始化的库。
 
 - 用 `library.create` 或 `library.mount_root` 入库，使用 `jobs.status`、`assets.detail` 和 `search.query` 查看结果。
 - 目标框在 `exif_extended` 信号中，`extractor_name` 为 `opencv_zoo_yolox_s`。OCR 文字行在 `ocr_text`。人脸框、人员 ID、显示名在 `face_summary` 的 `yunet_sface` 结果中。

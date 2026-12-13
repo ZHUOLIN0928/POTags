@@ -105,12 +105,26 @@ fn anchor(conn: &Connection, library: &str, input: &Anchor) -> Result<Photo> {
     let id = match input {
         Anchor::Catalog { asset_id } => resolve_alias(conn, asset_id)?,
         Anchor::Local { path, byte_size } => {
-            let id = asset_id_for_path(conn, library, path)?;
+            let (resolved_path, id) = match asset_id_for_path(conn, library, path) {
+                Ok(id) => (path.clone(), id),
+                Err(err) => {
+                    let canonical = std::fs::canonicalize(path)
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .filter(|p| p != path);
+                    if let Some(canon) = canonical {
+                        let id = asset_id_for_path(conn, library, &canon)?;
+                        (canon, id)
+                    } else {
+                        return Err(err);
+                    }
+                }
+            };
             let matches: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM file_instances f JOIN watch_roots r ON r.root_id = f.watch_root_id
                     WHERE f.asset_id = ?1 AND f.role = 'primary' AND f.byte_size = ?2
                       AND rtrim(r.abs_path, '/') || '/' || f.rel_path = ?3)",
-                params![id, byte_size, path], |row| row.get(0),
+                params![id, byte_size, resolved_path], |row| row.get(0),
             )?;
             ensure!(matches, "对时：索引与所选文件不一致，请先重新扫描");
             id
