@@ -2,7 +2,7 @@ use crate::{scheduler::upsert_signal, text_index::tokenize};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
-use std::{collections::HashSet, sync::OnceLock};
+use std::{collections::HashSet, sync::RwLock};
 
 pub use crate::tag_lexicon::{
     bilingual_summary_from_labels, coco_zh_aliases, AutoTagHit, CAP_AUTO_TAGS, ZERO_SHOT_LEXICON,
@@ -15,7 +15,14 @@ use crate::siglip2;
 pub type LexiconEntry = (String, String, String, Vec<f32>);
 
 #[cfg(target_os = "macos")]
-static LEXICON_CACHE: OnceLock<Vec<LexiconEntry>> = OnceLock::new();
+static LEXICON_CACHE: RwLock<Option<Vec<LexiconEntry>>> = RwLock::new(None);
+
+#[cfg(target_os = "macos")]
+pub fn clear_lexicon_cache() {
+    if let Ok(mut guard) = LEXICON_CACHE.write() {
+        *guard = None;
+    }
+}
 
 /// 写入 YOLOX 双语物体检测信号并刷新统一 tags_text 索引。
 #[cfg(target_os = "macos")]
@@ -56,13 +63,15 @@ impl crate::Engine {
     pub(crate) fn load_or_build_lexicon(&self) -> Vec<LexiconEntry> {
         let mut existing = load_lexicon_rows(&self.db.lock().unwrap().conn).unwrap_or_default();
         if existing.len() == ZERO_SHOT_LEXICON.len() {
-            let _ = LEXICON_CACHE.set(existing.clone());
+            if let Ok(mut guard) = LEXICON_CACHE.write() {
+                *guard = Some(existing.clone());
+            }
             return existing;
         }
-        if let Some(cached) = LEXICON_CACHE.get() {
+        if let Some(cached) = LEXICON_CACHE.read().ok().and_then(|g| g.clone()) {
             let db = self.db.lock().unwrap();
             let now = crate::db::Database::now();
-            for (key, label_zh, category, vec) in cached {
+            for (key, label_zh, category, vec) in &cached {
                 let blob = siglip2::encode_f32_blob(vec);
                 let _ = db.conn.execute(
                     "INSERT OR REPLACE INTO analysis_tag_lexicon(
@@ -71,7 +80,7 @@ impl crate::Engine {
                     params![key, label_zh, category, siglip2::SIGLIP2_MODEL_NAME, blob, now],
                 );
             }
-            return cached.clone();
+            return cached;
         }
         if !siglip2::text_available() {
             return existing;
@@ -101,7 +110,9 @@ impl crate::Engine {
             existing.extend(newly_encoded);
         }
         if existing.len() == ZERO_SHOT_LEXICON.len() {
-            let _ = LEXICON_CACHE.set(existing.clone());
+            if let Ok(mut guard) = LEXICON_CACHE.write() {
+                *guard = Some(existing.clone());
+            }
         }
         existing
     }

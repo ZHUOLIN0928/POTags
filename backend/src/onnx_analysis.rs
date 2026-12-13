@@ -131,8 +131,13 @@ pub(crate) fn load_coreml_session(path: &Path, model_name: &str) -> Result<(Sess
     builder = builder
         .with_intra_threads(2)
         .map_err(|error| anyhow!(error.to_string()))?;
+    let cache_dir = std::env::var_os("ORT_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| resolved_model_dir().join("ort-cache"));
+    let _ = std::fs::create_dir_all(&cache_dir);
     let provider = CoreML::default()
         .with_compute_units(coreml::ComputeUnits::All)
+        .with_model_cache_dir(cache_dir.to_string_lossy().as_ref())
         .build();
     builder = builder
         .with_execution_providers([provider])
@@ -147,6 +152,21 @@ pub(crate) fn load_coreml_session(path: &Path, model_name: &str) -> Result<(Sess
         .name()
         .to_string();
     Ok((session, input_name))
+}
+
+/// 统一 224x224 ViT Bicubic (CatmullRom) 归一化预处理，供 SigLIP2 与 Falconsai NSFW 共享复用，避免重复缩放与拷贝。
+pub(crate) fn preprocess_vit_224(preview: &RgbImage) -> Vec<f32> {
+    const SIZE: u32 = 224;
+    let resized = image::imageops::resize(preview, SIZE, SIZE, image::imageops::FilterType::CatmullRom);
+    let plane = (SIZE * SIZE) as usize;
+    let mut input = vec![0.0f32; plane * 3];
+    for (x, y, pixel) in resized.enumerate_pixels() {
+        let idx = y as usize * SIZE as usize + x as usize;
+        input[idx] = pixel[0] as f32 / 127.5 - 1.0;
+        input[plane + idx] = pixel[1] as f32 / 127.5 - 1.0;
+        input[2 * plane + idx] = pixel[2] as f32 / 127.5 - 1.0;
+    }
+    input
 }
 
 pub(crate) fn planar_tensor(

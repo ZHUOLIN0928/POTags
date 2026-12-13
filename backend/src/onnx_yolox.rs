@@ -56,7 +56,15 @@ pub fn force_unload() -> bool {
 }
 
 pub fn detect_objects(preview: &RgbImage) -> Result<Vec<ObjectDetection>> {
-    YOLOX.with_model(load_yolox, |model| run_yolox(model, preview, 0.25))
+    let (source_width, source_height) = preview.dimensions();
+    if source_width > YOLOX_SIZE || source_height > YOLOX_SIZE {
+        return Err(anyhow!("YOLOX 预览图超过 640px 边界"));
+    }
+    // 在 ModelSlot 锁外完成 BGR 平面张量转换，OpenCV Zoo YOLOX 权重训练输入为 BGR [0..255]
+    let input = planar_tensor(preview, YOLOX_SIZE, YOLOX_SIZE, 114.0, true);
+    YOLOX.with_model(load_yolox, |model| {
+        run_yolox(model, input, source_width, source_height, 0.25)
+    })
 }
 
 fn load_yolox() -> Result<YoloXModel> {
@@ -67,15 +75,12 @@ fn load_yolox() -> Result<YoloXModel> {
 
 fn run_yolox(
     model: &mut YoloXModel,
-    original: &RgbImage,
+    input: Vec<f32>,
+    source_width: u32,
+    source_height: u32,
     minimum_confidence: f32,
 ) -> Result<Vec<ObjectDetection>> {
-    let (source_width, source_height) = original.dimensions();
-    if source_width > YOLOX_SIZE || source_height > YOLOX_SIZE {
-        return Err(anyhow!("YOLOX 预览图超过 640px 边界"));
-    }
     let ratio = 1.0;
-    let input = planar_tensor(original, YOLOX_SIZE, YOLOX_SIZE, 114.0, false);
     let tensor = Tensor::from_array(([1usize, 3, 640, 640], input))?;
     let outputs = model
         .session

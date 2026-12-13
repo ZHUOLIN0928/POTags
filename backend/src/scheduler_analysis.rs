@@ -19,7 +19,7 @@ const CAP_SIGLIP2: (&str, &str) = ("siglip2", siglip2::SIGLIP2_MODEL_NAME);
 fn active_capabilities_filtered(pause_core: bool, pause_siglip: bool) -> Vec<(&'static str, &'static str)> {
     let mut caps = Vec::new();
     if !pause_core {
-        caps.extend_from_slice(&[CAP_CORE, CAP_QUALITY, crate::privacy_guard::CAP_PRIVACY_GUARD]);
+        caps.extend_from_slice(&[CAP_CORE, CAP_QUALITY, crate::privacy_guard::active_privacy_cap()]);
         if crate::onnx_analysis::yolo_available() {
             caps.push(CAP_YOLOX);
         }
@@ -59,7 +59,7 @@ pub(crate) fn complete_analysis_jobs_if_empty(
         return Ok(());
     }
     // 核心视觉/OCR/溯源/隐私完成状态独立于可选的 SigLIP2/ONNX 语义模型，不被缺失或暂停的语义模型卡住
-    let core_missing = predicate_for_caps(&[CAP_CORE, CAP_QUALITY, crate::privacy_guard::CAP_PRIVACY_GUARD]);
+    let core_missing = predicate_for_caps(&[CAP_CORE, CAP_QUALITY, crate::privacy_guard::active_privacy_cap()]);
     let core_pending = format!(
         "SELECT 1 FROM file_instances f
          JOIN watch_roots r ON r.root_id = f.watch_root_id
@@ -186,9 +186,9 @@ impl Engine {
                 let need_siglip = !pause_siglip
                     && siglip2::vision_available()
                     && done_caps.get(CAP_SIGLIP2.0).map(String::as_str) != Some(CAP_SIGLIP2.1);
+                let priv_cap = crate::privacy_guard::active_privacy_cap();
                 let need_privacy = !pause_core
-                    && done_caps.get(crate::privacy_guard::CAP_PRIVACY_GUARD.0).map(String::as_str)
-                        != Some(crate::privacy_guard::CAP_PRIVACY_GUARD.1);
+                    && done_caps.get(priv_cap.0).map(String::as_str) != Some(priv_cap.1);
                 let need_auto_tags = need_privacy
                     || (!pause_siglip
                         && !lexicon.is_empty()
@@ -233,6 +233,7 @@ impl Engine {
         struct Phase1Item {
             work: WorkItem,
             preview: Option<image::RgbImage>,
+            vit_224: Option<Vec<f32>>,
             vision: Option<crate::vision_ocr::ImageAnalysis>,
             vision_used_fallback: bool,
             fingerprint: Option<media_quality::MediaFingerprint>,
@@ -240,6 +241,7 @@ impl Engine {
             c2pa: Option<crate::provenance::C2paVerification>,
             core_errors: Vec<String>,
         }
+        let nsfw_on = crate::onnx_nsfw::nsfw_available();
         let unloaded_for_vision = std::sync::atomic::AtomicBool::new(false);
         let run_phase1 = |work: WorkItem| -> Phase1Item {
             let mut core_errors: Vec<String> = Vec::new();
@@ -255,6 +257,8 @@ impl Engine {
                     Err(e) => {
                         let msg = format!("{e:#}");
                         if msg.contains("CRImageReaderError") && !unloaded_for_vision.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            let _ = crate::onnx_yolox::force_unload();
+                            let _ = crate::onnx_faces::force_unload();
                             let _ = crate::onnx_nsfw::force_unload();
                             let _ = siglip2::force_unload();
                         }
@@ -272,6 +276,11 @@ impl Engine {
                         }
                     }
                 }
+            } else {
+                None
+            };
+            let vit_224 = if work.need_siglip || (work.need_privacy && nsfw_on) {
+                preview.as_ref().map(crate::onnx_analysis::preprocess_vit_224)
             } else {
                 None
             };
@@ -298,6 +307,7 @@ impl Engine {
             Phase1Item {
                 work,
                 preview,
+                vit_224,
                 vision,
                 vision_used_fallback,
                 fingerprint,
@@ -311,33 +321,49 @@ impl Engine {
             .worker_concurrency
             .clamp(1, 4)
             .min(work_items.len());
-        let phase1_items: Vec<Phase1Item> = if workers <= 1 {
-            work_items.into_iter().map(run_phase1).collect()
-        } else {
-            let chunk_len = work_items.len().div_ceil(workers);
-            let mut chunks: Vec<Vec<WorkItem>> = Vec::with_capacity(workers);
-            let mut iter = work_items.into_iter();
-            loop {
-                let chunk: Vec<WorkItem> = iter.by_ref().take(chunk_len).collect();
-                if chunk.is_empty() {
-                    break;
-                }
-                chunks.push(chunk);
-            }
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = chunks
-                    .into_iter()
-                    .map(|chunk| scope.spawn(move || chunk.into_iter().map(run_phase1).collect::<Vec<_>>()))
-                    .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().unwrap_or_default())
-                    .collect()
-            })
-        };
+        let phase1_items: Vec<Phase1Item> = par_map(work_items, workers, run_phase1);
 
-        // Phase 2：Vision 已脱离内存争用窗口，按序/并发执行 ONNX（YOLOX -> YuNet/SFace -> SigLIP2 -> NSFW）
-        let run_phase2 = |p1: Phase1Item| -> (ComputedItem, bool) {
+        // Phase 2A：批量执行共享 224x224 张量的 SigLIP2 与 NSFW ViT 推理（chunk=8），完成后立即释放张量
+        let mut batch_siglip: Vec<Option<Vec<f32>>> = vec![None; phase1_items.len()];
+        let sig_idx: Vec<usize> = phase1_items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (p.work.need_siglip && p.vit_224.is_some()).then_some(i))
+            .collect();
+        if !sig_idx.is_empty() {
+            let slices: Vec<&[f32]> = sig_idx.iter().map(|&i| phase1_items[i].vit_224.as_deref().unwrap()).collect();
+            if let Ok(outs) = siglip2::embed_images_batch(&slices) {
+                for (i, v) in sig_idx.into_iter().zip(outs) {
+                    batch_siglip[i] = v;
+                }
+            }
+        }
+        let mut batch_nsfw: Vec<Option<f32>> = vec![None; phase1_items.len()];
+        let nsfw_idx: Vec<usize> = phase1_items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (p.work.need_privacy && nsfw_on && p.vit_224.is_some()).then_some(i))
+            .collect();
+        if !nsfw_idx.is_empty() {
+            let slices: Vec<&[f32]> = nsfw_idx.iter().map(|&i| phase1_items[i].vit_224.as_deref().unwrap()).collect();
+            if let Ok(outs) = crate::onnx_nsfw::classify_nsfw_batch(&slices) {
+                for (i, v) in nsfw_idx.into_iter().zip(outs) {
+                    batch_nsfw[i] = v;
+                }
+            }
+        }
+        let phase2_inputs: Vec<(Phase1Item, Option<Vec<f32>>, Option<f32>)> = phase1_items
+            .into_iter()
+            .zip(batch_siglip)
+            .zip(batch_nsfw)
+            .map(|((mut p1, sv), np)| {
+                p1.vit_224 = None;
+                (p1, sv, np)
+            })
+            .collect();
+
+        // Phase 2B：并发执行 YOLOX 与 YuNet+SFace（裁图 I/O 与防混叠对齐均在模型锁外并行）
+        let run_phase2 = |(p1, semantic_vec, nsfw_prob): (Phase1Item, Option<Vec<f32>>, Option<f32>)| -> (ComputedItem, bool) {
             let work = p1.work;
             let objects = if work.need_yolo {
                 p1.preview
@@ -369,20 +395,6 @@ impl Engine {
             } else {
                 None
             };
-            let semantic_vec = if work.need_siglip {
-                p1.preview
-                    .as_ref()
-                    .and_then(|img| siglip2::embed_image(img).ok())
-            } else {
-                None
-            };
-            let nsfw_prob = if work.need_privacy {
-                p1.preview
-                    .as_ref()
-                    .and_then(|img| crate::onnx_nsfw::classify_nsfw_probability(img).ok().flatten())
-            } else {
-                None
-            };
             (
                 ComputedItem {
                     work,
@@ -402,30 +414,7 @@ impl Engine {
                 p1.vision_used_fallback,
             )
         };
-        let computed: Vec<(ComputedItem, bool)> = if workers <= 1 {
-            phase1_items.into_iter().map(run_phase2).collect()
-        } else {
-            let chunk_len = phase1_items.len().div_ceil(workers);
-            let mut chunks: Vec<Vec<Phase1Item>> = Vec::with_capacity(workers);
-            let mut iter = phase1_items.into_iter();
-            loop {
-                let chunk: Vec<Phase1Item> = iter.by_ref().take(chunk_len).collect();
-                if chunk.is_empty() {
-                    break;
-                }
-                chunks.push(chunk);
-            }
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = chunks
-                    .into_iter()
-                    .map(|chunk| scope.spawn(move || chunk.into_iter().map(run_phase2).collect::<Vec<_>>()))
-                    .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().unwrap_or_default())
-                    .collect()
-            })
-        };
+        let computed: Vec<(ComputedItem, bool)> = par_map(phase2_inputs, workers, run_phase2);
 
         let mut processed = 0usize;
         let mut any_new_faces = false;
@@ -518,6 +507,33 @@ impl Engine {
         }
         Ok(processed)
     }
+}
+
+fn par_map<T: Send, R: Send>(
+    items: Vec<T>,
+    workers: usize,
+    f: impl Fn(T) -> R + Sync,
+) -> Vec<R> {
+    if workers <= 1 || items.len() <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let chunk_len = items.len().div_ceil(workers);
+    let mut chunks: Vec<Vec<T>> = Vec::with_capacity(workers);
+    let mut iter = items.into_iter();
+    loop {
+        let chunk: Vec<T> = iter.by_ref().take(chunk_len).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        chunks.push(chunk);
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| scope.spawn(|| chunk.into_iter().map(&f).collect::<Vec<_>>()))
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    })
 }
 
 fn load_done_caps(conn: &Connection, asset_id: &str) -> Result<HashMap<String, String>> {

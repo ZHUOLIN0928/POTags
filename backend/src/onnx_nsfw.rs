@@ -1,7 +1,7 @@
 use crate::model_lifecycle::ModelSlot;
-use crate::onnx_analysis::model_path;
+use crate::onnx_analysis::{model_path, preprocess_vit_224};
 use anyhow::{anyhow, Context, Result};
-use image::{imageops::FilterType, RgbImage};
+use image::RgbImage;
 use ort::{session::Session, value::Tensor};
 use std::{path::PathBuf, time::Duration};
 
@@ -67,30 +67,42 @@ pub fn classify_nsfw_probability(preview: &RgbImage) -> Result<Option<f32>> {
     if !nsfw_available() {
         return Ok(None);
     }
-    let prob = NSFW_SLOT.with_model(load_nsfw, |engine| {
-        let resized = image::imageops::resize(preview, IMAGE_SIZE, IMAGE_SIZE, FilterType::Triangle);
-        let plane = (IMAGE_SIZE * IMAGE_SIZE) as usize;
-        let mut input = vec![0.0f32; plane * 3];
-        for (x, y, pixel) in resized.enumerate_pixels() {
-            let idx = y as usize * IMAGE_SIZE as usize + x as usize;
-            input[idx] = pixel[0] as f32 / 127.5 - 1.0;
-            input[plane + idx] = pixel[1] as f32 / 127.5 - 1.0;
-            input[2 * plane + idx] = pixel[2] as f32 / 127.5 - 1.0;
-        }
-        let tensor = Tensor::from_array(([1usize, 3, IMAGE_SIZE as usize, IMAGE_SIZE as usize], input))?;
-        let outputs = engine
-            .session
-            .run(ort::inputs![engine.input_name.as_str() => tensor])?;
-        let (_, logits) = outputs[0].try_extract_tensor::<f32>()?;
-        if logits.len() < 2 {
-            return Err(anyhow!("NSFW 模型输出维度异常: {}", logits.len()));
-        }
-        // id2label: 0 = normal, 1 = nsfw
-        let m = logits[0].max(logits[1]);
-        let e0 = (logits[0] - m).exp();
-        let e1 = (logits[1] - m).exp();
-        let p_nsfw = e1 / (e0 + e1);
-        Ok(if p_nsfw.is_finite() { p_nsfw.clamp(0.0, 1.0) } else { 0.0 })
-    })?;
+    let input = preprocess_vit_224(preview);
+    let prob = NSFW_SLOT.with_model(load_nsfw, |engine| run_nsfw_single(engine, input))?;
     Ok(Some(prob))
+}
+
+/// 批量 NSFW ViT 推理（直接复用 SigLIP2 已计算的 224x224 CatmullRom 张量，单锁连跑 batch=1 守住 16GB 内存红线）。
+pub fn classify_nsfw_batch(tensors: &[&[f32]]) -> Result<Vec<Option<f32>>> {
+    if tensors.is_empty() || !nsfw_available() {
+        return Ok(vec![None; tensors.len()]);
+    }
+    NSFW_SLOT.with_model(load_nsfw, |engine| {
+        let mut results = Vec::with_capacity(tensors.len());
+        for t in tensors {
+            results.push(run_nsfw_single(engine, t.to_vec()).ok());
+        }
+        Ok(results)
+    })
+}
+
+fn run_nsfw_single(engine: &mut NsfwEngine, input: Vec<f32>) -> Result<f32> {
+    let tensor = Tensor::from_array(([1usize, 3, IMAGE_SIZE as usize, IMAGE_SIZE as usize], input))?;
+    let outputs = engine
+        .session
+        .run(ort::inputs![engine.input_name.as_str() => tensor])?;
+    let (_, logits) = outputs[0].try_extract_tensor::<f32>()?;
+    if logits.len() < 2 {
+        return Err(anyhow!("NSFW 模型输出维度异常: {}", logits.len()));
+    }
+    Ok(softmax_nsfw(logits[0], logits[1]))
+}
+
+#[inline]
+fn softmax_nsfw(l0: f32, l1: f32) -> f32 {
+    let m = l0.max(l1);
+    let e0 = (l0 - m).exp();
+    let e1 = (l1 - m).exp();
+    let p = e1 / (e0 + e1);
+    if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 }
 }

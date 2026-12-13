@@ -58,8 +58,16 @@ bool potags_image_dimensions(const char *path, uint32_t *size) {
         NSNumber *w = props[(id)kCGImagePropertyPixelWidth];
         NSNumber *h = props[(id)kCGImagePropertyPixelHeight];
         if (!w || !h || w.unsignedIntValue == 0 || h.unsignedIntValue == 0) return false;
-        size[0] = w.unsignedIntValue;
-        size[1] = h.unsignedIntValue;
+        NSNumber *orient = props[(id)kCGImagePropertyOrientation];
+        int o = orient ? orient.intValue : 1;
+        // EXIF orientations 5..8 rotate 90°/270° and swap visual width/height.
+        if (o >= 5 && o <= 8) {
+            size[0] = h.unsignedIntValue;
+            size[1] = w.unsignedIntValue;
+        } else {
+            size[0] = w.unsignedIntValue;
+            size[1] = h.unsignedIntValue;
+        }
         return true;
     }
 }
@@ -98,6 +106,7 @@ bool potags_crop_multi(const char *path, uint32_t *size, size_t count, const uin
         size[0] = image.extent.size.width;
         size[1] = image.extent.size.height;
         if (count == 0) return true;
+        // 复用单一静态 CIContext（遵循 Apple CoreImage 最佳实践，避免每张合照新建 Metal 上下文导致进程 RSS 膨胀）
         static CIContext *context;
         static dispatch_once_t once;
         dispatch_once(&once, ^{ context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}]; });

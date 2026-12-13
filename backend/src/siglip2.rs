@@ -1,7 +1,7 @@
 use crate::model_lifecycle::ModelSlot;
-use crate::onnx_analysis::model_path;
+use crate::onnx_analysis::{model_path, preprocess_vit_224};
 use anyhow::{anyhow, Context, Result};
-use image::{imageops::FilterType, RgbImage};
+use image::RgbImage;
 use ort::{session::Session, value::Tensor};
 use rusqlite::{params, Transaction};
 use serde_json::json;
@@ -63,28 +63,40 @@ pub fn unload_if_idle(ttl: Duration) -> usize {
 }
 
 pub fn force_unload() -> usize {
+    if let Some(cache) = TEXT_QUERY_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    crate::semantic_tags::clear_lexicon_cache();
     usize::from(VISION_SLOT.force_unload()) + usize::from(TEXT_SLOT.force_unload())
 }
 
 pub fn embed_image(preview: &RgbImage) -> Result<Vec<f32>> {
+    let input = preprocess_vit_224(preview);
+    VISION_SLOT.with_model(load_vision, |engine| run_vision_single(engine, input))
+}
+
+/// 批量 SigLIP2 图像向量推理（复用外部并行预处理好的 224x224 CatmullRom 张量，单锁连跑 batch=1 防止 ORT CPU ViT 内存池因 N>1 暴涨至 4GB+）。
+pub fn embed_images_batch(tensors: &[&[f32]]) -> Result<Vec<Option<Vec<f32>>>> {
+    if tensors.is_empty() {
+        return Ok(Vec::new());
+    }
     VISION_SLOT.with_model(load_vision, |engine| {
-        let resized = image::imageops::resize(preview, IMAGE_SIZE, IMAGE_SIZE, FilterType::Triangle);
-        let plane = (IMAGE_SIZE * IMAGE_SIZE) as usize;
-        let mut input = vec![0.0f32; plane * 3];
-        for (x, y, pixel) in resized.enumerate_pixels() {
-            let idx = y as usize * IMAGE_SIZE as usize + x as usize;
-            input[idx] = pixel[0] as f32 / 127.5 - 1.0;
-            input[plane + idx] = pixel[1] as f32 / 127.5 - 1.0;
-            input[2 * plane + idx] = pixel[2] as f32 / 127.5 - 1.0;
+        let mut results = Vec::with_capacity(tensors.len());
+        for t in tensors {
+            results.push(run_vision_single(engine, t.to_vec()).ok());
         }
-        let tensor = Tensor::from_array(([1usize, 3, IMAGE_SIZE as usize, IMAGE_SIZE as usize], input))?;
-        let outputs = engine.session.run(ort::inputs!["pixel_values" => tensor])?;
-        let pooler = outputs
-            .get("pooler_output")
-            .unwrap_or(&outputs[outputs.len() - 1]);
-        let (_, raw) = pooler.try_extract_tensor::<f32>()?;
-        normalize_l2(raw.to_vec())
+        Ok(results)
     })
+}
+
+fn run_vision_single(engine: &mut VisionEngine, input: Vec<f32>) -> Result<Vec<f32>> {
+    let tensor = Tensor::from_array(([1usize, 3, IMAGE_SIZE as usize, IMAGE_SIZE as usize], input))?;
+    let outputs = engine.session.run(ort::inputs!["pixel_values" => tensor])?;
+    let pooler = outputs
+        .get("pooler_output")
+        .unwrap_or(&outputs[outputs.len() - 1]);
+    let (_, raw) = pooler.try_extract_tensor::<f32>()?;
+    normalize_l2(raw.to_vec())
 }
 
 pub fn format_siglip2_text_prompt(cleaned: &str) -> String {

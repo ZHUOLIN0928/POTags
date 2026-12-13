@@ -17,6 +17,9 @@ pub fn header_dimensions(path:&Path)->Result<(u32,u32)> {
 }
 
 pub fn original_dimensions(path:&Path)->Result<(u32,u32)> {
+    if let Ok(dims) = header_dimensions(path) {
+        return Ok(dims);
+    }
     let path=CString::new(path.as_os_str().as_encoded_bytes())?;
     let mut size=[0;2];
     // A null rect requests dimensions only.
@@ -24,7 +27,20 @@ pub fn original_dimensions(path:&Path)->Result<(u32,u32)> {
     Ok((size[0],size[1]))
 }
 
-pub fn preview(path:&Path)->Result<RgbImage>{render(path,None)}
+pub fn preview(path:&Path)->Result<RgbImage>{preview_edge(path,640)}
+
+pub fn preview_edge(path:&Path,edge:u32)->Result<RgbImage>{
+    let edge = edge.clamp(64, 2048);
+    let path=CString::new(path.as_os_str().as_encoded_bytes())?;
+    let mut size=[0;2];
+    let count=edge as usize*edge as usize;
+    let mut data=vec![0u8;count*4];
+    let ok=unsafe{potags_preview(path.as_ptr(),data.as_mut_ptr(),edge as usize,size.as_mut_ptr())};
+    ensure!(ok,"ImageIO 解码失败");
+    let mut rgb=RgbImage::new(size[0],size[1]);
+    for (pixel,src) in rgb.pixels_mut().zip(data.chunks_exact(4)){pixel.0.copy_from_slice(&src[..3]);}
+    Ok(rgb)
+}
 
 pub fn read_rgb_crop(path:&Path,x:u32,y:u32,w:u32,h:u32)->Result<RgbImage>{
     render(path,Some([x,y,w,h]))

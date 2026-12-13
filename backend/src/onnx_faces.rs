@@ -68,9 +68,7 @@ pub fn force_unload() -> bool {
 }
 
 pub fn detect_faces_and_embed(path: &Path, preview: &RgbImage) -> Result<Vec<FaceEmbedding>> {
-    FACE_MODELS.with_model(load_face_models, |models| {
-        run_yunet_sface(models, path, preview, 0.72)
-    })
+    run_yunet_sface(path, preview, 0.72)
 }
 
 fn load_face_models() -> Result<FaceModels> {
@@ -92,9 +90,13 @@ fn letterbox_640(image: &RgbImage) -> (RgbImage, LetterboxInfo) {
     let new_h = ((h as f32 * scale).round() as u32).clamp(1, YUNET_INPUT_SIZE);
     let pad_x = (YUNET_INPUT_SIZE - new_w) / 2;
     let pad_y = (YUNET_INPUT_SIZE - new_h) / 2;
-    let resized = image::imageops::resize(image, new_w, new_h, FilterType::Triangle);
     let mut canvas = RgbImage::from_pixel(YUNET_INPUT_SIZE, YUNET_INPUT_SIZE, Rgb([114, 114, 114]));
-    image::imageops::overlay(&mut canvas, &resized, pad_x as i64, pad_y as i64);
+    if new_w == w && new_h == h {
+        image::imageops::overlay(&mut canvas, image, pad_x as i64, pad_y as i64);
+    } else {
+        let resized = image::imageops::resize(image, new_w, new_h, FilterType::Triangle);
+        image::imageops::overlay(&mut canvas, &resized, pad_x as i64, pad_y as i64);
+    }
     (
         canvas,
         LetterboxInfo {
@@ -106,50 +108,52 @@ fn letterbox_640(image: &RgbImage) -> (RgbImage, LetterboxInfo) {
 }
 
 fn run_yunet_sface(
-    models: &mut FaceModels,
     path: &Path,
     image: &RgbImage,
     min_conf: f32,
 ) -> Result<Vec<FaceEmbedding>> {
     let (det_w, det_h) = image.dimensions();
-    // 等比 Letterbox 替代粗暴拉伸，保留 5 点人脸关键点真实几何比例
+    // 锁外完成等比 Letterbox 与 BGR 平面张量构造，避免阻塞同批其他工作线程
     let (canvas, lb) = letterbox_640(image);
-    let tensor = Tensor::from_array((
-        [1usize, 3, 640, 640],
-        planar_tensor(&canvas, 640, 640, 0.0, true),
-    ))?;
-    let output_names: Vec<String> = models
-        .detector
-        .outputs()
-        .iter()
-        .map(|o| o.name().to_string())
-        .collect();
-    let outputs = models
-        .detector
-        .run(ort::inputs![models.detector_input.as_str() => tensor])?;
-
-    let mut output_values = HashMap::<String, Vec<f32>>::new();
-    for (index, name) in output_names.iter().enumerate() {
-        if let Ok((_, values)) = outputs[index].try_extract_tensor::<f32>() {
-            output_values.insert(name.clone(), values.to_vec());
+    let det_input = planar_tensor(&canvas, 640, 640, 0.0, true);
+    let detections = FACE_MODELS.with_model(load_face_models, |models| {
+        let tensor = Tensor::from_array(([1usize, 3, 640, 640], det_input))?;
+        let output_names: Vec<String> = models
+            .detector
+            .outputs()
+            .iter()
+            .map(|o| o.name().to_string())
+            .collect();
+        let outputs = models
+            .detector
+            .run(ort::inputs![models.detector_input.as_str() => tensor])?;
+        let mut output_values = HashMap::<String, Vec<f32>>::new();
+        for (index, name) in output_names.iter().enumerate() {
+            if let Ok((_, values)) = outputs[index].try_extract_tensor::<f32>() {
+                output_values.insert(name.clone(), values.to_vec());
+            }
         }
-    }
-    let detections = decode_yunet_detections(&output_values, det_w, det_h, lb, min_conf)?;
+        decode_yunet_detections(&output_values, det_w, det_h, lb, min_conf)
+    })?;
     if detections.is_empty() {
         return Ok(Vec::new());
     }
 
+    // 锁外完成原图尺寸读取、高分裁图与防混叠降采样对齐，彻底解放多线程 I/O 与 CPU 并行度
     let (src_w, src_h) = original_dimensions(path)?;
     let (scale_x, scale_y) = (src_w as f32 / det_w as f32, src_h as f32 / det_h as f32);
 
     struct PendingCrop {
         face: DetectedYuNetFace,
+        preview_inter_ocular: f32,
         orig: (f32, f32, f32, f32),
         rect: [u32; 4],
     }
 
     let mut pending = Vec::with_capacity(detections.len());
     for mut face in detections {
+        let [ple, pre, _, _, _] = face.landmarks;
+        let preview_inter_ocular = ((pre.0 - ple.0).powi(2) + (pre.1 - ple.1).powi(2)).sqrt();
         face.x *= scale_x;
         face.y *= scale_y;
         face.width *= scale_x;
@@ -175,6 +179,7 @@ fn run_yunet_sface(
         }
         pending.push(PendingCrop {
             face,
+            preview_inter_ocular,
             orig,
             rect: [crop_x, crop_y, (crop_r - crop_x).max(1), (crop_b - crop_y).max(1)],
         });
@@ -186,7 +191,14 @@ fn run_yunet_sface(
     let rects: Vec<[u32; 4]> = pending.iter().map(|p| p.rect).collect();
     let crops = read_rgb_crops(path, &rects)?;
 
-    let mut faces = Vec::with_capacity(pending.len());
+    struct AlignedFaceInput {
+        confidence: f32,
+        orig: (f32, f32, f32, f32),
+        quality_score: f32,
+        tensor_data: Vec<f32>,
+    }
+
+    let mut prepared = Vec::with_capacity(pending.len());
     for (mut item, crop) in pending.into_iter().zip(crops.into_iter()) {
         let [crop_x, crop_y, _, _] = item.rect;
         item.face.x -= crop_x as f32;
@@ -196,36 +208,73 @@ fn run_yunet_sface(
             .iter_mut()
             .for_each(|pt| *pt = (pt.0 - crop_x as f32, pt.1 - crop_y as f32));
 
-        let Ok(aligned) = align_face(&crop, &item.face) else {
+        // 抗混叠预降采样：高像素原图大脸（>256px）先经低通 Triangle 缩至 <=256px 再做 112x112 相似变换，
+        // 避免点采样混叠污染 SFace 特征并消除拉普拉斯清晰度虚高。
+        let (cw, ch) = crop.dimensions();
+        let (align_src, work_face) = if cw.max(ch) > 256 {
+            let s = 256.0 / cw.max(ch) as f32;
+            let nw = ((cw as f32 * s).round() as u32).clamp(1, 256);
+            let nh = ((ch as f32 * s).round() as u32).clamp(1, 256);
+            let sx = nw as f32 / cw as f32;
+            let sy = nh as f32 / ch as f32;
+            let mut scaled_face = item.face;
+            scaled_face.x *= sx;
+            scaled_face.y *= sy;
+            scaled_face.width *= sx;
+            scaled_face.height *= sy;
+            scaled_face
+                .landmarks
+                .iter_mut()
+                .for_each(|pt| *pt = (pt.0 * sx, pt.1 * sy));
+            (
+                std::borrow::Cow::Owned(image::imageops::resize(&crop, nw, nh, FilterType::Triangle)),
+                scaled_face,
+            )
+        } else {
+            (std::borrow::Cow::Borrowed(&crop), item.face)
+        };
+
+        let Ok(aligned) = align_face(&align_src, &work_face) else {
             continue;
         };
-        let quality_score = compute_face_quality(&item.face, &aligned);
+        let quality_score = compute_face_quality(&work_face, item.preview_inter_ocular, &aligned);
         // 极低质量/严重模糊残影直接丢弃，防止污染聚类与检索
         if quality_score < 0.20 {
             continue;
         }
-
-        let tensor = Tensor::from_array((
-            [1usize, 3, 112, 112],
-            planar_tensor(&aligned, 112, 112, 0.0, false),
-        ))?;
-        let outputs = models
-            .embedder
-            .run(ort::inputs![models.embedder_input.as_str() => tensor])?;
-        let (_, raw) = outputs[0].try_extract_tensor::<f32>()?;
-        let mut embedding = raw.to_vec();
-        normalize_embedding(&mut embedding)?;
-        faces.push(FaceEmbedding {
-            confidence: item.face.confidence,
-            x: (item.orig.0 / src_w as f32).clamp(0.0, 1.0),
-            y: (item.orig.1 / src_h as f32).clamp(0.0, 1.0),
-            width: (item.orig.2 / src_w as f32).clamp(0.0, 1.0),
-            height: (item.orig.3 / src_h as f32).clamp(0.0, 1.0),
-            embedding,
+        prepared.push(AlignedFaceInput {
+            confidence: work_face.confidence,
+            orig: item.orig,
             quality_score,
+            tensor_data: planar_tensor(&aligned, 112, 112, 0.0, false),
         });
     }
-    Ok(faces)
+    if prepared.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    FACE_MODELS.with_model(load_face_models, |models| {
+        let mut faces = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            let tensor = Tensor::from_array(([1usize, 3, 112, 112], item.tensor_data))?;
+            let outputs = models
+                .embedder
+                .run(ort::inputs![models.embedder_input.as_str() => tensor])?;
+            let (_, raw) = outputs[0].try_extract_tensor::<f32>()?;
+            let mut embedding = raw.to_vec();
+            normalize_embedding(&mut embedding)?;
+            faces.push(FaceEmbedding {
+                confidence: item.confidence,
+                x: (item.orig.0 / src_w as f32).clamp(0.0, 1.0),
+                y: (item.orig.1 / src_h as f32).clamp(0.0, 1.0),
+                width: (item.orig.2 / src_w as f32).clamp(0.0, 1.0),
+                height: (item.orig.3 / src_h as f32).clamp(0.0, 1.0),
+                embedding,
+                quality_score: item.quality_score,
+            });
+        }
+        Ok(faces)
+    })
 }
 
 fn landmarks_sane(face: &DetectedYuNetFace) -> bool {
@@ -249,10 +298,11 @@ fn landmarks_sane(face: &DetectedYuNetFace) -> bool {
     nose.1 >= eye_mid_y - inter_ocular * 0.35 && nose.1 <= mouth_mid_y + inter_ocular * 0.25
 }
 
-fn compute_face_quality(face: &DetectedYuNetFace, aligned: &RgbImage) -> f32 {
+fn compute_face_quality(face: &DetectedYuNetFace, preview_inter_ocular: f32, aligned: &RgbImage) -> f32 {
     let [le, re, nose, lm, rm] = face.landmarks;
     let inter_ocular = ((re.0 - le.0).powi(2) + (re.1 - le.1).powi(2)).sqrt();
-    let size_score = ((inter_ocular - 12.0) / 56.0).clamp(0.0, 1.0);
+    // 尺寸分统一基于 640px 预览空间瞳距评估，避免 48MP 原图微小人脸虚高打满 1.0
+    let size_score = ((preview_inter_ocular - 12.0) / 56.0).clamp(0.0, 1.0);
 
     // 偏航角对称性估计：将鼻尖投影到两眼归一化轴向量上，旋转倾斜下仍保持对称度量
     let (ux, uy) = if inter_ocular > 1.0 {

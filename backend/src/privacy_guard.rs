@@ -5,6 +5,16 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 pub const CAP_PRIVACY_GUARD: (&str, &str) = ("privacy_guard", "v3");
+pub const CAP_PRIVACY_GUARD_NSFW: (&str, &str) = ("privacy_guard", "v3_nsfw");
+
+/// 当用户下载并启用专用 NSFW 包后，能力版本自动升至 v3_nsfw，触发历史图片自动补跑敏感审核。
+pub fn active_privacy_cap() -> (&'static str, &'static str) {
+    #[cfg(target_os = "macos")]
+    if crate::onnx_nsfw::nsfw_available() {
+        return CAP_PRIVACY_GUARD_NSFW;
+    }
+    CAP_PRIVACY_GUARD
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct PrivacyReport {
@@ -119,11 +129,11 @@ pub fn evaluate_privacy_with_nsfw(
         }
     }
 
-    // 2. 视觉标签仅在“已存在可读 OCR 文字（>=18 字符）且非聚餐/风景/人像强场景”时作补充，绝不单独标敏感证件
+    // 2. 视觉标签仅在“已存在可读 OCR 文字（>=18 字符）且非聚餐/风景强场景”时作补充（不将“人像特写”列入安全豁免，防止压低私密/敏感人像召回）
     let strong_non_doc_scene = auto_tags.iter().any(|t| {
         matches!(
             t.as_str(),
-            "美食餐饮" | "甜品烘焙" | "咖啡饮品" | "多人合影" | "人像特写" | "山水自然"
+            "美食餐饮" | "甜品烘焙" | "咖啡饮品" | "多人合影" | "山水自然"
                 | "建筑街景" | "航拍俯视" | "城市夜景" | "公园绿植" | "海边海景" | "日出日落"
         )
     });
@@ -216,10 +226,11 @@ pub fn persist_privacy_report(
         &payload.to_string(),
         now,
     )?;
+    let cap = active_privacy_cap();
     tx.execute(
         "INSERT OR REPLACE INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at)
          VALUES(?1, ?2, ?3, 'done', ?4)",
-        params![asset_id, CAP_PRIVACY_GUARD.0, CAP_PRIVACY_GUARD.1, now],
+        params![asset_id, cap.0, cap.1, now],
     )?;
     rebuild_asset_tags_fts(tx, asset_id)
 }
@@ -303,14 +314,20 @@ fn has_bank_card_pattern(text: &str, upper: &str) -> bool {
         return false;
     }
     let mut run = String::new();
+    let mut seg_len = 0usize;
     for ch in text.chars() {
         if ch.is_ascii_digit() {
             run.push(ch);
-        } else if ch != ' ' && ch != '-' {
+            seg_len += 1;
+        } else if (ch == ' ' || ch == '-') && seg_len >= 4 {
+            // 仅允许标准 4 位及以上分段跨空格/横杠拼接，避免同行日期/价格误拼为 16 位卡号
+            seg_len = 0;
+        } else {
             if check_card_run(&run, has_brand) {
                 return true;
             }
             run.clear();
+            seg_len = 0;
         }
     }
     check_card_run(&run, has_brand)

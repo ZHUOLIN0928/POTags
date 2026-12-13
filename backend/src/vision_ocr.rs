@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
-use image::{codecs::jpeg::JpegEncoder, RgbImage};
+use image::{codecs::tiff::TiffEncoder, ImageEncoder, RgbImage};
 use objc2::{rc::Retained, AnyThread, ClassType};
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
 use objc2_vision::{
     VNCalculateImageAestheticsScoresRequest, VNDetectFaceRectanglesRequest, VNImageRequestHandler,
     VNRecognizeTextRequest, VNRequest,
 };
-use std::path::Path;
+use std::{io::Cursor, path::Path};
 
 #[derive(Debug, Clone)]
 pub struct RecognizedText {
@@ -44,23 +44,34 @@ pub fn analyze(path: impl AsRef<Path>) -> Result<ImageAnalysis> {
     objc2::rc::autoreleasepool(|_| analyze_image(path.as_ref()))
 }
 
-/// 内存直通 Apple Vision OCR（供视频关键帧 100% 复用照片 OCR 管线，零临时文件落盘）。
+/// 内存直通 Apple Vision OCR（无损非压缩 TIFF 零有损模糊，支持 Fast 降级与 Accurate 视频高精度模式）。
 pub fn recognize_rgb(frame: &RgbImage) -> Result<Vec<RecognizedText>> {
+    recognize_rgb_with_level(frame, true)
+}
+
+/// 供视频关键帧复用的高精度内存直通 OCR（Accurate + 自动中英语言检测，无 JPEG 压缩模糊）。
+pub fn recognize_rgb_accurate(frame: &RgbImage) -> Result<Vec<RecognizedText>> {
+    recognize_rgb_with_level(frame, false)
+}
+
+fn recognize_rgb_with_level(frame: &RgbImage, fast: bool) -> Result<Vec<RecognizedText>> {
     objc2::rc::autoreleasepool(|_| {
-        let mut jpeg_bytes = Vec::new();
-        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, 85);
-        encoder.encode_image(frame)?;
-        let data = NSData::with_bytes(&jpeg_bytes);
+        let mut raw_tiff = Vec::with_capacity(frame.as_raw().len() + 256);
+        let encoder = TiffEncoder::new(Cursor::new(&mut raw_tiff));
+        encoder.write_image(
+            frame.as_raw(),
+            frame.width(),
+            frame.height(),
+            image::ExtendedColorType::Rgb8,
+        )?;
+        let data = NSData::with_bytes(&raw_tiff);
         let options = NSDictionary::new();
         let handler = VNImageRequestHandler::initWithData_options(
             VNImageRequestHandler::alloc(),
             &data,
             &options,
         );
-        let request = VNRecognizeTextRequest::new();
-        request.setRecognitionLevel(objc2_vision::VNRequestTextRecognitionLevel::Fast);
-        request.setAutomaticallyDetectsLanguage(true);
-        request.setUsesLanguageCorrection(true);
+        let request = build_ocr_request(fast);
         let req: Retained<VNRequest> = request.clone().into_super().into_super();
         let requests = NSArray::from_retained_slice(&[req]);
         handler
@@ -99,25 +110,23 @@ fn analyze_image(path: &Path) -> Result<ImageAnalysis> {
     let path_string = NSString::from_str(&path.to_string_lossy());
     let url = NSURL::fileURLWithPath(&path_string);
 
-    let (text, faces) = match run_text_and_faces_url(&url) {
-        Ok(res) => res,
+    // 单次 VNImageRequestHandler 合并 OCR + 人脸 + 美学三路请求，避免同一张 12-48MP 原图被完整解码两次
+    match run_all_url(&url) {
+        Ok(res) => Ok(res),
         Err(url_err) => {
-            // URL 方式在外置盘或特殊 EXIF 下失败时，以全新请求改走内存 NSData 兜底，且绝不丢弃人脸检测
+            // URL 方式在外置盘或特殊 EXIF 下失败时，以全新请求改走内存 NSData 兜底，且绝不丢弃人脸与美学检测
             let bytes = std::fs::read(path)
                 .with_context(|| format!("读取图像失败 ({url_err:#}): {}", path.display()))?;
-            run_text_and_faces_data(&bytes)
-                .with_context(|| format!("Apple Vision OCR/人脸执行失败 (url_err={url_err:#})"))?
+            let (text, faces) = run_text_and_faces_data(&bytes)
+                .with_context(|| format!("Apple Vision OCR/人脸执行失败 (url_err={url_err:#})"))?;
+            let aesthetics = run_aesthetics_url(&url);
+            Ok(ImageAnalysis {
+                text,
+                faces,
+                aesthetics,
+            })
         }
-    };
-
-    // 美学评分独立执行，失败或不支持时静默降级为 None，绝不连累 OCR 与人脸检测
-    let aesthetics = run_aesthetics_url(&url);
-
-    Ok(ImageAnalysis {
-        text,
-        faces,
-        aesthetics,
-    })
+    }
 }
 
 /// 当 Accurate Vision 因系统内存/ANE 压力持续失败时，从本地 RGB 预览图提取 Fast OCR、URL/人脸与美学分作为降级兜底。
@@ -190,6 +199,42 @@ fn collect_faces(face_request: &VNDetectFaceRectanglesRequest) -> Vec<DetectedFa
         }
     }
     faces
+}
+
+fn collect_aesthetics(aes_request: &VNCalculateImageAestheticsScoresRequest) -> Option<(f32, bool)> {
+    unsafe { aes_request.results() }
+        .and_then(|obs| obs.firstObject())
+        .map(|obs| unsafe { (obs.overallScore(), obs.isUtility()) })
+}
+
+fn run_all_url(url: &NSURL) -> Result<ImageAnalysis> {
+    let options = NSDictionary::new();
+    let handler = unsafe {
+        VNImageRequestHandler::initWithURL_options(VNImageRequestHandler::alloc(), url, &options)
+    };
+    let ocr_req = build_ocr_request(false);
+    let face_req = unsafe { VNDetectFaceRectanglesRequest::new() };
+    let aes_req = unsafe { VNCalculateImageAestheticsScoresRequest::new() };
+    let requests = NSArray::from_retained_slice(&[
+        ocr_req.clone().into_super().into_super(),
+        face_req.clone().into_super().into_super(),
+        aes_req.clone().into_super().into_super(),
+    ]);
+    if handler.performRequests_error(&requests).is_ok() {
+        return Ok(ImageAnalysis {
+            text: collect_text_results(&ocr_req),
+            faces: collect_faces(&face_req),
+            aesthetics: collect_aesthetics(&aes_req),
+        });
+    }
+    // 若单请求（如美学模型在特殊格式上不兼容）拖累整批，则回退到 OCR+人脸 并单独尝试美学
+    let (text, faces) = run_text_and_faces_url(url)?;
+    let aesthetics = run_aesthetics_url(url);
+    Ok(ImageAnalysis {
+        text,
+        faces,
+        aesthetics,
+    })
 }
 
 fn run_text_and_faces_url(url: &NSURL) -> Result<(Vec<RecognizedText>, Vec<DetectedFace>)> {

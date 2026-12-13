@@ -89,7 +89,7 @@ fn decode_source(source_path: &Path) -> Option<DynamicImage> {
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(rgb) = crate::pixels::preview(source_path) {
+        if let Ok(rgb) = crate::pixels::preview_edge(source_path, MAX_THUMB_EDGE) {
             if rgb.width() > 0 && rgb.height() > 0 {
                 return Some(DynamicImage::ImageRgb8(rgb));
             }
