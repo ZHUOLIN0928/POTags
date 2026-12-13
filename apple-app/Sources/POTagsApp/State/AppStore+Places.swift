@@ -20,10 +20,21 @@ public final class PlacesIndexState {
         public var id: String { asset.assetId }
     }
 
-    public var geotaggedItems: [GeotaggedItem] = []
+    @ObservationIgnored fileprivate var geocodingTask: Task<Void, Never>?
+    public private(set) var revision: UInt64 = 0
+    public var geotaggedItems: [GeotaggedItem] = [] {
+        didSet { revision &+= 1 }
+    }
     public var topPlaces: [PlaceSummary] = []
 
     public init() {}
+
+    func resetForLibrarySwitch() {
+        geocodingTask?.cancel()
+        geocodingTask = nil
+        geotaggedItems = []
+        topPlaces = []
+    }
 
     public func rebuild(from source: [AssetSummary], pathMap: [String: String]) {
         struct Bucket {
@@ -75,14 +86,17 @@ public final class PlacesIndexState {
 public extension AppStore {
     /// 无上限分页拉取资产列表（彻底解除 5,000 项显示上限，兼容 16k–100k+ 外置盘大图库）
     func fetchAllAssets(libraryId: String, albumId: String?) async throws -> [AssetSummary] {
+        let client = activeClient
         let pageSize = dataSourceMode == .unixSocketRPC ? 1000 : 10_000
         var collected: [AssetSummary] = []
         var cursor: String? = nil
         var pages = 0
         while pages < 200 {
-            let page = try await activeClient.assetsList(
+            try Task.checkCancellation()
+            let page = try await client.assetsList(
                 AssetsListParams(libraryId: libraryId, albumId: albumId, cursor: cursor, limit: pageSize)
             )
+            try Task.checkCancellation()
             if collected.isEmpty && page.totalCount > 0 {
                 collected.reserveCapacity(page.totalCount)
             }
@@ -105,69 +119,66 @@ public extension AppStore {
     /// 使用 Apple 官方 `CoreLocation` (`CLGeocoder`) 按 ~1km 网格后台精修精确地名（市/区/地标），
     /// 并持久缓存到外置盘 `<dbDir>/geo-place-cache-v1.json`，精修结果即时回写自然语言搜索语料。
     func startBackgroundAppleGeocoding() {
+        placesState.geocodingTask?.cancel()
+        placesState.geocodingTask = nil
         rebuildPlacesIndex()
-        let geotagged = placesState.geotaggedItems
-        guard !geotagged.isEmpty else { return }
+        guard dataSourceMode == .localFolder, !placesState.geotaggedItems.isEmpty else { return }
         let dbDir = activeLibraryDbDir
+        let libraryID = activeLibraryId
         let geoCache = AppleGeoPlacemarkCache()
 
-        var assetIdsByGrid: [String: (coord: GeoCoordinate, assetIds: [String])] = [:]
-        for entry in geotagged {
-            let key = entry.coord.gridKey
-            if var existing = assetIdsByGrid[key] {
-                existing.assetIds.append(entry.asset.assetId)
-                assetIdsByGrid[key] = existing
-            } else {
-                assetIdsByGrid[key] = (entry.coord, [entry.asset.assetId])
-            }
-        }
-        let sortedGrids = assetIdsByGrid.values.sorted { $0.assetIds.count > $1.assetIds.count }
-
-        Task(priority: .utility) { [weak self] in
+        placesState.geocodingTask = Task(priority: .utility) { [weak self] in
+            guard !Task.isCancelled else { return }
             await geoCache.configure(directoryPath: dbDir)
+            guard !Task.isCancelled, let plan = await geoCache.prepareLookup(
+                for: self?.placesState.geotaggedItems ?? [],
+                extract: { ($0.id, $0.coord) }
+            ) else { return }
 
-            var cachedUpdates: [String: String] = [:]
-            var pendingGrids: [(coord: GeoCoordinate, assetIds: [String])] = []
-            for grid in sortedGrids {
-                if let cached = await geoCache.cachedPlace(for: grid.coord) {
-                    for aid in grid.assetIds { cachedUpdates[aid] = cached }
-                } else {
-                    pendingGrids.append(grid)
-                }
-            }
-            if !cachedUpdates.isEmpty, let self {
-                await self.applyGeocodedLocationUpdates(cachedUpdates)
+            if !plan.cached.isEmpty {
+                await self?.applyGeocodedLocationUpdates(plan.cached, libraryID: libraryID, dbDir: dbDir)
             }
 
+            var batch: [String: String] = [:]
             var fetchedCount = 0
-            for grid in pendingGrids.prefix(80) {
-                guard let self, !Task.isCancelled else { break }
-                if let resolved = await geoCache.reverseGeocode(grid.coord) {
-                    var batch: [String: String] = [:]
-                    for aid in grid.assetIds { batch[aid] = resolved }
-                    await self.applyGeocodedLocationUpdates(batch)
+            for cell in plan.pending {
+                guard !Task.isCancelled, self?.activeLibraryId == libraryID,
+                      self?.activeLibraryDbDir == dbDir, self?.dataSourceMode == .localFolder else { return }
+                if let resolved = await geoCache.reverseGeocode(cell.coordinate) {
+                    guard !Task.isCancelled else { return }
+                    for id in cell.ids { batch[id] = resolved }
                     fetchedCount += 1
-                    if fetchedCount % 5 == 0 {
+                    // Show the first result promptly, then coalesce index rebuilds.
+                    if fetchedCount == 1 || fetchedCount % 5 == 0 {
+                        await self?.applyGeocodedLocationUpdates(batch, libraryID: libraryID, dbDir: dbDir)
+                        batch.removeAll(keepingCapacity: true)
+                        guard !Task.isCancelled else { return }
                         await geoCache.flush()
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(1300))
+                do { try await Task.sleep(for: .milliseconds(1300)) } catch { return }
             }
+            if !batch.isEmpty {
+                await self?.applyGeocodedLocationUpdates(batch, libraryID: libraryID, dbDir: dbDir)
+            }
+            guard !Task.isCancelled else { return }
             await geoCache.flush()
         }
     }
 
-    private func applyGeocodedLocationUpdates(_ updates: [String: String]) async {
-        guard !updates.isEmpty else { return }
-        if dataSourceMode != .unixSocketRPC {
-            await localBackend.updateAssetLocationLabels(updates)
-        }
+    private func applyGeocodedLocationUpdates(_ updates: [String: String], libraryID: String, dbDir: String) async {
+        guard !Task.isCancelled, activeLibraryId == libraryID,
+              activeLibraryDbDir == dbDir, dataSourceMode == .localFolder else { return }
+        await localBackend.updateAssetLocationLabels(updates, forLibrary: libraryID)
+        // MainActor may have switched libraries while the backend was busy.
+        guard !Task.isCancelled, activeLibraryId == libraryID,
+              activeLibraryDbDir == dbDir, dataSourceMode == .localFolder else { return }
         for (aid, label) in updates {
-            if let cIdx = cachedAllAssetIndexById[aid], cIdx < cachedAllAssets.count {
-                cachedAllAssets[cIdx].locationLabel = label
+            if let i = cachedAllAssetIndexById[aid], cachedAllAssets.indices.contains(i), cachedAllAssets[i].assetId == aid {
+                cachedAllAssets[i].setResolvedPlace(label)
             }
-            if let idx = assetIndexById[aid], idx < assets.count {
-                assets[idx].locationLabel = label
+            if let i = assetIndexById[aid], assets.indices.contains(i), assets[i].assetId == aid {
+                assets[i].setResolvedPlace(label)
             }
         }
         rebuildPlacesIndex()

@@ -5,6 +5,41 @@ import POTagsCore
 /// 后端任务进度合并、混合语义搜索与深度信号水合（从 `AppStore+DaemonBridge` 解耦）
 @MainActor
 public extension AppStore {
+    func ensureJobTickerRunning() {
+        guard jobTickerTask == nil else { return }
+        let hasActiveWork = jobsState.hasRunningOrQueuedJobs || daemonBridge.hasRunningOrQueuedDaemonJobs
+        guard jobsState.status.globalPolicy != .paused && hasActiveWork else { return }
+
+        let libraryID = activeLibraryId
+        let mode = dataSourceMode
+        jobTickerTask = Task(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled else { break }
+                let active = self.jobsState.hasRunningOrQueuedJobs || self.daemonBridge.hasRunningOrQueuedDaemonJobs
+                if self.activeLibraryId != libraryID || self.dataSourceMode != mode
+                    || self.jobsState.status.globalPolicy == .paused
+                    || !active {
+                    break
+                }
+                if mode == .unixSocketRPC {
+                    // The Rust scheduler advances independently. Never tick the local prototype here.
+                    await self.refreshJobs()
+                    continue
+                }
+                let completedJobs = await self.localBackend.tickBackgroundJobs()
+                await self.refreshJobs()
+                for job in completedJobs {
+                    let msg = job.totalItems > 0
+                        ? "\(job.title)已完成 · 共 \(job.totalItems) 项"
+                        : "\(job.title)已完成"
+                    self.showSuccessToast(msg)
+                }
+            }
+            if !Task.isCancelled { self?.jobTickerTask = nil }
+        }
+    }
+
     /// 拉取 `potagsd` 真实任务进度并与本地任务队列合并（优先活跃未完成任务，清晰呈现闲时/全力状态）
     func mergeDaemonJobsIntoLocalStatus(_ base: JobsStatusResult) async -> JobsStatusResult {
         guard dataSourceMode == .localFolder,

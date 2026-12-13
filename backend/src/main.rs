@@ -15,7 +15,13 @@ async fn main() -> Result<()> {
     if args.iter().any(|x| x == "--stdio") { stdio=true; }
     let model_dir = std::env::var("POTAGS_MODEL_DIR").unwrap_or_else(|_| "(default)".into());
     eprintln!("[potagsd] starting db={db_path} socket={socket} stdio={stdio} model_dir={model_dir}");
-    let engine = Engine::open(&db_path)?;
+    // A separate GUI cannot interpret --db relative to the daemon's working directory.
+    let database = if db_path == ":memory:" || db_path.is_empty() || db_path.starts_with("file:") {
+        std::path::PathBuf::from(db_path)
+    } else {
+        std::path::absolute(db_path)?
+    };
+    let engine = Engine::open(database)?;
     let worker = engine.clone();
     tokio::spawn(async move {
             let mut poll_counter: u64 = 0;

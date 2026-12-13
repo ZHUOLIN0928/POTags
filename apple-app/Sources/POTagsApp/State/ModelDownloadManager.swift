@@ -1,6 +1,6 @@
 import Foundation
 import CryptoKit
-import POTagsCore
+import Observation
 
 public enum LocalModelPackID: String, CaseIterable, Identifiable, Sendable {
     case siglip2 = "pack-siglip2"
@@ -130,10 +130,36 @@ public final class ModelDownloadManager {
 
     @ObservationIgnored private var activeTasks: [LocalModelPackID: Task<Void, Never>] = [:]
 
-    public init() {}
+    typealias ProgressReport = @Sendable (Double, String) -> Void
+    typealias Transfer = @Sendable (LocalModelPackID, URL, @escaping ProgressReport) async throws -> Void
+    @ObservationIgnored private let transfer: Transfer
+    @ObservationIgnored private var requests: [LocalModelPackID: UUID] = [:]
+    @ObservationIgnored private var probeRevision: UInt64 = 0
+
+    public init() { transfer = Self.performDownload }
+    init(transfer: @escaping Transfer) { self.transfer = transfer }
 
     public func refresh(modelDir: String) {
+        probeRevision &+= 1
         inventory = LocalModelInventory.probe(in: modelDir)
+    }
+
+    @discardableResult
+    func refreshInventory(modelDir: String) async -> LocalModelInventory? {
+        guard !Task.isCancelled else { return nil }
+        probeRevision &+= 1
+        let revision = probeRevision
+        let result: LocalModelInventory = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: LocalModelInventory.probe(in: modelDir))
+            }
+        }
+        guard revision == probeRevision, !Task.isCancelled else { return nil }
+        for pack in LocalModelPackID.allCases where inventory.rootPath != result.rootPath || result.isReady(pack) {
+            if case .failed = state(for: pack) { states[pack] = .idle }
+        }
+        inventory = result
+        return result
     }
 
     public func state(for pack: LocalModelPackID) -> ModelPackDownloadState {
@@ -149,6 +175,7 @@ public final class ModelDownloadManager {
     }
 
     public func cancelDownload(_ pack: LocalModelPackID) {
+        requests[pack] = nil
         activeTasks[pack]?.cancel()
         activeTasks[pack] = nil
         states[pack] = .idle
@@ -161,43 +188,48 @@ public final class ModelDownloadManager {
     ) {
         guard !state(for: pack).isDownloading else { return }
         let targetRoot = resolveWritableModelRoot(from: rawModelDir)
-        states[pack] = .downloading(progress: 0.02, detail: "准备下载…")
+        let request = UUID()
+        requests[pack] = request
+        states[pack] = .downloading(progress: 0, detail: "准备下载…")
         lastFeedbackMessage = nil
 
-        let task = Task { [weak self] in
-            guard let self else { return }
+        // Cancellation may overlap a retry. The old request must not clear
+        // its successor's state, report progress, or fire a completion.
+        let report: ProgressReport = { [weak self] progress, detail in
+            Task { @MainActor [weak self] in
+                guard let self, self.requests[pack] == request else { return }
+                self.states[pack] = .downloading(progress: progress, detail: detail)
+            }
+        }
+        activeTasks[pack] = Task { [weak self, transfer] in
             do {
-                try await Self.performDownload(pack: pack, rootDir: targetRoot) { progress, detail in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.state(for: pack).isDownloading else { return }
-                        self.states[pack] = .downloading(progress: progress, detail: detail)
-                    }
-                }
-                guard !Task.isCancelled else {
+                try await transfer(pack, targetRoot, report)
+                guard let self, self.requests[pack] == request, !Task.isCancelled else { return }
+                await self.refreshInventory(modelDir: rawModelDir)
+                guard self.requests[pack] == request, !Task.isCancelled else { return }
+                self.requests[pack] = nil
+                self.activeTasks[pack] = nil
+                self.states[pack] = .idle
+                self.lastFeedbackIsError = false
+                self.lastFeedbackMessage = "\(pack.shortTitle)已下载"
+                onCompleted?()
+            } catch {
+                guard let self, self.requests[pack] == request else { return }
+                self.requests[pack] = nil
+                self.activeTasks[pack] = nil
+                if Task.isCancelled || error is CancellationError {
                     self.states[pack] = .idle
                     return
                 }
-                self.states[pack] = .idle
-                self.activeTasks[pack] = nil
-                self.refresh(modelDir: rawModelDir)
-                self.lastFeedbackIsError = false
-                self.lastFeedbackMessage = "\(pack.shortTitle)已下载并校验就绪"
-                onCompleted?()
-            } catch is CancellationError {
-                self.states[pack] = .idle
-                self.activeTasks[pack] = nil
-            } catch {
                 self.states[pack] = .failed(error.localizedDescription)
-                self.activeTasks[pack] = nil
                 self.lastFeedbackIsError = true
                 self.lastFeedbackMessage = "\(pack.shortTitle)下载失败：\(error.localizedDescription)"
             }
         }
-        activeTasks[pack] = task
     }
 
-    public func downloadAllMissing(to rawModelDir: String, onPackCompleted: ((LocalModelPackID) -> Void)? = nil) {
-        refresh(modelDir: rawModelDir)
+    public func downloadAllMissing(to rawModelDir: String, onPackCompleted: ((LocalModelPackID) -> Void)? = nil) async {
+        guard await refreshInventory(modelDir: rawModelDir) != nil else { return }
         for pack in LocalModelPackID.allCases where !isReady(pack) && !state(for: pack).isDownloading {
             downloadPack(pack, to: rawModelDir) {
                 onPackCompleted?(pack)
@@ -251,7 +283,7 @@ public final class ModelDownloadManager {
 
             let fileLabel = destURL.lastPathComponent
             let baseProgress = Double(idx) / Double(totalFiles)
-            onProgress(max(0.03, baseProgress), "下载 \(fileLabel) (\(idx + 1)/\(totalFiles))")
+            onProgress(baseProgress, "下载 \(fileLabel) (\(idx + 1)/\(totalFiles))")
 
             let (asyncBytes, response) = try await URLSession.shared.bytes(from: url)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -262,12 +294,10 @@ public final class ModelDownloadManager {
                 )
             }
 
-            let expectedLen = max(response.expectedContentLength, 1)
-            let tempURL = destURL.appendingPathExtension("download")
-            if fm.fileExists(atPath: tempURL.path) {
-                try? fm.removeItem(at: tempURL)
-            }
-            fm.createFile(atPath: tempURL.path, contents: nil)
+            let expectedLen = response.expectedContentLength
+            let tempURL = destURL.appendingPathExtension("download-\(UUID().uuidString)")
+            guard fm.createFile(atPath: tempURL.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+            defer { try? fm.removeItem(at: tempURL) }
             let handle = try FileHandle(forWritingTo: tempURL)
             defer {
                 try? handle.close()
@@ -289,7 +319,7 @@ public final class ModelDownloadManager {
                     buffer.removeAll(keepingCapacity: true)
                     if downloaded - lastReportedBytes >= 512 * 1024 {
                         lastReportedBytes = downloaded
-                        let fileRatio = min(0.99, Double(downloaded) / Double(expectedLen))
+                        let fileRatio = expectedLen > 0 ? min(0.99, Double(downloaded) / Double(expectedLen)) : 0
                         let overall = (Double(idx) + fileRatio) / Double(totalFiles)
                         let mb = Double(downloaded) / (1024.0 * 1024.0)
                         onProgress(overall, String(format: "%.1f MB", mb))
@@ -302,10 +332,11 @@ public final class ModelDownloadManager {
             }
             try handle.close()
 
+            try Task.checkCancellation()
+            guard downloaded > 0 else { throw CocoaError(.fileReadCorruptFile) }
             if let expected = spec.expectedSHA256 {
                 let actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
                 guard actual == expected else {
-                    try? fm.removeItem(at: tempURL)
                     throw NSError(
                         domain: "POTagsModelDownload",
                         code: 2,
@@ -315,9 +346,10 @@ public final class ModelDownloadManager {
             }
 
             if fm.fileExists(atPath: destURL.path) {
-                try fm.removeItem(at: destURL)
+                _ = try fm.replaceItemAt(destURL, withItemAt: tempURL)
+            } else {
+                try fm.moveItem(at: tempURL, to: destURL)
             }
-            try fm.moveItem(at: tempURL, to: destURL)
             onProgress(Double(idx + 1) / Double(totalFiles), "完成 \(fileLabel)")
         }
     }

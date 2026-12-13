@@ -2,12 +2,13 @@ import SwiftUI
 import AppKit
 import POTagsCore
 
-/// 资源库管理器右侧详情页：展示库状态、引擎日志入口与「已链接的原文件目录 (Watch Roots)」
+/// 资源库管理器右侧详情页：展示库状态、引擎日志入口与「原图文件夹」
 struct LibraryManagerDetailPane: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable var store: AppStore
 
     let record: KnownLibraryRecord
+    let health: LibraryHealthStatus
     let isActiveLibrary: Bool
     let onSwitchAndOpen: () -> Void
     let onRemoveFromList: () -> Void
@@ -23,7 +24,6 @@ struct LibraryManagerDetailPane: View {
     @ViewState private var feedbackIsError: Bool = false
 
     var body: some View {
-        let health = LibraryDirectoryInspector.evaluateHealth(forDbDir: record.dbDir)
         let daemonErr = isActiveLibrary ? store.daemonBridge.lastDaemonError : nil
 
         VStack(alignment: .leading, spacing: 16) {
@@ -122,12 +122,12 @@ struct LibraryManagerDetailPane: View {
                     Label("访达", systemImage: "folder")
                 }
                 .buttonStyle(QuietSecondaryButtonStyle())
-                .disabled(!FileManager.default.fileExists(atPath: record.dbDir))
+                .disabled(!health.isHealthy && health != .databaseMissing)
 
                 Button("日志") { showLogSheet = true }
                     .buttonStyle(QuietSecondaryButtonStyle())
 
-                Button("移除清单") { showRemoveLibConfirm = true }
+                Button("从列表移除") { showRemoveLibConfirm = true }
                     .buttonStyle(QuietSecondaryButtonStyle())
             }
         }
@@ -156,15 +156,9 @@ struct LibraryManagerDetailPane: View {
             Circle()
                 .fill(store.rpcConnected ? Color.green : Color.orange)
                 .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(store.rpcConnected ? (store.rpcPingStatusMessage ?? "本地引擎已连接") : "本地引擎未连接")
-                    .font(POTagsTheme.fontFootnoteMedium)
-                Text(store.daemonBridge.daemonDbPath ?? record.databaseFilePath)
-                    .font(POTagsTheme.fontMicro)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
+            Text(store.rpcConnected ? "本地引擎已连接" : "本地引擎未连接")
+                .font(POTagsTheme.fontBodyMedium)
+                .help(store.daemonBridge.daemonDbPath ?? record.databaseFilePath)
             Spacer()
             Button(store.rpcConnected ? "重启引擎" : "立即连接") {
                 Task {
@@ -207,7 +201,7 @@ struct LibraryManagerDetailPane: View {
     private func watchRootsSection(health: LibraryHealthStatus) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text("已链接的原文件目录 (Watch Roots)")
+                Text("原图文件夹")
                     .font(POTagsTheme.fontCaptionSemibold)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -247,8 +241,7 @@ struct LibraryManagerDetailPane: View {
             } else if roots.isEmpty {
                 POTagsEmptyStateView(
                     symbol: "folder.badge.questionmark",
-                    title: "尚未链接原文件目录",
-                    subtitle: "链接外置盘或本地照片目录后，POTags 将以只读方式建立索引，绝不移动原图。"
+                    title: health.isHealthy ? "尚未链接原图文件夹" : "暂时无法读取文件夹"
                 )
                 .frame(maxHeight: 220)
                 .quietSurfaceCard(cornerRadius: 14)
@@ -303,7 +296,7 @@ struct LibraryManagerDetailPane: View {
             .disabled(!root.isOnline)
             .help("在访达中显示")
 
-            if isActiveLibrary && store.launchPhase == .workspace {
+            if isActiveLibrary && health.isHealthy && store.launchPhase == .workspace {
                 Button {
                     performRescan(rootId: root.rootId)
                 } label: {
@@ -331,7 +324,9 @@ struct LibraryManagerDetailPane: View {
 
     private func reloadRoots() async {
         isLoadingRoots = true
-        roots = await store.loadWatchRootsForManager(dbDir: record.dbDir)
+        let updated = await store.loadWatchRootsForManager(dbDir: record.dbDir)
+        guard !Task.isCancelled else { return }
+        roots = updated
         isLoadingRoots = false
     }
 

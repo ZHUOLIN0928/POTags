@@ -1,3 +1,4 @@
+use crate::{scan_cache::{identity, Snapshot}, scan_index};
 pub use crate::scanner_probe::StreamingRootScanner;
 use crate::scanner_probe::{
     parse_exif_fast, read_fast_dimensions, should_skip_name, QUICK_HASH_HEAD_BYTES,
@@ -16,6 +17,7 @@ use walkdir::WalkDir;
 #[derive(Debug, Clone)]
 pub struct ScannedFile {
     pub path: PathBuf,
+    pub(crate) identity: String,
     pub rel_path: String,
     pub role: String,
     pub byte_size: i64,
@@ -36,7 +38,7 @@ pub struct ScannedFile {
 }
 
 const PHOTO_EXTS: &[&str] = &["jpg", "jpeg", "png", "heic", "heif", "webp", "tif", "tiff"];
-const RAW_EXTS: &[&str] = &["dng", "cr2", "cr3", "nef", "arw", "raf"];
+const RAW_EXTS: &[&str] = &["dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2"];
 const VIDEO_EXTS: &[&str] = &["mov", "mp4", "m4v"];
 const SIDECAR_EXTS: &[&str] = &["xmp"];
 
@@ -51,16 +53,32 @@ pub fn scan_root_incremental(
     root: &Path,
     known: &HashMap<String, (i64, i64)>,
 ) -> Result<(Vec<ScannedFile>, std::collections::HashSet<String>)> {
-    if !root.is_dir() {
-        return Err(anyhow!("ROOT_OFFLINE"));
-    }
+    let mut snapshot = Snapshot::new(root)?;
+    let (files, present) = scan_selected(root, &mut snapshot, |rel, size, mtime, _| {
+        known.get(rel) == Some(&(size, mtime))
+    })?;
+    Ok((files, present.into_keys().collect()))
+}
+
+pub(crate) fn scan_selected(
+    root: &Path,
+    snapshot: &mut Snapshot,
+    known: impl Fn(&str, i64, i64, &str) -> bool,
+) -> Result<(Vec<ScannedFile>, HashMap<String, String>)> {
     let mut files = Vec::new();
-    let mut present_rels = std::collections::HashSet::with_capacity(known.len() + 16);
-    let iter = WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_str().is_some_and(should_skip_name));
-    for entry in iter.filter_map(Result::ok) {
+    let mut present_rels = HashMap::new();
+    let mut iter = WalkDir::new(root).follow_links(false).follow_root_links(false).into_iter();
+    while let Some(entry) = iter.next() {
+        // A partial walk (unmount, I/O or permissions) is not evidence of deletion.
+        let entry = entry?;
+        if entry.depth() != 0 && entry.file_name().to_str().is_some_and(should_skip_name) {
+            if entry.file_type().is_dir() { iter.skip_current_dir(); }
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            if !snapshot.visit(root,entry.path())? { iter.skip_current_dir(); }
+            continue;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -69,27 +87,35 @@ pub fn scan_root_incremental(
         if initial_role(&ext).is_none() {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
-        let rel_path = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        let meta = std::fs::symlink_metadata(&path)?;
+        anyhow::ensure!(meta.is_file(), "file changed while scanning");
+        let rel_path = relative_path(root, &path)?;
         let byte_size = meta.len() as i64;
         let mtime = mtime_ns(&meta);
-        present_rels.insert(rel_path.clone());
-        if known.get(&rel_path).is_some_and(|&(sz, mt)| sz == byte_size && mt == mtime) {
-            continue;
-        }
-        if let Some(item) = scan_single_file_with_meta(path, rel_path, &ext, &meta) {
-            files.push(item);
-        }
+        let key = identity(&path, &meta);
+        let skip = known(&rel_path,byte_size,mtime,&key);
+        present_rels.insert(rel_path.clone(),key);
+        if skip { continue; }
+        let item = scan_single_file_with_meta(path, rel_path, &ext, &meta)
+            .ok_or_else(|| anyhow!("file unavailable during scan"))?;
+        files.push(item);
     }
+    snapshot.check_online(root)?;
     files.sort_by(|a, b| role_priority(&a.role).cmp(&role_priority(&b.role)).then_with(|| a.rel_path.cmp(&b.rel_path)));
     Ok((files, present_rels))
+}
+
+fn relative_path(root:&Path,path:&Path) -> Result<String> {
+    let rel = path.strip_prefix(root)?.to_str().ok_or_else(|| anyhow!("invalid file name"))?;
+    Ok(if cfg!(windows) { rel.replace('\\', "/") } else { rel.to_owned() })
 }
 
 pub(crate) fn scan_single_file(root: &Path, path: PathBuf) -> Option<ScannedFile> {
     let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
     initial_role(&ext)?;
-    let meta = std::fs::metadata(&path).ok()?;
-    let rel_path = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() { return None; }
+    let rel_path = relative_path(root, &path).ok()?;
     scan_single_file_with_meta(path, rel_path, &ext, &meta)
 }
 
@@ -105,6 +131,7 @@ fn scan_single_file_with_meta(
     let (quick, head) = quick_hash(&path, meta.len()).ok()?;
     let mut item = ScannedFile {
         path: path.clone(),
+        identity: identity(&path, meta),
         rel_path,
         role: role.into(),
         byte_size,
@@ -183,6 +210,10 @@ pub fn insert_scanned(tx: &Transaction<'_>, library_id: &str, root_id: &str, fil
         let parent = path.parent().map(|v| v.to_string_lossy().to_string()).unwrap_or_default();
         let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
         let key = (parent, stem);
+        if let Some(aid) = scan_index::alias(tx,library_id,&file.identity,root_id,&file.rel_path)? {
+            if file.role == "primary" { primary_by_stem.insert(key, aid); }
+            continue;
+        }
         let is_companion = file.role != "primary" && primary_by_stem.contains_key(&key);
         if !is_companion && file.role == "xmp_sidecar" {
             continue;
@@ -197,44 +228,43 @@ pub fn insert_scanned(tx: &Transaction<'_>, library_id: &str, root_id: &str, fil
         let filename = path.file_name().and_then(|v| v.to_str()).unwrap_or("");
         if !is_companion {
             let media_kind = if VIDEO_EXTS.contains(&ext.as_str()) { "video" } else { "photo" };
-            let created = tx.execute(
+            let created = tx.prepare_cached(
                 "INSERT OR IGNORE INTO logical_assets(asset_id, origin_library_id, media_kind, primary_filename, captured_at, imported_at, width, height, duration_ms, gps_lat, gps_lon, location_label, camera_make, camera_model, ai_provenance_kind, updated_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?6)",
-                params![asset_id, library_id, media_kind, filename, file.captured_at, now, file.width, file.height, file.duration_ms, file.gps_lat, file.gps_lon, file.location_label, file.camera_make, file.camera_model, file.ai_kind],
-            )?;
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?6)"
+                )?.execute(params![asset_id, library_id, media_kind, filename, file.captured_at, now, file.width, file.height, file.duration_ms, file.gps_lat, file.gps_lon, file.location_label, file.camera_make, file.camera_model, file.ai_kind])?;
             if created > 0 {
                 inserted += 1;
                 if let Some(signal_type) = &file.signal_type {
-                    tx.execute(
+                    tx.prepare_cached(
                         "INSERT OR REPLACE INTO asset_signals(signal_id, asset_id, signal_type, extractor_name, extractor_version, confidence, text_summary, payload_json, created_at, updated_at)
-                         VALUES(?1, ?2, ?3, 'potags-rust', '0.1', ?4, ?5, ?6, ?7, ?7)",
-                        params![format!("signal-{asset_id}-{signal_type}"), asset_id, signal_type, 0.95f64, file.signal_text, json!({"source": "metadata_probe"}).to_string(), now],
-                    )?;
+                         VALUES(?1, ?2, ?3, 'potags-rust', '0.1', ?4, ?5, ?6, ?7, ?7)"
+                        )?.execute(params![format!("signal-{asset_id}-{signal_type}"), asset_id, signal_type, 0.95f64, file.signal_text, json!({"source": "metadata_probe"}).to_string(), now])?;
                 }
                 let fts_filename = crate::text_index::tokenize(filename);
                 let fts_location =
                     crate::text_index::tokenize(file.location_label.as_deref().unwrap_or(""));
                 let fts_signal =
                     crate::text_index::tokenize(file.signal_text.as_deref().unwrap_or(""));
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
-                     VALUES(?1, ?2, ?3, '', ?4, '')",
-                    params![asset_id, fts_filename, fts_location, fts_signal],
-                )?;
+                     VALUES(?1, ?2, ?3, '', ?4, '')"
+                    )?.execute(params![asset_id, fts_filename, fts_location, fts_signal])?;
             }
         } else if file.role == "live_video" {
-            tx.execute(
-                "UPDATE logical_assets SET media_kind = 'live_photo', updated_at = ?1 WHERE asset_id = ?2 AND media_kind = 'photo'",
-                params![now, asset_id],
-            )?;
+            tx.prepare_cached(
+                "UPDATE logical_assets SET media_kind = 'live_photo', updated_at = ?1 WHERE asset_id = ?2 AND media_kind = 'photo'"
+                )?.execute(params![now, asset_id])?;
         }
         let stored_role = if is_companion { file.role.as_str() } else { "primary" };
         let path_hash = blake3::hash(file.rel_path.as_bytes()).to_hex();
-        tx.execute(
+        let file_id = format!("file-{root_id}-{}", &path_hash[..24]);
+        let written = tx.prepare_cached(
             "INSERT OR IGNORE INTO file_instances(file_id, asset_id, watch_root_id, rel_path, role, mime_type, byte_size, mtime_ns, quick_hash, hash_state, created_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10)",
-            params![format!("file-{root_id}-{}", &path_hash[..24]), asset_id, root_id, file.rel_path, stored_role, mime_for(&ext), file.byte_size, file.mtime_ns, file.quick_hash, now],
-        )?;
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10)"
+            )?.execute(params![file_id, asset_id, root_id, file.rel_path, stored_role, mime_for(&ext), file.byte_size, file.mtime_ns, file.quick_hash, now])?;
+        if written != 0 {
+            scan_index::claim(tx, library_id, &file.identity, &file_id)?;
+        }
     }
     Ok(inserted)
 }
@@ -251,7 +281,7 @@ pub(crate) fn role_priority(role: &str) -> u8 {
     match role { "primary" => 0, "raw" => 1, "live_video" => 2, "xmp_sidecar" => 3, _ => 4 }
 }
 
-fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
+pub(crate) fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
     meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as i64).unwrap_or_default()
 }
 
@@ -324,6 +354,7 @@ fn mime_for(ext: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg", "png" => "image/png", "heic" | "heif" => "image/heic",
         "webp" => "image/webp", "tif" | "tiff" => "image/tiff", "dng" => "image/x-adobe-dng",
         "cr2" => "image/x-canon-cr2", "cr3" => "image/x-canon-cr3", "nef" => "image/x-nikon-nef",
+        "orf" => "image/x-olympus-orf", "rw2" => "image/x-panasonic-rw2",
         "arw" => "image/x-sony-arw", "raf" => "image/x-fuji-raf", "mov" => "video/quicktime",
         "mp4" | "m4v" => "video/mp4", "xmp" => "application/rdf+xml", _ => "application/octet-stream",
     }

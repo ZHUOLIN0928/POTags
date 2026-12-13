@@ -86,6 +86,7 @@ public final class AppStore {
     public var photoCount: Int = 0
     public var videoCount: Int = 0
     public var mediaCountSubtitle: String = "暂无项目"
+    @ObservationIgnored private var assetRequest: UInt64 = 0
     public var isLoadingAssets: Bool = false
 
     public var smartAlbums: [AlbumSummary] = []
@@ -147,6 +148,10 @@ public final class AppStore {
 
     func replaceRPCBackend(socketPath: String) {
         self.rpcBackend = UnixSocketRPCBackend(socketPath: socketPath)
+    }
+
+    func bindRPCBackend(_ backend: UnixSocketRPCBackend) {
+        rpcBackend = backend
     }
 
     public var activeClient: any POTagsBackendClient {
@@ -354,43 +359,13 @@ public final class AppStore {
         await refreshJobs()
     }
 
-    public func refreshAlbumsAndRoots() async {
-        do {
-            let result = try await activeClient.albumsList(AlbumsListParams(libraryId: activeLibraryId))
-            if smartAlbums != result.smartAlbums { smartAlbums = result.smartAlbums }
-            if userAlbums != result.userAlbums { userAlbums = result.userAlbums }
-        } catch {
-            toastState.show(error.localizedDescription, isError: true)
-        }
-        if dataSourceMode != .unixSocketRPC {
-            let newRoots = await localBackend.listWatchRoots()
-            let newAttached = await localBackend.listAttachedLibraries()
-            let newPeople = await localBackend.listPeople()
-            let newHiddenPeople = await localBackend.hiddenPeopleCount()
-            let snapshot = await localBackend.allAssetSnapshot()
-            applyAllAssetsSnapshot(snapshot)
-            if watchRoots != newRoots { watchRoots = newRoots }
-            if attachedLibraries != newAttached { attachedLibraries = newAttached }
-            if people != newPeople { people = newPeople }
-            if hiddenPeopleCount != newHiddenPeople { hiddenPeopleCount = newHiddenPeople }
-            let totalFromRoots = newRoots.reduce(0) { $0 + $1.assetCount }
-            if totalFromRoots > 0 || totalLibraryAssetCount != snapshot.assets.count {
-                totalLibraryAssetCount = max(totalFromRoots, snapshot.assets.count)
-            }
-        } else {
-            cachedAllAssets = []
-            cachedAllAssetIndexById = [:]
-            assetIdByStandardizedPath = [:]
-            cachedAlbumMembers = [:]
-            attachedLibraries = []
-            allFilePathMap = [:]
-            await refreshRPCRootsAndPeople()
-        }
-    }
-
     public func refreshAssets() async {
+        let source = currentSource
+        assetRequest &+= 1
+        let request = assetRequest
+        @MainActor func isCurrent() -> Bool { !Task.isCancelled && source == currentSource && request == assetRequest }
         isLoadingAssets = true
-        defer { isLoadingAssets = false }
+        defer { if request == assetRequest { isLoadingAssets = false } }
 
         let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -421,11 +396,13 @@ public final class AppStore {
                     let res = try await activeClient.searchQuery(
                         SearchQueryParams(libraryId: activeLibraryId, query: trimmedQuery, filters: nil, limit: 10000)
                     )
+                    guard isCurrent() else { return }
                     let hybrid = await queryDaemonHybridSearch(
                         query: trimmedQuery,
                         albumFilterId: albumFilterId,
                         existingLocalItems: res.items
                     )
+                    guard isCurrent() else { return }
                     searchHighlightState.semanticMatchedAssetIds = hybrid.semanticHitIds
                     fetched = hybrid.merged
                     if let albumFilterId {
@@ -439,7 +416,7 @@ public final class AppStore {
                 }
             }
 
-            if Task.isCancelled { return }
+            guard isCurrent() else { return }
 
             switch gridFilter.source {
             case .all:
@@ -487,7 +464,7 @@ public final class AppStore {
             } else {
                 resolvedPaths = [:]
             }
-            if Task.isCancelled { return }
+            guard isCurrent() else { return }
 
             var indexMap: [String: Int] = [:]
             indexMap.reserveCapacity(fetched.count)
@@ -496,10 +473,11 @@ public final class AppStore {
             var projected: [AssetGridItem] = []
             projected.reserveCapacity(fetched.count)
 
+            let previewDirectory = dataSourceMode == .unixSocketRPC ? activeLibraryDbDir : nil
             for (idx, item) in fetched.enumerated() {
                 indexMap[item.assetId] = idx
                 if item.mediaKind == .video { vCount += 1 } else { pCount += 1 }
-                projected.append(AssetGridItem(asset: item, filePath: resolvedPaths[item.assetId]))
+                projected.append(AssetGridItem(asset: item, filePath: resolvedPaths[item.assetId], previewDirectory: previewDirectory))
             }
 
             localFilePathMap = resolvedPaths
@@ -514,6 +492,10 @@ public final class AppStore {
             totalAssetCount = fetched.count
             if selection == .allPhotos && trimmedQuery.isEmpty && !gridFilter.isActive {
                 totalLibraryAssetCount = fetched.count
+                if dataSourceMode == .unixSocketRPC {
+                    // A later search or album must not replace the library-wide map index.
+                    applyAllAssetsSnapshot((assets: fetched, paths: [:], albumMembers: [:]))
+                }
             }
             photoCount = pCount
             videoCount = vCount
@@ -527,6 +509,7 @@ public final class AppStore {
                 triggerSelectedAssetDetailRefresh()
             }
         } catch {
+            guard isCurrent() else { return }
             toastState.show(error.localizedDescription, isError: true)
         }
     }

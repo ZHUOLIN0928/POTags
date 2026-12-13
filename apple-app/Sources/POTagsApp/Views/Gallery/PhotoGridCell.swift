@@ -103,9 +103,9 @@ struct PhotoGridCell: View, Equatable {
             .aspectRatio(1, contentMode: .fit)
             .overlay {
                 AsyncThumbnailView(
-                    filePath: item.filePath,
-                    mediaKind: item.mediaKind,
-                    isOnline: item.isOnline,
+                    filePath: item.thumbnailPath ?? item.filePath,
+                    mediaKind: item.thumbnailPath == nil ? item.mediaKind : .photo,
+                    isOnline: item.thumbnailPath != nil || item.isOnline,
                     maxPixelSize: thumbnailPixelSize,
                     fallbackPixelSize: thumbnailPixelSize > 360 ? 360 : nil
                 )

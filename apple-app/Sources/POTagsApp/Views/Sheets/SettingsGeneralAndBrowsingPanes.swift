@@ -243,7 +243,7 @@ struct SettingsIntelligencePane: View {
     private func probeLocalService() {
         isProbingService = true
         Task {
-            let (ok, message) = await store.testAndSwitchToUnixSocketRPC(switchImmediately: true)
+            let (ok, message) = await store.testAndSwitchToUnixSocketRPC(switchImmediately: false)
             inventory = LocalModelInventory.probe(in: store.preferences.externalModelDir)
             serviceFeedbackIsError = !ok
             serviceFeedback = message

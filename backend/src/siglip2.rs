@@ -3,7 +3,7 @@ use crate::onnx_analysis::model_path;
 use anyhow::{anyhow, Context, Result};
 use image::{imageops::FilterType, RgbImage};
 use ort::{session::Session, value::Tensor};
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Transaction};
 use serde_json::json;
 use std::{
     collections::VecDeque,
@@ -13,7 +13,10 @@ use std::{
 };
 use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 
-pub const SIGLIP2_MODEL_NAME: &str = "siglip2_base_p16_224_int8";
+pub use crate::siglip2_vectors::{
+    decode_f32_blob, dot_product, dot_product_le_bytes, encode_f32_blob, search_vectors,
+    SIGLIP2_MODEL_NAME,
+};
 const IMAGE_SIZE: u32 = 224;
 const MAX_SEQ_LEN: usize = 64;
 
@@ -148,27 +151,6 @@ fn load_text() -> Result<TextEngine> {
     Ok(TextEngine { session, tokenizer })
 }
 
-pub fn encode_f32_blob(vec: &[f32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(vec.len() * 4);
-    for &v in vec {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    bytes
-}
-
-pub fn decode_f32_blob(blob: &[u8]) -> Vec<f32> {
-    blob.chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect()
-}
-
-pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() {
-        return 0.0;
-    }
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
-}
-
 pub fn persist_semantic_vector(
     tx: &Transaction<'_>,
     library_id: &str,
@@ -210,70 +192,6 @@ pub fn persist_semantic_vector(
         ],
     )?;
     Ok(())
-}
-
-/// 零分配 4 路展开小端 f32 BLOB 点积（供 ARM64 NEON 自动向量化，彻底避免每次检索产生上万次堆分配）。
-#[inline]
-pub fn dot_product_le_bytes(query: &[f32], blob: &[u8]) -> f32 {
-    if blob.len() != query.len() * 4 {
-        return 0.0;
-    }
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let mut i = 0usize;
-    let n = query.len();
-    while i + 4 <= n {
-        let b = &blob[i * 4..(i + 4) * 4];
-        s0 += query[i] * f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        s1 += query[i + 1] * f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-        s2 += query[i + 2] * f32::from_le_bytes([b[8], b[9], b[10], b[11]]);
-        s3 += query[i + 3] * f32::from_le_bytes([b[12], b[13], b[14], b[15]]);
-        i += 4;
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    while i < n {
-        let o = i * 4;
-        sum += query[i] * f32::from_le_bytes([blob[o], blob[o + 1], blob[o + 2], blob[o + 3]]);
-        i += 1;
-    }
-    sum
-}
-
-/// 在库内（含已合并附挂库）零拷贝扫描二进制向量表，返回按余弦相似度降序的候选 (asset_id, score)。
-pub fn search_vectors(
-    conn: &Connection,
-    library_id: &str,
-    query_vec: &[f32],
-    min_score: f32,
-    top_k: usize,
-) -> Result<Vec<(String, f32)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT v.asset_id, v.vector_blob
-         FROM analysis_semantic_vectors v
-         JOIN logical_assets a ON a.asset_id = v.asset_id
-         WHERE v.model_name = ?1
-           AND a.is_deleted = 0
-           AND a.vault_state = 'none'
-           AND (a.origin_library_id = ?2 OR EXISTS (
-                SELECT 1 FROM libraries l
-                WHERE l.library_id = a.origin_library_id AND l.merge_state = 'merged_attached'
-                  AND EXISTS (SELECT 1 FROM libraries p WHERE p.library_id = ?2 AND p.is_primary = 1)
-           ))",
-    )?;
-    let mut scored: Vec<(String, f32)> = Vec::with_capacity(top_k.min(256));
-    let mut rows = stmt.query(params![SIGLIP2_MODEL_NAME, library_id])?;
-    while let Some(row) = rows.next()? {
-        let blob = row.get_ref(1)?.as_blob()?;
-        let score = dot_product_le_bytes(query_vec, blob);
-        if score >= min_score {
-            scored.push((row.get::<_, String>(0)?, score));
-        }
-    }
-    if scored.len() > top_k {
-        scored.select_nth_unstable_by(top_k, |a, b| b.1.total_cmp(&a.1));
-        scored.truncate(top_k);
-    }
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-    Ok(scored)
 }
 
 fn normalize_l2(mut values: Vec<f32>) -> Result<Vec<f32>> {

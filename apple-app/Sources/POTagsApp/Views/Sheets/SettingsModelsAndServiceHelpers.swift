@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Apple 极简风格模型与能力状态行（统一绿/灰状态点 + 可选下载进度与按钮）
+/// Apple 极简风格模型与能力状态行（仅内置能力，扩展模型使用 ModelPackRow）
 struct SettingsModelStatusRow: View {
     @Environment(\.colorScheme) private var colorScheme
     let title: String
@@ -8,9 +8,6 @@ struct SettingsModelStatusRow: View {
     let status: String
     var isReady: Bool = true
     var showReadyIndicator: Bool = true
-    var downloadState: ModelPackDownloadState = .idle
-    var onDownload: (() -> Void)? = nil
-    var onCancelDownload: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 8) {
@@ -20,49 +17,22 @@ struct SettingsModelStatusRow: View {
                 InfoHintButton(infoHint)
             }
             Spacer()
-            switch downloadState {
-            case .downloading(let progress, let detail):
-                HStack(spacing: 8) {
-                    ProgressView(value: progress)
-                        .progressViewStyle(.linear)
-                        .frame(width: 76)
-                    Text(detail)
-                        .font(POTagsTheme.fontCaption)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                    if let onCancelDownload {
-                        Button {
-                            onCancelDownload()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(POTagsTheme.iconMicro)
-                        }
-                        .buttonStyle(GhostIconButtonStyle(size: 22))
-                        .help("取消下载")
-                    }
+            HStack(spacing: 6) {
+                if showReadyIndicator {
+                    Circle()
+                        .fill(isReady ? Color.green.opacity(0.9) : Color.secondary.opacity(0.45))
+                        .frame(width: 6, height: 6)
                 }
-            default:
-                if !isReady, let onDownload {
-                    Button("下载", action: onDownload)
-                        .buttonStyle(QuietSecondaryButtonStyle())
-                }
-                HStack(spacing: 6) {
-                    if showReadyIndicator {
-                        Circle()
-                            .fill(isReady ? Color.green.opacity(0.9) : Color.secondary.opacity(0.45))
-                            .frame(width: 6, height: 6)
-                    }
-                    Text(status)
-                        .font(POTagsTheme.fontFootnoteMedium)
-                        .foregroundStyle(isReady ? POTagsTheme.primaryText(for: colorScheme).opacity(0.84) : .secondary)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(POTagsTheme.elevatedSurface(for: colorScheme).opacity(isReady ? 1.0 : 0.65))
-                )
+                Text(status)
+                    .font(POTagsTheme.fontFootnoteMedium)
+                    .foregroundStyle(isReady ? POTagsTheme.primaryText(for: colorScheme).opacity(0.84) : .secondary)
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(POTagsTheme.elevatedSurface(for: colorScheme).opacity(isReady ? 1.0 : 0.65))
+            )
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 11)

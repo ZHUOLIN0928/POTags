@@ -182,13 +182,13 @@ impl Engine {
     }
 
     pub fn run_scheduler_background_tick_adaptive(&self) -> Result<(usize, u64)> {
-        let (processed, sleep_ms) = self.run_scheduler_inner(false)?;
-        if processed == 0 {
-            if let Some(ttl) = configured_model_ttl() {
-                unload_idle_models(ttl);
-            }
+        // 模型是否闲置与全库是否有任务无关：大量缩略图、哈希或失败重试
+        // 不应让早已不用的推理会话永久驻留。
+        let result = self.run_scheduler_inner(false);
+        if let Some(ttl) = configured_model_ttl() {
+            unload_idle_models(ttl);
         }
-        Ok((processed, sleep_ms))
+        result
     }
 
     fn run_scheduler_inner(&self, ignore_idle_gate: bool) -> Result<(usize, u64)> {
@@ -204,14 +204,15 @@ impl Engine {
                                   AND j.status IN ('queued', 'running')
                                   AND j.schedule_policy = 'immediate'
                             ) THEN 'immediate' ELSE 'idle_only' END
-                        )
+                        ) AS effective_policy
                  FROM libraries l
                  WHERE l.merge_state = 'active'
                    AND NOT EXISTS (
                        SELECT 1 FROM background_jobs j
                        WHERE j.library_id = l.library_id AND j.status = 'paused'
                    )
-                 ORDER BY l.library_id",
+                 ORDER BY CASE effective_policy WHEN 'immediate' THEN 0 WHEN 'auto' THEN 1 ELSE 2 END,
+                          l.library_id",
             )?;
             let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -220,16 +221,18 @@ impl Engine {
         let metrics = sample_system_metrics();
         let tick_seq = SCHED_TICK_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut processed = 0usize;
-        let mut min_sleep_ms = 1000u64;
+        let mut min_sleep_ms: Option<u64> = None;
+        let mut relieved = false;
 
         for (id, policy) in libs {
             if policy == "paused" {
                 continue;
             }
             let plan = plan_for_policy(&policy, metrics, tick_seq, ignore_idle_gate);
-            min_sleep_ms = min_sleep_ms.min(plan.sleep_ms);
-            if plan.relieve_memory {
+            min_sleep_ms = Some(min_sleep_ms.map_or(plan.sleep_ms, |ms| ms.min(plan.sleep_ms)));
+            if plan.relieve_memory && !relieved {
                 unload_idle_models(std::time::Duration::from_secs(10));
+                relieved = true;
             }
             if plan.hash_batch > 0 {
                 processed += self.run_hash_batch(&id, plan.hash_batch)?;
@@ -238,14 +241,12 @@ impl Engine {
                 processed += self.run_thumbnail_batch(&id, plan.thumb_batch)?;
             }
 
+            if plan.image_batch > 0 {
+                processed += self.run_image_analysis_batch(&id, plan.image_batch)?;
+            }
             #[cfg(target_os = "macos")]
-            {
-                if plan.image_batch > 0 {
-                    processed += self.run_image_analysis_batch(&id, plan.image_batch)?;
-                }
-                if plan.video_batch > 0 {
-                    processed += self.run_video_analysis_batch(&id, plan.video_batch)?;
-                }
+            if plan.video_batch > 0 {
+                processed += self.run_video_analysis_batch(&id, plan.video_batch)?;
             }
 
             let db = self.db.lock().unwrap();
@@ -268,12 +269,8 @@ impl Engine {
             }
             #[cfg(target_os = "macos")]
             crate::scheduler_analysis::complete_analysis_jobs_if_empty(&db.conn, &id, &now)?;
-            #[cfg(not(target_os = "macos"))]
-            for kind in ["ocr_extract", "ai_provenance", "semantic_embed"] {
-                complete_job_if_empty(&db.conn, &id, kind, "SELECT 1 WHERE 0", &now)?;
-            }
         }
-        Ok((processed, min_sleep_ms))
+        Ok((processed, min_sleep_ms.unwrap_or(1000)))
     }
 
     pub fn persist_pipeline_result(&self, asset_id: &str, result: &PipelineResult) -> Result<usize> {

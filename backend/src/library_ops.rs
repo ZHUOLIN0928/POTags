@@ -29,7 +29,8 @@ impl Engine {
                 display_name: None,
                 auto_ingest_new: Some(true),
             })?;
-            root_ids.push(res["root_id"].as_str().unwrap_or_default().to_string());
+            let root = res["root_id"].as_str().unwrap_or_default().to_string();
+            if !root_ids.contains(&root) { root_ids.push(root); }
             job_id = res["scan_job_id"].as_str().map(str::to_string);
         }
         let scan_job = match job_id {
@@ -47,62 +48,14 @@ impl Engine {
     }
 
     pub fn mount_root(&self, p: LibraryMountRootParams) -> Result<Value> {
-        let root_path = Path::new(&p.abs_path);
-        if !root_path.is_dir() {
-            return Err(anyhow!("ROOT_OFFLINE"));
-        }
-        let normalized_abs = root_path
-            .canonicalize()
-            .unwrap_or_else(|_| root_path.to_path_buf())
-            .to_string_lossy()
-            .trim_end_matches('/')
-            .to_string();
-        let effective_abs = if normalized_abs.is_empty() { "/".to_string() } else { normalized_abs };
-
-        // 幂等去重：若同一库已链接该目录，直接复用现有 root_id，防止并发挂载重复建 root 和双倍 file_instances
-        if let Some(existing_root_id) = {
-            let db = self.db.lock().unwrap();
-            if !db.library_exists(&p.library_id)? { return Err(anyhow!("LIBRARY_NOT_FOUND")); }
-            db.conn
-                .query_row(
-                    "SELECT root_id FROM watch_roots
-                     WHERE library_id = ?1 AND (rtrim(abs_path, '/') = ?2 OR abs_path = ?3)
-                     LIMIT 1",
-                    params![p.library_id, effective_abs, p.abs_path],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-        } {
-            let existing_job_id: String = {
-                let db = self.db.lock().unwrap();
-                db.conn
-                    .query_row(
-                        "SELECT job_id FROM background_jobs
-                         WHERE library_id = ?1 AND job_type = 'quick_scan'
-                         ORDER BY created_at DESC LIMIT 1",
-                        [&p.library_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .unwrap_or_else(|| format!("job-{}", uuid()))
-            };
-            return Ok(json!({ "root_id": existing_root_id, "scan_job_id": existing_job_id, "reused": true }));
-        }
-
-        let root_id = format!("root-{}", uuid());
-        let name = p
-            .display_name
-            .unwrap_or_else(|| path_name(&effective_abs).to_string());
-        let auto_ingest = p.auto_ingest_new.unwrap_or(true);
-
-        let scan_job_id = {
-            let db = self.db.lock().unwrap();
-            if !db.library_exists(&p.library_id)? { return Err(anyhow!("LIBRARY_NOT_FOUND")); }
-            db.insert_root(&root_id, &p.library_id, &name, &effective_abs, auto_ingest)?;
-            self.insert_job(&db, &p.library_id, "quick_scan", "快速扫描入库", 0, 0, "running")?
+        let root_path = Path::new(&p.abs_path).canonicalize().map_err(|_| anyhow!("ROOT_OFFLINE"))?;
+        let effective_abs = root_path.to_str().ok_or_else(|| anyhow!("ROOT_OFFLINE"))?;
+        let mut stream = scanner::StreamingRootScanner::new(root_path.clone())?;
+        let mount = crate::scan_index::register(self,&p,effective_abs,&stream.snapshot.key)?;
+        let (root_id,scan_job_id) = (mount.root,mount.job);
+        let Some(scan_guard) = mount.guard else {
+            return Ok(json!({ "root_id":root_id,"scan_job_id":scan_job_id,"reused":true }));
         };
-        let scan_guard = self.try_begin_root_scan(&root_id);
-        let mut stream = scanner::StreamingRootScanner::new(root_path.to_path_buf())?;
         let started = Instant::now();
         let mut total_inserted = 0i64;
         while !stream.is_done() {
@@ -110,7 +63,7 @@ impl Engine {
             let batch = stream.next_batch(SCAN_COMMIT_BATCH_SIZE, Some(remaining));
             let done_now = stream.is_done();
             if !batch.is_empty() || done_now {
-                total_inserted += self.commit_mount_batch(&p.library_id, &root_id, &scan_job_id, &batch, done_now)?;
+                total_inserted += self.commit_mount_batch(&p.library_id, &root_id, &scan_job_id, &batch, &stream)?;
             }
             if done_now || started.elapsed() >= INITIAL_SYNC_BUDGET { break; }
         }
@@ -128,8 +81,7 @@ impl Engine {
                     };
                     if !root_alive { break; }
                     let batch = stream.next_batch(SCAN_COMMIT_BATCH_SIZE, None);
-                    let done_now = stream.is_done();
-                    match bg_engine.commit_mount_batch(&bg_lib_id, &bg_root_id, &bg_job_id, &batch, done_now) {
+                    match bg_engine.commit_mount_batch(&bg_lib_id, &bg_root_id, &bg_job_id, &batch, &stream) {
                         Ok(added) => bg_total += added,
                         Err(err) => {
                             eprintln!("[potagsd] background scan batch failed root={bg_abs_path}: {err:#}");
@@ -154,8 +106,10 @@ impl Engine {
         root_id: &str,
         scan_job_id: &str,
         batch: &[scanner::ScannedFile],
-        finished: bool,
+        stream: &scanner::StreamingRootScanner,
     ) -> Result<i64> {
+        let finished = stream.is_done();
+        stream.check_online()?;
         let mut db = self.db.lock().unwrap();
         let now = Database::now();
         // 持锁后再次确认 watch_root 仍存在，避免扫盘读盘间隙目录被解绑后撞 FOREIGN KEY constraint failed
@@ -166,26 +120,30 @@ impl Engine {
             );
             return Ok(0);
         }
-        let tx = db.tx()?;
+        let tx = db.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let count = if batch.is_empty() {
             0
         } else {
             scanner::insert_scanned(&tx, library_id, root_id, batch)? as i64
         };
         if finished {
-            tx.execute(
-                "UPDATE watch_roots SET last_scanned_at = ?1 WHERE root_id = ?2",
-                params![now, root_id],
-            )?;
+            if !stream.incomplete {
+                stream.snapshot.save(&tx, library_id, root_id)?;
+                tx.execute(
+                    "UPDATE watch_roots SET last_scanned_at = ?1 WHERE root_id = ?2",
+                    params![now, root_id],
+                )?;
+            }
             tx.execute(
                 "UPDATE background_jobs
                  SET total_items = total_items + ?1,
                      processed_items = processed_items + ?1,
-                     status = 'completed',
+                     status = CASE WHEN ?4 THEN 'failed' ELSE 'completed' END,
+                     error_message = CASE WHEN ?4 THEN '部分文件无法读取，将在下次扫描时重试' ELSE NULL END,
                      current_item_label = '快速扫描入库',
                      updated_at = ?2
                  WHERE job_id = ?3",
-                params![count, now, scan_job_id],
+                params![count, now, scan_job_id,stream.incomplete],
             )?;
         } else {
             let label = batch

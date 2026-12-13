@@ -27,13 +27,13 @@ struct PhotoGridMonthGroupedView: View {
 
     var body: some View {
         let allBuckets = store.cachedMonthBuckets
-        let displayedBuckets = Array(allBuckets.prefix(visibleBucketLimit))
+        let displayedBuckets = allBuckets.prefix(visibleBucketLimit)
         let thumbBucket = store.thumbnailBucketPixelSize
         let blurEnabled = store.preferences.enableSensitiveContentBlur
         let vaultState = store.vaultState
 
         LazyVStack(alignment: .leading, spacing: 24) {
-            ForEach(Array(displayedBuckets.enumerated()), id: \.element.id) { bucketIdx, bucket in
+            ForEach(displayedBuckets) { bucket in
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .firstTextBaseline) {
                         Text(bucket.title)
@@ -102,7 +102,9 @@ struct PhotoGridMonthGroupedView: View {
                     .transaction { $0.animation = nil }
                 }
                 .onAppear {
-                    if bucketIdx >= displayedBuckets.count - 2 && visibleBucketLimit < allBuckets.count {
+                    if visibleBucketLimit == displayedBuckets.count,
+                       displayedBuckets.count < allBuckets.count,
+                       displayedBuckets.suffix(2).contains(where: { $0.id == bucket.id }) {
                         visibleBucketLimit = min(allBuckets.count, visibleBucketLimit + 6)
                     }
                 }

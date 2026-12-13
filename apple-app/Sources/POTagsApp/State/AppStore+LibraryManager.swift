@@ -180,8 +180,14 @@ public extension AppStore {
         let stdTarget = POTagsDaemonPaths.standardizeDirectory(rawDbDir)
         let stdActive = POTagsDaemonPaths.standardizeDirectory(activeLibraryDbDir)
 
+        let original = rpcBackend
+        let libraryID = activeLibraryId
+
         if stdTarget == stdActive, rpcConnected, let libId = daemonBridge.daemonLibraryId {
-            if let res = try? await rpcBackend.libraryListRoots(LibraryListRootsParams(libraryId: libId)) {
+            if let res = try? await original.libraryListRoots(LibraryListRootsParams(libraryId: libId)) {
+                guard !Task.isCancelled, rpcBackend === original, activeLibraryId == libraryID,
+                      rpcConnected, daemonBridge.daemonLibraryId == libId,
+                      POTagsDaemonPaths.standardizeDirectory(activeLibraryDbDir) == stdTarget else { return [] }
                 let mapped = res.roots.map { $0.toWatchRootInfo() }
                 daemonBridge.daemonRoots = mapped
                 daemonBridge.syncedRootPaths = mapped.map { POTagsDaemonPaths.standardizeDirectory($0.absPath) }
@@ -197,30 +203,16 @@ public extension AppStore {
             }
         }
 
-        if let inspected = LibraryDirectoryInspector.inspectReadOnly(dbDir: stdTarget), !inspected.roots.isEmpty {
-            return inspected.roots
-        }
-
-        if stdTarget == stdActive && !watchRoots.isEmpty {
-            return watchRoots
-        }
-
+        guard !Task.isCancelled, activeLibraryId == libraryID, rpcBackend === original else { return [] }
         let cached = knownLibraries.first(where: {
             POTagsDaemonPaths.standardizeDirectory($0.dbDir) == stdTarget
         })?.cachedRootPaths ?? []
-        return cached.map { path in
-            var isDir: ObjCBool = false
-            let online = FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
-            return WatchRootInfo(
-                rootId: "cached-\(path.hashValue)",
-                originLibraryId: "",
-                displayName: URL(fileURLWithPath: path).lastPathComponent,
-                absPath: path,
-                isOnline: online,
-                assetCount: 0,
-                autoIngestNew: true
-            )
-        }
+        let snapshot = await LibraryHealthSnapshot.inspectRoots(
+            directory: stdTarget, live: stdTarget == stdActive ? watchRoots : [], cached: cached
+        )
+        guard !Task.isCancelled, activeLibraryId == libraryID, rpcBackend === original,
+              POTagsDaemonPaths.standardizeDirectory(activeLibraryDbDir) == stdActive else { return [] }
+        return snapshot
     }
 
     /// 对指定监听目录（或全部在线目录）执行增量扫描（`library.rescan_root` + 同步本地视图）

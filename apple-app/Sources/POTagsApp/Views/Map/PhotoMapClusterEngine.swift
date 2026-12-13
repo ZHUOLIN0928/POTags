@@ -3,14 +3,8 @@ import MapKit
 import POTagsCore
 
 /// 地图聚合簇模型：按当前可视缩放跨度将数万张带 GPS 照片快速聚合成 15–40 枚苹果照片风格缩略图钉
-struct PhotoMapCluster: Identifiable, Equatable {
-    struct Entry: Identifiable, Equatable {
-        let asset: AssetSummary
-        let coord: GeoCoordinate
-        let filePath: String?
-
-        var id: String { asset.assetId }
-    }
+struct PhotoMapCluster: Identifiable {
+    typealias Entry = PlacesIndexState.GeotaggedItem
 
     let id: String
     let coordinate: CLLocationCoordinate2D
@@ -22,63 +16,31 @@ struct PhotoMapCluster: Identifiable, Equatable {
     var count: Int { entries.count }
     var cover: Entry { entries[0] }
 
-    static func == (lhs: PhotoMapCluster, rhs: PhotoMapCluster) -> Bool {
-        lhs.id == rhs.id && lhs.count == rhs.count && lhs.placeTitle == rhs.placeTitle
+    // City selections and zoomed-in pins do not necessarily correspond to
+    // one currently visible cell. Keep the tray open with fresh asset records.
+    func refreshed(from source: [Entry]) -> PhotoMapCluster? {
+        let selected = Set(entries.lazy.map(\.id))
+        let fresh = source.filter { selected.contains($0.id) }
+        guard !fresh.isEmpty else { return nil }
+        return PhotoMapCluster(id: id, coordinate: coordinate, entries: fresh,
+                               placeTitle: placeTitle, latSpan: latSpan, lonSpan: lonSpan)
     }
 }
 
 enum PhotoMapClusterEngine {
-    /// O(N) 空间网格聚合：16,000+ 照片聚合耗时 < 2ms，零主线程卡顿
+    /// 按当前视野分桶，按数量和坐标稳定排序。
     static func cluster(
         entries: [PhotoMapCluster.Entry],
         span: MKCoordinateSpan,
         visibleRegion: MKCoordinateRegion? = nil
     ) -> [PhotoMapCluster] {
         guard !entries.isEmpty else { return [] }
-        let cellLat = max(0.002, min(18.0, span.latitudeDelta / 7.5))
-        let cellLon = max(0.002, min(24.0, span.longitudeDelta / 7.5))
-
-        // 若可视区域足够小，仅对视野及 1.4× 缓冲带内照片聚合以保 120Hz 拖动
-        let latMargin = (visibleRegion?.span.latitudeDelta ?? 180) * 0.75
-        let lonMargin = (visibleRegion?.span.longitudeDelta ?? 360) * 0.75
-        let centerLat = visibleRegion?.center.latitude ?? 0
-        let centerLon = visibleRegion?.center.longitude ?? 0
-        let useViewportCull = visibleRegion != nil && span.latitudeDelta < 60 && span.longitudeDelta < 90
-
-        struct Bucket {
-            var items: [PhotoMapCluster.Entry] = []
-            var sumLat: Double = 0
-            var sumLon: Double = 0
-            var minLat: Double = 90
-            var maxLat: Double = -90
-            var minLon: Double = 180
-            var maxLon: Double = -180
-        }
-
-        var buckets: [String: Bucket] = [:]
-        buckets.reserveCapacity(48)
-
-        for entry in entries {
-            let lat = entry.coord.latitude
-            let lon = entry.coord.longitude
-            if useViewportCull {
-                if abs(lat - centerLat) > latMargin || abs(lon - centerLon) > lonMargin {
-                    continue
-                }
-            }
-            let r = Int(floor(lat / cellLat))
-            let c = Int(floor(lon / cellLon))
-            let key = "\(r):\(c)"
-            var b = buckets[key] ?? Bucket()
-            b.items.append(entry)
-            b.sumLat += lat
-            b.sumLon += lon
-            if lat < b.minLat { b.minLat = lat }
-            if lat > b.maxLat { b.maxLat = lat }
-            if lon < b.minLon { b.minLon = lon }
-            if lon > b.maxLon { b.maxLon = lon }
-            buckets[key] = b
-        }
+        let center = visibleRegion.map { ($0.center.latitude, $0.center.longitude) }
+        let buckets = PhotoMapBuckets.group(
+            entries,
+            span: (span.latitudeDelta, span.longitudeDelta),
+            center: center
+        ) { ($0.coord.latitude, $0.coord.longitude) }
 
         return buckets.map { key, b in
             let n = Double(b.items.count)
@@ -87,7 +49,7 @@ enum PhotoMapClusterEngine {
                 ?? LocationGeoService.offlinePlaceName(latitude: center.latitude, longitude: center.longitude)
             let title = rawLabel.map { LocationGeoService.shortPlaceName(from: $0) } ?? "拍摄地"
             return PhotoMapCluster(
-                id: "\(key)-\(b.items[0].id)",
+                id: "\(key.row):\(key.column)-\(b.items[0].id)",
                 coordinate: center,
                 entries: b.items,
                 placeTitle: title,
@@ -95,7 +57,7 @@ enum PhotoMapClusterEngine {
                 lonSpan: max(0, b.maxLon - b.minLon)
             )
         }
-        .sorted { $0.count > $1.count }
+        .sorted { $0.count == $1.count ? $0.id < $1.id : $0.count > $1.count }
     }
 
     /// 计算能够完整框住所有含定位照片的 Apple MapKit 初始相机区域

@@ -75,6 +75,7 @@ public struct AssetGridItem: Identifiable, Equatable, Sendable {
 
     public let assetId: String
     public let filePath: String?
+    public let thumbnailPath: String?
     public let mediaKind: MediaKind
     public let durationMs: Int?
     public let isOnline: Bool
@@ -85,7 +86,10 @@ public struct AssetGridItem: Identifiable, Equatable, Sendable {
 
     public var id: String { assetId }
 
-    public init(asset: AssetSummary, filePath: String?) {
+    public init(asset: AssetSummary, filePath: String?, previewDirectory: String? = nil) {
+        self.thumbnailPath = previewDirectory.flatMap {
+            DaemonLibraryBinding.thumbnailPath(relativePath: asset.thumbRelPath, directory: $0)
+        }
         self.assetId = asset.assetId
         self.filePath = filePath
         self.mediaKind = asset.mediaKind

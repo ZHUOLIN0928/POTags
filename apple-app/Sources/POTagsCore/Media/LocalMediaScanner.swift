@@ -1,8 +1,7 @@
-// POTAGS-GATE-ALLOW-LINES: 700 | reason: 媒体分组、EXIF、Live Photo 与来源探测共享扫描上下文
 import Foundation
 import ImageIO
 import AVFoundation
-import CryptoKit
+import Darwin
 
 /// 严格 100% 只读的本地媒体扫描器：
 /// - 严禁对扫描目录执行任何写入、重命名、删除或移动操作；
@@ -30,10 +29,19 @@ public struct LocalMediaScanner: Sendable {
         rootId: String,
         libraryId: String,
         maxItems: Int = 200_000,
+        indexDirectory: String? = nil,
         onProgress: (@Sendable (Int, Int, Int, Int) -> Void)? = nil
     ) async -> [ScannedAsset] {
         await Task.detached(priority: .userInitiated) {
-            Self.scanSync(rootURL: rootURL, rootId: rootId, libraryId: libraryId, maxItems: maxItems, onProgress: onProgress)
+            let root = LocalScanIndex.canonical(rootURL)
+            if let indexDirectory, let cached = LocalScanIndex.load(
+                dbDir: indexDirectory, root: root, rootId: rootId, libraryId: libraryId, maxItems: maxItems
+            ) {
+                let videos = cached.lazy.filter { $0.summary.mediaKind == .video }.count
+                onProgress?(cached.count, max(1, cached.count), cached.count - videos, videos)
+                return cached
+            }
+            return Self.scanSync(rootURL: root, rootId: rootId, libraryId: libraryId, maxItems: maxItems, onProgress: onProgress)
         }.value
     }
 
@@ -79,7 +87,17 @@ public struct LocalMediaScanner: Sendable {
         var pvtBundles: [Candidate] = []
         let basePath = rootURL.standardizedFileURL.path
 
+        var seen = Set<String>()
         for case let url as URL in enumerator {
+            var st = stat()
+            guard lstat(url.path, &st) == 0, st.st_mode & mode_t(S_IFMT) != mode_t(S_IFLNK) else {
+                enumerator.skipDescendants()
+                continue
+            }
+            if st.st_ino != 0, (st.st_nlink > 1 || st.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)), !seen.insert("\(st.st_dev):\(st.st_ino)").inserted {
+                if st.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) { enumerator.skipDescendants() }
+                continue
+            }
             let ext = url.pathExtension.lowercased()
 
             // Handle .pvt Live Photo package without descending into it
@@ -273,8 +291,11 @@ public struct LocalMediaScanner: Sendable {
         guard let children = try? fm.contentsOfDirectory(at: pvtURL, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
             return nil
         }
-        let imgFile = children.first { photoExtensions.contains($0.pathExtension.lowercased()) }
-        let vidFile = children.first { videoExtensions.contains($0.pathExtension.lowercased()) }
+        let regular = children.filter {
+            (try? $0.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false
+        }
+        let imgFile = regular.first { photoExtensions.contains($0.pathExtension.lowercased()) }
+        let vidFile = regular.first { videoExtensions.contains($0.pathExtension.lowercased()) }
         guard let primaryImg = imgFile else { return nil }
 
         let imgSize = Int64((try? primaryImg.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
@@ -491,103 +512,4 @@ public struct LocalMediaScanner: Sendable {
         )
     }
 
-    private static func readHeadTailAndHash(url: URL, fileSize: Int64) -> (hash: String, headSlice: Data) {
-        let (head, tail) = readHeadAndTail(url: url, fileSize: fileSize)
-        var hasher = SHA256()
-        var sizeLE = fileSize.littleEndian
-        withUnsafeBytes(of: &sizeLE) { hasher.update(bufferPointer: $0) }
-        if !head.isEmpty { hasher.update(data: head.prefix(8192)) }
-        if !tail.isEmpty { hasher.update(data: tail) }
-        let digest = hasher.finalize()
-        let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-        return (hex, head)
-    }
-
-    private static func readHeadAndTail(url: URL, fileSize: Int64) -> (Data, Data) {
-        var headSlice = Data()
-        var tailSlice = Data()
-        if let handle = try? FileHandle(forReadingFrom: url) {
-            defer { try? handle.close() }
-            if let head = try? handle.read(upToCount: 96 * 1024) {
-                headSlice = head
-            }
-            if fileSize > 112 * 1024 {
-                try? handle.seek(toOffset: UInt64(fileSize - 16 * 1024))
-                if let tail = try? handle.read(upToCount: 16 * 1024) {
-                    tailSlice = tail
-                }
-            }
-        }
-        return (headSlice, tailSlice)
-    }
-
-    private static func parseExifDate(_ raw: String, isoFormatter: ISO8601DateFormatter) -> String? {
-        let key = "potags.exif.dateformatter"
-        let df: DateFormatter
-        if let cached = Thread.current.threadDictionary[key] as? DateFormatter {
-            df = cached
-        } else {
-            let created = DateFormatter()
-            created.locale = Locale(identifier: "en_US_POSIX")
-            created.dateFormat = "yyyy:MM:dd HH:mm:ss"
-            Thread.current.threadDictionary[key] = created
-            df = created
-        }
-        if let date = df.date(from: raw) {
-            return isoFormatter.string(from: date)
-        }
-        return nil
-    }
-
-    private static func computeQuickHash(url: URL, fileSize: Int64) -> String {
-        var hasher = SHA256()
-        var sizeLE = fileSize.littleEndian
-        withUnsafeBytes(of: &sizeLE) { hasher.update(bufferPointer: $0) }
-        if let handle = try? FileHandle(forReadingFrom: url) {
-            defer { try? handle.close() }
-            if let head = try? handle.read(upToCount: 8192) {
-                hasher.update(data: head)
-            }
-            if fileSize > 16384 {
-                try? handle.seek(toOffset: UInt64(fileSize - 8192))
-                if let tail = try? handle.read(upToCount: 8192) {
-                    hasher.update(data: tail)
-                }
-            }
-        }
-        let digest = hasher.finalize()
-        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func relativePath(of url: URL, basePath: String) -> String {
-        let full = url.standardizedFileURL.path
-        if full.hasPrefix(basePath) {
-            let trimmed = String(full.dropFirst(basePath.count))
-            return trimmed.hasPrefix("/") ? String(trimmed.dropFirst()) : trimmed
-        }
-        return url.lastPathComponent
-    }
-
-    private static func directoryOrFileSize(url: URL, fm: FileManager) -> Int64 {
-        guard let children = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.fileSizeKey]) else {
-            return 0
-        }
-        return children.reduce(0) { partial, child in
-            partial + Int64((try? child.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-        }
-    }
-
-    private static func mimeType(for ext: String) -> String {
-        switch ext {
-        case "jpg", "jpeg": return "image/jpeg"
-        case "heic", "heif": return "image/heic"
-        case "png": return "image/png"
-        case "webp": return "image/webp"
-        case "dng": return "image/x-adobe-dng"
-        case "mov": return "video/quicktime"
-        case "mp4", "m4v": return "video/mp4"
-        case "tif", "tiff": return "image/tiff"
-        default: return "application/octet-stream"
-        }
-    }
 }

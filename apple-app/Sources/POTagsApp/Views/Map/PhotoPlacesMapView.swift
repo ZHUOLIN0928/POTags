@@ -40,12 +40,8 @@ public struct PhotoPlacesMapView: View {
         self.leadingSafeInset = leadingSafeInset
     }
 
-    private var allEntries: [PhotoMapCluster.Entry] {
-        store.placesState.geotaggedItems.map { PhotoMapCluster.Entry(asset: $0.asset, coord: $0.coord, filePath: $0.filePath) }
-    }
-
     public var body: some View {
-        let entries = allEntries
+        let entries = store.placesState.geotaggedItems
         let topPlaces = store.placesState.topPlaces
 
         ZStack(alignment: .top) {
@@ -54,8 +50,7 @@ public struct PhotoPlacesMapView: View {
                     .ignoresSafeArea()
                 POTagsEmptyStateView(
                     symbol: "map",
-                    title: "暂无含定位信息的照片",
-                    subtitle: "拍摄时开启位置记录的 iPhone、相机或无人机照片与视频，会自动在此按地理分布呈现并支持自然语言地点搜索。"
+                    title: "暂无含定位信息的照片"
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -86,10 +81,6 @@ public struct PhotoPlacesMapView: View {
                 .onAppear {
                     initializeMapIfNeeded(entries: entries)
                 }
-                .onChange(of: entries.count) { _, _ in
-                    let region = currentRegion ?? PhotoMapClusterEngine.boundingRegion(for: entries)
-                    rebuildClusters(entries: entries, region: region)
-                }
             }
 
             // 顶部渐进模糊 + 标题与高频地点快跳浮栏
@@ -99,7 +90,7 @@ public struct PhotoPlacesMapView: View {
                         Text("地点")
                             .font(POTagsTheme.fontTitle2)
                             .tracking(-0.4)
-                        Text(entries.isEmpty ? "照片分布地图" : "\(entries.count) 项含定位 · \(topPlaces.count) 个地区")
+                        Text(entries.isEmpty ? "照片地图" : "\(entries.count) 项 · \(topPlaces.count) 个地区")
                             .font(POTagsTheme.fontFootnote)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -123,12 +114,12 @@ public struct PhotoPlacesMapView: View {
                         Button {
                             fitAllEntries(entries)
                         } label: {
-                            Label("适配全部", systemImage: "scope")
-                                .font(POTagsTheme.fontFootnoteMedium)
-                                .padding(.horizontal, 12)
+                            Image(systemName: "scope")
+                                .font(POTagsTheme.iconRegular)
                         }
                         .buttonStyle(FloatingGlassControlButtonStyle(size: 34))
-                        .help("缩放地图以完整显示全部拍摄地点")
+                        .accessibilityLabel("显示全部地点")
+                        .help("显示全部地点")
                     }
                 }
                 .padding(.leading, 24 + leadingSafeInset)
@@ -180,6 +171,27 @@ public struct PhotoPlacesMapView: View {
                         .padding(.bottom, 18)
                 }
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .onChange(of: store.activeLibraryDbDir) { _, _ in
+            selectedCluster = nil
+            hasInitializedCamera = false
+            currentRegion = nil
+            clusters = []
+        }
+        .onChange(of: store.placesState.revision) { _, _ in
+            if entries.isEmpty {
+                selectedCluster = nil
+                hasInitializedCamera = false
+                currentRegion = nil
+                clusters = []
+            } else if let region = currentRegion {
+                rebuildClusters(entries: entries, region: region)
+                if let selection = selectedCluster {
+                    selectedCluster = clusters.first { $0.id == selection.id } ?? selection.refreshed(from: entries)
+                }
+            } else {
+                initializeMapIfNeeded(entries: entries)
             }
         }
         .animation(POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion), value: selectedCluster?.id)

@@ -6,8 +6,11 @@ import POTagsCore
 public extension AppStore {
     /// `.unixSocketRPC` 模式下加载后端真实监听目录与人物聚类（替代旧版清空逻辑）
     func refreshRPCRootsAndPeople() async {
+        let source = currentSource
         let libId = activeLibraryId
-        if let rootsRes = try? await rpcBackend.libraryListRoots(LibraryListRootsParams(libraryId: libId)) {
+        let rootsRes = try? await rpcBackend.libraryListRoots(LibraryListRootsParams(libraryId: libId))
+        guard currentSource == source, !Task.isCancelled else { return }
+        if let rootsRes {
             let mapped = rootsRes.roots.map { $0.toWatchRootInfo() }
             if watchRoots != mapped { watchRoots = mapped }
             daemonBridge.daemonRoots = mapped
@@ -15,6 +18,7 @@ public extension AppStore {
             if totalFromRoots > 0 { totalLibraryAssetCount = totalFromRoots }
         }
         if let peopleRes = try? await rpcBackend.peopleList(PeopleListParams(libraryId: libId, includeHidden: false)) {
+            guard currentSource == source, !Task.isCancelled else { return }
             let mappedPeople: [PersonCluster] = peopleRes.people.map { p in
                 PersonCluster(
                     personId: p.personId,
@@ -45,32 +49,51 @@ public extension AppStore {
         if let cached = daemonBridge.daemonAbsPathByAssetId[assetId] {
             return cached
         }
+        let source = currentSource
         if let detail = try? await rpcBackend.assetsDetail(AssetsDetailParams(assetId: assetId)) {
+            guard currentSource == source, !Task.isCancelled else { return nil }
             recordDaemonDetailPaths(detail)
             return daemonBridge.daemonAbsPathByAssetId[assetId]
         }
         return nil
     }
 
-    /// 将收藏/评分写操作同步落盘至 `potagsd`（同时支持 `.unixSocketRPC` 直写与 `.localFolder` 镜像双写）
-    func syncAssetUpdateToDaemon(localAssetId: String, isFavorite: Bool? = nil, rating: Int? = nil) async {
-        if dataSourceMode == .unixSocketRPC {
-            _ = try? await rpcBackend.assetsUpdate(
-                AssetsUpdateParams(assetId: localAssetId, isFavorite: isFavorite, rating: rating)
+    /// Direct mode has no local backing store: only show writes that potagsd accepted.
+    func commitRPCEdit(assetId: String, isFavorite: Bool? = nil, rating: Int? = nil) async -> Bool {
+        let source = currentSource
+        do {
+            _ = try await rpcBackend.assetsUpdate(
+                AssetsUpdateParams(assetId: assetId, isFavorite: isFavorite, rating: rating)
             )
-            return
+            return currentSource == source
+        } catch {
+            if currentSource == source { showToast("未能保存修改：\(error.localizedDescription)", isError: true) }
+            return false
         }
-        guard rpcConnected, let libId = daemonBridge.daemonLibraryId else { return }
-        let targetAsset: AssetSummary? = {
-            if let idx = assetIndexById[localAssetId], idx < assets.count { return assets[idx] }
-            if let cIdx = cachedAllAssetIndexById[localAssetId], cIdx < cachedAllAssets.count { return cachedAllAssets[cIdx] }
-            return nil
-        }()
-        guard let targetAsset,
-              let daemonId = await resolveDaemonAssetId(for: targetAsset, libraryId: libId) else { return }
-        _ = try? await rpcBackend.assetsUpdate(
-            AssetsUpdateParams(assetId: daemonId, isFavorite: isFavorite, rating: rating)
-        )
+    }
+
+    /// A local filename alone does not identify a file. Verify the real path
+    /// immediately before a write, even when each side has just one match.
+    func mirrorLocalEdit(assetId: String, isFavorite: Bool? = nil, rating: Int? = nil) async {
+        guard dataSourceMode == .localFolder, rpcConnected, let libId = daemonBridge.daemonLibraryId,
+              let path = allFilePathMap[assetId] ?? localFilePathMap[assetId],
+              let idx = cachedAllAssetIndexById[assetId], idx < cachedAllAssets.count else { return }
+        let source = currentSource
+        guard let remoteID = await resolveDaemonAssetId(for: cachedAllAssets[idx], libraryId: libId),
+              currentSource == source, libId == daemonBridge.daemonLibraryId else { return }
+        do {
+            let detail = try await rpcBackend.assetsDetail(AssetsDetailParams(assetId: remoteID))
+            guard currentSource == source, libId == daemonBridge.daemonLibraryId else { return }
+            guard DaemonLibraryBinding.matches(detail, assetId: remoteID, filePath: path) else {
+                showToast("文件路径不一致，修改只保存在本地", isError: true)
+                return
+            }
+            _ = try await rpcBackend.assetsUpdate(
+                AssetsUpdateParams(assetId: remoteID, isFavorite: isFavorite, rating: rating)
+            )
+        } catch {
+            if currentSource == source { showToast("修改只保存在本地：\(error.localizedDescription)", isError: true) }
+        }
     }
 
     // MARK: - RPC Mode Album / People / Job Write Handlers

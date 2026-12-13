@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import Combine
 import POTagsCore
 
 /// 仿 Obsidian 资源库管理器（支持 Sheet 弹出切换与启动失联全窗口兜底恢复）：
@@ -11,6 +13,8 @@ public struct LibraryManagerSheetView: View {
 
     let isStartupRecovery: Bool
 
+    @ViewState private var health = LibraryHealthSnapshot()
+    @ViewState private var refreshID = 0
     @ViewState private var selectedDbDir: String?
     @ViewState private var isCreatingNew: Bool = false
     @ViewState private var bannerMessage: String?
@@ -32,6 +36,8 @@ public struct LibraryManagerSheetView: View {
     }
 
     public var body: some View {
+        let request = LibraryHealthSnapshot.Request(paths: store.knownLibraries.map(\.dbDir), refreshID: refreshID)
+        let workspace = NSWorkspace.shared.notificationCenter
         VStack(spacing: 0) {
             if let issue = store.startupLibraryIssue, isStartupRecovery {
                 InlineFeedbackBanner(message: issue, isError: true)
@@ -67,6 +73,9 @@ public struct LibraryManagerSheetView: View {
             width: isStartupRecovery ? nil : 900,
             height: isStartupRecovery ? nil : 600
         )
+        .task(id: request) { await health.refresh(request) }
+        .onReceive(workspace.publisher(for: NSWorkspace.didMountNotification)) { _ in refreshID &+= 1 }
+        .onReceive(workspace.publisher(for: NSWorkspace.didUnmountNotification)) { _ in refreshID &+= 1 }
         .onAppear {
             store.knownLibraries = store.libraryRegistry.loadRecords()
             if selectedDbDir == nil {
@@ -79,16 +88,18 @@ public struct LibraryManagerSheetView: View {
     }
 
     private var leftSidebarPane: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let selectedID = selectedRecord?.id
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("资源库管理器")
-                        .font(POTagsTheme.fontBodyStrong)
-                    Text("多库独立隔离 · 原图零改动")
-                        .font(POTagsTheme.fontMicro)
-                        .foregroundStyle(.secondary)
-                }
+                Text("资源库")
+                    .font(POTagsTheme.fontBodyStrong)
                 Spacer()
+                Button { refreshID &+= 1 } label: {
+                    Image(systemName: "arrow.clockwise").font(POTagsTheme.iconSmall)
+                }
+                .buttonStyle(GhostIconButtonStyle(size: 26))
+                .accessibilityLabel("刷新资源库状态")
+                .help("刷新资源库状态")
                 if !isStartupRecovery {
                     Button {
                         dismiss()
@@ -105,7 +116,7 @@ public struct LibraryManagerSheetView: View {
             .padding(.top, 16)
 
             ScrollView {
-                VStack(spacing: 6) {
+                LazyVStack(spacing: 6) {
                     if store.knownLibraries.isEmpty {
                         Text("暂无已保存的资源库")
                             .font(POTagsTheme.fontFootnote)
@@ -113,7 +124,7 @@ public struct LibraryManagerSheetView: View {
                             .padding(.vertical, 24)
                     } else {
                         ForEach(store.knownLibraries) { rec in
-                            libraryListRow(rec)
+                            libraryListRow(rec, isSelected: !isCreatingNew && selectedID == rec.id)
                         }
                     }
                 }
@@ -134,7 +145,7 @@ public struct LibraryManagerSheetView: View {
                 Button {
                     pickAndOpenExistingLibrary()
                 } label: {
-                    Label("打开已有资源库目录", systemImage: "folder")
+                    Label("打开已有资源库", systemImage: "folder")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(QuietSecondaryButtonStyle())
@@ -143,7 +154,7 @@ public struct LibraryManagerSheetView: View {
                     if !isStartupRecovery { dismiss() }
                     store.showRemapSheet = true
                 } label: {
-                    Label("导入迁移包重映射", systemImage: "arrow.triangle.2.circlepath")
+                    Label("导入迁移包", systemImage: "arrow.triangle.2.circlepath")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(QuietSecondaryButtonStyle())
@@ -152,14 +163,14 @@ public struct LibraryManagerSheetView: View {
         }
     }
 
-    private func libraryListRow(_ rec: KnownLibraryRecord) -> some View {
+    private func libraryListRow(_ rec: KnownLibraryRecord, isSelected: Bool) -> some View {
         let stdRec = POTagsDaemonPaths.standardizeDirectory(rec.dbDir)
         let stdActive = POTagsDaemonPaths.standardizeDirectory(store.activeLibraryDbDir)
         let isActive = stdRec == stdActive && store.launchPhase == .workspace
-        let isSelected = !isCreatingNew && selectedRecord?.id == rec.id
-        let health = LibraryDirectoryInspector.evaluateHealth(forDbDir: rec.dbDir)
+        let status = health.statuses[rec.dbDir]
         let dotColor: Color = {
-            switch health {
+            switch status {
+            case nil: return .secondary
             case .healthy: return .green
             case .volumeOffline: return .orange
             case .directoryMissing, .databaseMissing: return .red
@@ -185,8 +196,8 @@ public struct LibraryManagerSheetView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    Text(POTagsFormatters.shortPathDisplay(rec.dbDir))
-                        .font(POTagsTheme.fontMicro)
+                    Text(status?.isHealthy == false ? (status?.badgeTitle ?? "") : POTagsFormatters.shortPathDisplay(rec.dbDir))
+                        .font(POTagsTheme.fontFootnote)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -199,6 +210,7 @@ public struct LibraryManagerSheetView: View {
         }
         .buttonStyle(SubtleCardButtonStyle(cornerRadius: 10, isSelected: isSelected, fillWhenIdle: false))
         .help(rec.dbDir)
+        .accessibilityValue(status?.badgeTitle ?? "正在检查")
     }
 
     @ViewBuilder
@@ -216,12 +228,13 @@ public struct LibraryManagerSheetView: View {
                     if !isStartupRecovery { dismiss() }
                 }
             )
-        } else if let rec = selectedRecord {
+        } else if let rec = selectedRecord, let status = health.statuses[rec.dbDir] {
             let isActive = POTagsDaemonPaths.standardizeDirectory(rec.dbDir)
                 == POTagsDaemonPaths.standardizeDirectory(store.activeLibraryDbDir)
             LibraryManagerDetailPane(
                 store: store,
                 record: rec,
+                health: status,
                 isActiveLibrary: isActive,
                 onSwitchAndOpen: {
                     Task {
@@ -242,6 +255,9 @@ public struct LibraryManagerSheetView: View {
                     }
                 }
             )
+            .id(rec.dbDir)
+        } else if selectedRecord != nil {
+            ProgressView("正在检查资源库")
         } else {
             POTagsEmptyStateView(
                 symbol: "books.vertical",

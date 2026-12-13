@@ -18,25 +18,39 @@ public struct BackgroundTasksFooterRow: View {
     public var body: some View {
         let jobsState = store.jobsState
         let status = jobsState.status
-        let isRunning = jobsState.runningJob != nil
+        let running = jobsState.runningJob
+        let failed = status.jobs.first(where: { $0.needsAttention })
+        let paused = status.globalPolicy == .paused || (!jobsState.hasRunningOrQueuedJobs && jobsState.hasPausedJobs)
 
         Button {
             showPopover.toggle()
         } label: {
             HStack(spacing: 10) {
-                statusGlyph(isRunning: isRunning, progress: status.overallProgress, hasFailed: jobsState.hasFailedJobs)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(status.activeSummary)
-                        .font(POTagsTheme.fontFootnoteMedium)
-                        .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
-                        .lineLimit(1)
-                    Text("策略：\(status.globalPolicy.shortLabel)")
-                        .font(POTagsTheme.fontMicro)
-                        .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
+                if let running, !paused {
+                    ProgressView(value: running.progress)
+                        .progressViewStyle(.circular)
+                        .controlSize(.small)
+                        .frame(width: 16, height: 16)
+                        .accessibilityLabel(running.title)
+                } else if failed != nil {
+                    Image(systemName: "exclamationmark.circle").foregroundStyle(Color.red)
+                } else {
+                    Image(systemName: paused ? "pause.circle" : (jobsState.hasRunningOrQueuedJobs ? "clock" : "checkmark.circle"))
+                        .foregroundStyle(.secondary)
                 }
 
+                Text(running?.title ?? failed?.title ?? (paused ? "后台任务已暂停" : status.activeSummary))
+                    .font(POTagsTheme.fontFootnoteMedium)
+                    .lineLimit(1)
                 Spacer(minLength: 4)
+                if let running, !paused {
+                    Text(running.progress, format: .percent.precision(.fractionLength(0)))
+                        .font(POTagsTheme.fontFootnoteMedium)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                } else if failed != nil {
+                    Text("需重试").font(POTagsTheme.fontFootnoteMedium).foregroundStyle(Color.red)
+                }
 
                 Image(systemName: "chevron.up")
                     .font(POTagsTheme.iconMicro)
@@ -51,36 +65,14 @@ public struct BackgroundTasksFooterRow: View {
         .padding(.horizontal, 8)
         .padding(.bottom, 8)
         .padding(.top, 4)
-        .help("后台队列与调度策略")
+        .help("\(status.activeSummary) · \(status.globalPolicy.shortLabel)")
+        .accessibilityLabel("后台任务")
+        .accessibilityValue("\(status.activeSummary) · \(status.globalPolicy.shortLabel)")
         .popover(isPresented: $showPopover, arrowEdge: .top) {
             BackgroundTasksPopoverView(store: store, isPresented: $showPopover)
         }
     }
 
-    @ViewBuilder
-    private func statusGlyph(isRunning: Bool, progress: Double, hasFailed: Bool) -> some View {
-        if isRunning {
-            ZStack {
-                Circle()
-                    .stroke(POTagsTheme.primaryText(for: colorScheme).opacity(0.16), lineWidth: 2)
-                Circle()
-                    .trim(from: 0, to: max(0.08, min(1.0, progress)))
-                    .stroke(POTagsTheme.primaryText(for: colorScheme), style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-            }
-            .frame(width: 16, height: 16)
-        } else if hasFailed {
-            Image(systemName: "exclamationmark.circle")
-                .font(POTagsTheme.iconMedium)
-                .foregroundStyle(Color.red)
-                .frame(width: 16, height: 16)
-        } else {
-            Image(systemName: "checkmark.circle")
-                .font(POTagsTheme.iconMedium)
-                .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
-                .frame(width: 16, height: 16)
-        }
-    }
 }
 
 /// Codex 风格后台调度 Popover
@@ -90,16 +82,6 @@ private struct BackgroundTasksPopoverView: View {
     @Bindable var store: AppStore
     @Binding var isPresented: Bool
     @ViewState private var showCompletedJobs: Bool = false
-
-    private func activePriority(_ status: JobStatus) -> Int {
-        switch status {
-        case .running: return 0
-        case .failed: return 1
-        case .queued: return 2
-        case .paused: return 3
-        case .completed: return 4
-        }
-    }
 
     var body: some View {
         let status = store.jobsState.status
@@ -125,19 +107,9 @@ private struct BackgroundTasksPopoverView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 10)
             } else {
-                let isDone: (BackgroundJob) -> Bool = { job in
-                    job.totalItems > 0 && job.failedItems == 0
-                        && (job.status == .completed || job.processedItems >= job.totalItems)
-                }
-                let activeJobs = status.jobs
-                    .filter { !isDone($0) }
-                    .sorted { lhs, rhs in
-                        let lr = activePriority(lhs.status)
-                        let rr = activePriority(rhs.status)
-                        if lr != rr { return lr < rr }
-                        return lhs.progress > rhs.progress
-                    }
-                let completedJobs = status.jobs.filter { isDone($0) }
+                let activeJobs = status.jobs.filter { !$0.isFinishedSuccessfully }
+                    .sorted { $0.precedesInQueue($1) }
+                let completedJobs = status.jobs.filter { $0.isFinishedSuccessfully }
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
@@ -148,14 +120,14 @@ private struct BackgroundTasksPopoverView: View {
                                         .font(POTagsTheme.fontSubheadlineMedium)
                                         .lineLimit(1)
                                     Spacer()
-                                    Text("\(job.processedItems)/\(job.totalItems)")
+                                    Text(job.countLabel)
                                         .font(POTagsTheme.fontCaption)
                                         .monospacedDigit()
-                                        .foregroundStyle(job.status == .failed ? Color.red : POTagsTheme.secondaryText(for: colorScheme))
+                                        .foregroundStyle(job.needsAttention ? Color.red : POTagsTheme.secondaryText(for: colorScheme))
                                 }
                                 ProgressView(value: job.progress)
                                     .progressViewStyle(.linear)
-                                    .tint(job.status == .failed ? Color.red : POTagsTheme.primaryText(for: colorScheme))
+                                    .tint(job.needsAttention ? Color.red : POTagsTheme.primaryText(for: colorScheme))
                             }
                         }
 
@@ -171,6 +143,7 @@ private struct BackgroundTasksPopoverView: View {
                                         .foregroundStyle(Color.green)
                                     Text("已完成 (\(completedJobs.count))")
                                         .font(POTagsTheme.fontCaptionSemibold)
+                                        .monospacedDigit()
                                         .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
                                     Spacer()
                                     Image(systemName: "chevron.right")
@@ -228,9 +201,9 @@ private struct BackgroundTasksPopoverView: View {
             Divider().opacity(0.45)
 
             HStack {
-                Button("重新语义识别") {
+                Button("补齐语义索引") {
                     isPresented = false
-                    Task { await store.reanalyzeSemanticIndex(forceAll: true) }
+                    Task { await store.reanalyzeSemanticIndex(forceAll: false) }
                 }
                 .buttonStyle(InlineTextButtonStyle())
                 Spacer()

@@ -119,10 +119,10 @@ public struct PhotoGridView: View {
                                     ? nil
                                     : store.searchHighlightState.matchesByAssetId
                                 let gridCols = columns
-                                let visibleItems = Array(store.gridItems.prefix(displayedGridLimit))
+                                let visibleItems = store.gridItems.prefix(displayedGridLimit)
                                 let expandThreshold = max(0, visibleItems.count - 80)
                                 LazyVGrid(columns: gridCols, spacing: 2) {
-                                    ForEach(Array(visibleItems.enumerated()), id: \.element.id) { idx, item in
+                                    ForEach(visibleItems) { item in
                                         PhotoGridCell(
                                             item: item,
                                             thumbnailPixelSize: thumbBucket,
@@ -171,8 +171,11 @@ public struct PhotoGridView: View {
                                         .equatable()
                                         .onAppear {
                                             store.prefetchAround(assetId: item.assetId)
-                                            if idx >= expandThreshold && displayedGridLimit < store.gridItems.count {
-                                                displayedGridLimit = min(store.gridItems.count, displayedGridLimit + 400)
+                                            // One extension per page, even if many cells appear together.
+                                            if displayedGridLimit == visibleItems.count,
+                                               visibleItems.count < store.gridItems.count,
+                                               let idx = store.assetIndexById[item.assetId], idx >= expandThreshold {
+                                                displayedGridLimit = min(store.gridItems.count, visibleItems.count + 400)
                                             }
                                         }
                                     }
