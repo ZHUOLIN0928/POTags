@@ -214,10 +214,15 @@ pub fn insert_scanned(tx: &Transaction<'_>, library_id: &str, root_id: &str, fil
         let stem = path.file_stem().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
         let parent = path.parent().map(|v| v.to_string_lossy().to_string()).unwrap_or_default();
         let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
-        let key = (parent, stem);
+        let key = (parent.clone(), stem.clone());
         if let Some(aid) = scan_index::alias(tx,library_id,&file.identity,root_id,&file.rel_path)? {
             if file.role == "primary" { primary_by_stem.insert(key, aid); }
             continue;
+        }
+        if file.role != "primary" && !primary_by_stem.contains_key(&key) {
+            if let Some(existing_aid) = find_existing_primary_by_stem(tx, root_id, &parent, &stem)? {
+                primary_by_stem.insert(key.clone(), existing_aid);
+            }
         }
         let is_companion = file.role != "primary" && primary_by_stem.contains_key(&key);
         if !is_companion && file.role == "xmp_sidecar" {
@@ -306,6 +311,60 @@ pub(crate) fn initial_role(ext: &str) -> Option<&'static str> {
 
 pub(crate) fn role_priority(role: &str) -> u8 {
     match role { "primary" => 0, "raw" => 1, "live_video" => 2, "xmp_sidecar" => 3, _ => 4 }
+}
+
+fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 跨批次增量伴生挂载：当 `.mov`/`.dng`/`.xmp` 晚于主图到达时，在同一 watch_root 同目录下按 stem（不区分大小写）查找已有主文件。
+fn find_existing_primary_by_stem(
+    tx: &Transaction<'_>,
+    root_id: &str,
+    parent: &str,
+    stem_lower: &str,
+) -> Result<Option<String>> {
+    if stem_lower.is_empty() {
+        return Ok(None);
+    }
+    let pattern = if parent.is_empty() {
+        format!("{}.%", escape_like_pattern(stem_lower))
+    } else {
+        format!("{}/{}.%", escape_like_pattern(parent), escape_like_pattern(stem_lower))
+    };
+    let mut stmt = tx.prepare_cached(
+        "SELECT f.asset_id, f.rel_path
+         FROM file_instances f
+         JOIN logical_assets a ON a.asset_id = f.asset_id
+         WHERE f.watch_root_id = ?1 AND f.role = 'primary'
+           AND a.is_deleted = 0 AND a.vault_state = 'none'
+           AND f.rel_path LIKE ?2 ESCAPE '\\'
+         LIMIT 16",
+    )?;
+    let rows = stmt.query_map(params![root_id, pattern], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (aid, rel_path) = row?;
+        let cand_path = Path::new(&rel_path);
+        let cand_parent = cand_path.parent().map(|v| v.to_string_lossy().to_string()).unwrap_or_default();
+        let cand_stem = cand_path
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if cand_parent == parent && cand_stem == stem_lower {
+            return Ok(Some(aid));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn mtime_ns(meta: &std::fs::Metadata) -> i64 {

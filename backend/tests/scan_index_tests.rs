@@ -391,3 +391,36 @@ fn portable_package_excludes_local_keys_and_overlapping_remap_rebuilds_them() {
     assert_eq!(count(&c, "file_instances"), 1);
     assert_eq!(count(&c, "logical_assets"), 1);
 }
+
+#[test]
+fn incremental_companions_attach_to_existing_primary_across_batches() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("photos");
+    let sub = root.join("trip");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("IMG_1001.JPG"), b"primary-photo-bytes").unwrap();
+    let db_path = tmp.path().join("state.sqlite");
+    let engine = Engine::open(&db_path).unwrap();
+    let ctx = create(&engine, tmp.path(), json!([root]));
+    let lib = ctx["library_id"].as_str().unwrap();
+    let db = Connection::open(&db_path).unwrap();
+    assert_eq!(count(&db, "logical_assets"), 1);
+    assert_eq!(count(&db, "file_instances"), 1);
+
+    // 模拟主图已通过 BLAKE3 升级后，后续增量补拷同 stem 的 Live Photo .mov 与 .xmp sidecar
+    engine.run_hash_batch(lib, 10).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    fs::write(sub.join("img_1001.mov"), b"live-video-companion").unwrap();
+    fs::write(sub.join("IMG_1001.xmp"), b"<x:xmpmeta/>").unwrap();
+    let rescan = rpc(&engine, "library.rescan_root", json!({"library_id": lib}));
+    assert_eq!(rescan["added_assets"], 0, "伴生文件不应拆出新的 logical_asset");
+    assert_eq!(count(&db, "logical_assets"), 1);
+    assert_eq!(count(&db, "file_instances"), 3);
+    assert_eq!(count(&db, "file_instances WHERE role = 'live_video'"), 1);
+    assert_eq!(count(&db, "file_instances WHERE role = 'xmp_sidecar'"), 1);
+    assert_eq!(
+        count(&db, "logical_assets WHERE media_kind = 'live_photo'"),
+        1,
+        "后续补入 .mov 应将主照片自动升级为 live_photo"
+    );
+}

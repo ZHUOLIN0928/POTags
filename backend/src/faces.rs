@@ -41,12 +41,49 @@ pub fn assign_face_identities_for_asset(
     faces: &[crate::onnx_analysis::FaceEmbedding],
     start_ordinal: usize,
 ) -> Result<Vec<String>> {
+    if faces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut candidates = load_candidate_models(tx, library_id, "", -1)?;
+    assign_face_identities_with_cache(tx, library_id, asset_id, faces, start_ordinal, &mut candidates)
+}
+
+#[cfg(target_os = "macos")]
+pub fn assign_face_identities_with_cache(
+    tx: &Transaction<'_>,
+    library_id: &str,
+    asset_id: &str,
+    faces: &[crate::onnx_analysis::FaceEmbedding],
+    start_ordinal: usize,
+    candidates: &mut Vec<crate::face_model::IdentityModel>,
+) -> Result<Vec<String>> {
     use rusqlite::params;
 
     if faces.is_empty() {
         return Ok(Vec::new());
     }
-    let mut candidates = load_candidate_models(tx, library_id, asset_id, start_ordinal as i64)?;
+    let mut rejected_by_ord: HashMap<i64, HashSet<String>> = HashMap::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT face_ordinal, rejected_identity_id FROM analysis_face_rejections WHERE asset_id = ?1",
+        )?;
+        let rows = stmt.query_map([asset_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (ord, rej_id) = row?;
+            rejected_by_ord.entry(ord).or_default().insert(rej_id);
+        }
+    }
+    let mut existing_obs: Vec<(i64, String)> = Vec::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT face_ordinal, identity_id FROM analysis_face_observations WHERE asset_id = ?1",
+        )?;
+        let rows = stmt.query_map([asset_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            existing_obs.push(row?);
+        }
+    }
+
     let threshold = face_cluster_threshold();
     let now = Database::now();
     let mut assigned_ids = Vec::with_capacity(faces.len());
@@ -54,19 +91,41 @@ pub fn assign_face_identities_for_asset(
 
     for (offset, face) in faces.iter().enumerate() {
         let ordinal = start_ordinal + offset;
+        let ord_i64 = ordinal as i64;
         let quality = face.quality_score.clamp(0.0, 1.0);
         let emb_blob = encode_vec_blob(&face.embedding);
         let emb_json = serde_json::to_string(&face.embedding)?;
 
-        // 按候选互斥（同图不同人脸不可归入同一人）+ 每人负样本约束筛选
-        let filtered: Vec<_> = candidates
-            .iter()
-            .filter(|m| !same_asset_identities.contains(&m.identity_id))
-            .cloned()
-            .collect();
-        let matched = select_best_identity(&face.embedding, quality, &filtered, threshold);
-        let identity_id = if let Some(winner) = matched {
-            winner.identity_id.clone()
+        // 构造当前脸的互斥/拒斥集合：仅存在排除项时才做子集过滤，单人新照片零克隆直接复用全库模型切片
+        let mut excluded: HashSet<&str> = HashSet::new();
+        for id in &same_asset_identities {
+            excluded.insert(id.as_str());
+        }
+        for (obs_ord, obs_id) in &existing_obs {
+            if *obs_ord != ord_i64 {
+                excluded.insert(obs_id.as_str());
+            }
+        }
+        if let Some(rejs) = rejected_by_ord.get(&ord_i64) {
+            for id in rejs {
+                excluded.insert(id.as_str());
+            }
+        }
+        let matched: Option<(String, i64)> = if excluded.is_empty() {
+            select_best_identity(&face.embedding, quality, candidates, threshold)
+                .map(|w| (w.identity_id.clone(), w.sample_count))
+        } else {
+            let filtered: Vec<_> = candidates
+                .iter()
+                .filter(|m| !excluded.contains(m.identity_id.as_str()))
+                .cloned()
+                .collect();
+            select_best_identity(&face.embedding, quality, &filtered, threshold)
+                .map(|w| (w.identity_id.clone(), w.sample_count))
+        };
+
+        let identity_id = if let Some((ref win_id, _)) = matched {
+            win_id.clone()
         } else {
             let identity_id = format!("person-auto-{}", uuid());
             tx.execute(
@@ -98,7 +157,7 @@ pub fn assign_face_identities_for_asset(
              ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)",
             params![
                 asset_id,
-                ordinal as i64,
+                ord_i64,
                 library_id,
                 identity_id,
                 emb_json,
@@ -110,8 +169,8 @@ pub fn assign_face_identities_for_asset(
             ],
         )?;
 
-        if let Some(winner) = matched {
-            if quality >= MIN_QUALITY_FOR_SEED || winner.sample_count < 3 {
+        if let Some((_, win_samples)) = matched {
+            if quality >= MIN_QUALITY_FOR_SEED || win_samples < 3 {
                 crate::faces_ops::recompute_identity_prototype(tx, &identity_id, &now)?;
                 if let Some(refreshed) = crate::face_model::load_single_identity_model(tx, &identity_id)? {
                     if let Some(slot) = candidates.iter_mut().find(|c| c.identity_id == identity_id) {
@@ -123,6 +182,9 @@ pub fn assign_face_identities_for_asset(
                     "UPDATE analysis_face_identities SET sample_count = sample_count + 1, updated_at = ?1 WHERE identity_id = ?2",
                     params![now, identity_id],
                 )?;
+                if let Some(slot) = candidates.iter_mut().find(|c| c.identity_id == identity_id) {
+                    slot.sample_count += 1;
+                }
             }
         }
         same_asset_identities.insert(identity_id.clone());

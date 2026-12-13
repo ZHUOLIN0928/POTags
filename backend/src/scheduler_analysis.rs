@@ -423,6 +423,7 @@ impl Engine {
             let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
             let tx = db.tx()?;
             let now = Database::now();
+            let mut face_models = None;
             for (item, used_fallback) in computed {
                 let work = item.work;
                 let asset_id = work.asset_id;
@@ -457,7 +458,7 @@ impl Engine {
                     if item.embeddings.as_ref().is_some_and(|e| !e.is_empty()) {
                         any_new_faces = true;
                     }
-                    write_faces(&tx, library_id, &asset_id, vision_faces, item.embeddings.as_deref(), &now)?;
+                    write_faces(&tx, library_id, &asset_id, vision_faces, item.embeddings.as_deref(), &mut face_models, &now)?;
                     if work.need_faces {
                         // 只有 SFace 未报错且实际完成（或 Vision 已确认无人脸）才允许标 done，绝不把报错吞成 done
                         let faces_ok = !item.sface_errored

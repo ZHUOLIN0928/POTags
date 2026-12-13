@@ -96,6 +96,7 @@ pub(crate) fn write_faces(
     asset_id: &str,
     vision_faces: &[crate::vision_ocr::DetectedFace],
     embeddings: Option<&[crate::onnx_analysis::FaceEmbedding]>,
+    face_models: &mut Option<Vec<crate::face_model::IdentityModel>>,
     now: &str,
 ) -> Result<()> {
     let (ext, count, conf, payload) = if let Some(embs) = embeddings {
@@ -104,7 +105,21 @@ pub(crate) fn write_faces(
             [asset_id],
         );
         let avg = if embs.is_empty() { 0.0 } else { embs.iter().map(|f| f.confidence).sum::<f32>() / embs.len() as f32 };
-        let ids = crate::faces::assign_face_identities_for_asset(tx, library_id, asset_id, embs, 0)?;
+        let ids = if embs.is_empty() {
+            Vec::new()
+        } else {
+            if face_models.is_none() {
+                *face_models = Some(crate::face_model::load_candidate_models(tx, library_id, "", -1)?);
+            }
+            crate::faces::assign_face_identities_with_cache(
+                tx,
+                library_id,
+                asset_id,
+                embs,
+                0,
+                face_models.as_mut().expect("face_models initialized"),
+            )?
+        };
         let items = embs.iter().zip(ids.iter()).enumerate().map(|(i, (f, id))| {
             let name = tx.query_row("SELECT display_name FROM analysis_face_identities WHERE identity_id = ?1", [id], |r| r.get::<_, Option<String>>(0))?;
             Ok(json!({

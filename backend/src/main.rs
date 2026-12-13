@@ -22,29 +22,40 @@ async fn main() -> Result<()> {
         std::path::absolute(db_path)?
     };
     let engine = Engine::open(database)?;
+    // 独立的目录挂载与增量扫描轮询协程，避免外置盘慢速 IO/重连阻塞分析与缩略图调度
+    let root_poller = engine.clone();
+    tokio::spawn(async move {
+        loop {
+            let poller = root_poller.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || poller.run_watch_roots_poll())
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+            {
+                eprintln!("目录监听轮询失败: {error:#}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
+    });
     let worker = engine.clone();
     tokio::spawn(async move {
-            let mut poll_counter: u64 = 0;
-            loop {
-                poll_counter = poll_counter.wrapping_add(1);
-                let worker = worker.clone();
-                let do_root_poll = poll_counter % 8 == 1;
-                match tokio::task::spawn_blocking(move || {
-                    if do_root_poll {
-                        let _ = worker.run_watch_roots_poll();
-                    }
-                    worker.run_scheduler_background_tick_adaptive()
-                }).await.map_err(anyhow::Error::from).and_then(|r| r) {
-                    Ok((processed, sleep_ms)) => {
-                        let wait = if processed == 0 { sleep_ms.max(1000) } else { sleep_ms };
-                        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-                    }
-                    Err(error) => {
-                        eprintln!("后台任务失败: {error:#}");
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    }
+        loop {
+            let worker = worker.clone();
+            match tokio::task::spawn_blocking(move || worker.run_scheduler_background_tick_adaptive())
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+            {
+                Ok((processed, sleep_ms)) => {
+                    let wait = if processed == 0 { sleep_ms.max(1000) } else { sleep_ms };
+                    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                }
+                Err(error) => {
+                    eprintln!("后台任务失败: {error:#}");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
             }
+        }
     });
     if stdio { rpc::serve_stdio(engine).await } else { rpc::serve_unix(engine,&socket).await }
 }
