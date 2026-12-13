@@ -460,8 +460,10 @@ public extension AppStore {
             replaceRPCBackend(socketPath: socketPath)
             rpcConnected = true
             daemonBridge.daemonDbPath = ping.dbPath ?? expectedDbPath
+            daemonBridge.daemonModelsStatus = ping.modelsStatus
             daemonBridge.lastDaemonError = nil
             rpcPingStatusMessage = "已连接 · v\(ping.engineVersion)"
+            await syncPerformanceConfigToDaemon()
             return true
         }
 
@@ -478,7 +480,11 @@ public extension AppStore {
             "POTAGS_IDLE_THRESHOLD_SECS": "\(perf.idleThresholdSeconds)",
             "POTAGS_IDLE_REQUIRE_AC": perf.idleRequireACPower ? "1" : "0",
             "POTAGS_IDLE_MAX_CPU_PCT": "\(perf.idleMaxCPUPercent)",
-            "POTAGS_MODEL_TTL_SECS": "\(perf.modelUnloadTTLSeconds)"
+            "POTAGS_MODEL_TTL_SECS": "\(perf.modelUnloadTTLSeconds)",
+            "POTAGS_ENABLE_YOLOX": perf.enableYOLOXPack ? "1" : "0",
+            "POTAGS_ENABLE_FACES": perf.enableFacesONNXPack ? "1" : "0",
+            "POTAGS_ENABLE_SIGLIP2": perf.enableSigLIP2Pack ? "1" : "0",
+            "POTAGS_ENABLE_NSFW": perf.enableNSFWPack ? "1" : "0"
         ]
         switch daemonProcess.launchDaemon(dbDir: stdDbDir, modelDir: modelDir, extraEnv: perfEnv) {
         case .failure(let error):
@@ -503,8 +509,10 @@ public extension AppStore {
                 replaceRPCBackend(socketPath: socketPath)
                 rpcConnected = true
                 daemonBridge.daemonDbPath = ping.dbPath ?? expectedDbPath
+                daemonBridge.daemonModelsStatus = ping.modelsStatus
                 daemonBridge.lastDaemonError = nil
                 rpcPingStatusMessage = "已连接 · v\(ping.engineVersion)"
+                await syncPerformanceConfigToDaemon()
                 return true
             }
         }
@@ -527,22 +535,5 @@ public extension AppStore {
             return true
         }
         return POTagsDaemonPaths.standardizeFile(reported) == POTagsDaemonPaths.standardizeFile(expectedDbPath)
-    }
-
-    func resolveDaemonModelDir() -> String {
-        let fm = FileManager.default
-        let preferred = preferences.externalModelDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !preferred.isEmpty {
-            let expanded = (preferred as NSString).expandingTildeInPath
-            let hasSiglip = fm.fileExists(atPath: "\(expanded)/siglip2/vision_model_int8.onnx")
-            let hasYolox = fm.fileExists(atPath: "\(expanded)/object_detection_yolox_2022nov.onnx")
-            if hasSiglip || hasYolox {
-                return expanded
-            }
-        }
-        if fm.fileExists(atPath: Self.defaultDevModelDir) {
-            return Self.defaultDevModelDir
-        }
-        return preferred.isEmpty ? Self.defaultDevModelDir : (preferred as NSString).expandingTildeInPath
     }
 }

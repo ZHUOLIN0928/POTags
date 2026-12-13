@@ -38,12 +38,24 @@ fn siglip2_file(filename: &str) -> PathBuf {
     model_path(&format!("siglip2/{filename}"))
 }
 
-pub fn vision_available() -> bool {
+pub fn vision_installed() -> bool {
     siglip2_file("vision_model_int8.onnx").is_file()
 }
 
-pub fn text_available() -> bool {
+pub fn text_installed() -> bool {
     siglip2_file("text_model_int8.onnx").is_file() && siglip2_file("tokenizer.json").is_file()
+}
+
+pub fn vision_available() -> bool {
+    crate::model_lifecycle::runtime_performance_config().enable_siglip2 && vision_installed()
+}
+
+pub fn text_available() -> bool {
+    crate::model_lifecycle::runtime_performance_config().enable_siglip2 && text_installed()
+}
+
+pub fn is_loaded() -> bool {
+    VISION_SLOT.is_loaded() || TEXT_SLOT.is_loaded()
 }
 
 pub fn unload_if_idle(ttl: Duration) -> usize {
@@ -75,6 +87,21 @@ pub fn embed_image(preview: &RgbImage) -> Result<Vec<f32>> {
     })
 }
 
+pub fn format_siglip2_text_prompt(cleaned: &str) -> String {
+    // 实测英文短词在 SigLIP2 预训练模板 "a photo of {query}" 下区分度显著更高，中文与长句保持原样
+    let is_short_ascii = cleaned.is_ascii()
+        && !cleaned.contains(['.', ',', ':', ';', '?', '!', '"', '\'', '/'])
+        && !cleaned.starts_with("a photo of ")
+        && !cleaned.starts_with("this is ")
+        && !cleaned.starts_with("photo of ")
+        && (1..=4).contains(&cleaned.split_whitespace().count());
+    if is_short_ascii {
+        format!("a photo of {cleaned}")
+    } else {
+        cleaned.to_string()
+    }
+}
+
 pub fn embed_text(query: &str) -> Result<Vec<f32>> {
     let cleaned = query.trim().to_lowercase();
     if cleaned.is_empty() {
@@ -90,10 +117,11 @@ pub fn embed_text(query: &str) -> Result<Vec<f32>> {
     {
         return Ok(hit);
     }
+    let prompt = format_siglip2_text_prompt(&cleaned);
     let vec = TEXT_SLOT.with_model(load_text, |engine| {
         let encoding = engine
             .tokenizer
-            .encode(cleaned.as_str(), true)
+            .encode(prompt.as_str(), true)
             .map_err(|e| anyhow!("SigLIP2 分词失败: {e}"))?;
         let mut ids: Vec<i64> = encoding.get_ids().iter().map(|&id| id as i64).collect();
         ids.resize(MAX_SEQ_LEN, 0);

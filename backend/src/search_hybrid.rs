@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 const FUZZY_MIN_SCORE: f64 = 0.78;
-const SEMANTIC_HARD_FLOOR: f32 = 0.08;
+const SEMANTIC_HARD_FLOOR: f32 = 0.055;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchPhase {
@@ -103,25 +103,23 @@ pub fn hybrid_search_phased(
     let (explicit_pos, explicit_rej) = query_explicit_user_tags(conn, library_id, trimmed)?;
     rejected_after.extend(explicit_rej);
 
-    // ── Phase 1: 极速词法、精确元数据、人物姓名与用户标签 ──
-    if matches!(phase, SearchPhase::Fast | SearchPhase::All) {
-        for (id, channel, strength) in direct_metadata_and_people_hits(conn, library_id, trimmed, filters, max_candidates)? {
-            acc.add(id, channel, strength);
+    // ── Phase 1: 极速词法、精确元数据、人物姓名与用户标签（Deep 也保留快速通道以实现跨通道共振与准确判空） ──
+    for (id, channel, strength) in direct_metadata_and_people_hits(conn, library_id, trimmed, filters, max_candidates)? {
+        acc.add(id, channel, strength);
+    }
+    if let Some(expr) = fts_expr {
+        let fts_hits = fts_rank_ids(conn, library_id, expr, filters, max_candidates)?;
+        for (rank, id) in fts_hits.into_iter().enumerate() {
+            let strength = 0.92 / (1.0 + (rank as f32) * 0.045);
+            acc.add(id, "fts", strength);
         }
-        if let Some(expr) = fts_expr {
-            let fts_hits = fts_rank_ids(conn, library_id, expr, filters, max_candidates)?;
-            for (rank, id) in fts_hits.into_iter().enumerate() {
-                let strength = 0.92 / (1.0 + (rank as f32) * 0.045);
-                acc.add(id, "fts", strength);
-            }
-        }
-        if !explicit_pos.is_empty() {
-            let pairs: Vec<(String, f32)> = explicit_pos.into_iter().map(|id| (id, 1.0)).collect();
-            let allowed = filter_eligible_ids(conn, library_id, filters, &pairs)?;
-            for (id, _) in pairs {
-                if allowed.contains(&id) {
-                    acc.add(id, "user_tag", 1.15);
-                }
+    }
+    if !explicit_pos.is_empty() {
+        let pairs: Vec<(String, f32)> = explicit_pos.into_iter().map(|id| (id, 1.0)).collect();
+        let allowed = filter_eligible_ids(conn, library_id, filters, &pairs)?;
+        for (id, _) in pairs {
+            if allowed.contains(&id) {
+                acc.add(id, "user_tag", 1.15);
             }
         }
     }
@@ -161,9 +159,13 @@ pub fn hybrid_search_phased(
         }
 
         if !trimmed.is_empty() {
-            if let Ok((proto_hits, pos_ids, rej_ids)) =
-                crate::personal_concepts::search_personal_feedback(conn, library_id, trimmed, max_candidates)
-            {
+            if let Ok(proto_hits) = crate::personal_concepts::search_personal_concepts_with_rejections(
+                conn,
+                library_id,
+                trimmed,
+                &rejected_after,
+                max_candidates,
+            ) {
                 if !proto_hits.is_empty() {
                     let allowed = filter_eligible_ids(conn, library_id, filters, &proto_hits)?;
                     for (rank, (id, sim)) in proto_hits.into_iter().enumerate() {
@@ -173,16 +175,6 @@ pub fn hybrid_search_phased(
                         }
                     }
                 }
-                if phase == SearchPhase::Deep && !pos_ids.is_empty() {
-                    let pairs: Vec<(String, f32)> = pos_ids.into_iter().map(|id| (id, 1.0)).collect();
-                    let allowed = filter_eligible_ids(conn, library_id, filters, &pairs)?;
-                    for (id, _) in pairs {
-                        if allowed.contains(&id) {
-                            acc.add(id, "user_tag", 1.15);
-                        }
-                    }
-                }
-                rejected_after.extend(rej_ids);
             }
         }
 
@@ -242,17 +234,14 @@ fn query_explicit_user_tags(
         return Ok((pos, rej));
     }
     let q_len = q.chars().count();
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT u.asset_id, u.tag, u.polarity
          FROM analysis_user_tags u
          JOIN logical_assets a ON a.asset_id = u.asset_id
          WHERE u.tag != '__note__'
            AND a.is_deleted = 0 AND a.vault_state = 'none'
-           AND (a.origin_library_id = ?1 OR EXISTS (
-               SELECT 1 FROM libraries l
-               WHERE l.library_id = a.origin_library_id AND l.merge_state = 'merged_attached'
-           ))",
-    )?;
+           AND {LIBRARY_SCOPE}"
+    ))?;
     let mut rows = stmt.query([library_id])?;
     while let Some(row) = rows.next()? {
         let aid: String = row.get(0)?;
@@ -286,9 +275,14 @@ fn direct_metadata_and_people_hits(
         return Ok(Vec::new());
     }
     let mut hits = Vec::new();
+    let terms: Vec<&str> = q
+        .split_whitespace()
+        .filter(|t| t.chars().count() >= 2)
+        .take(4)
+        .collect();
     let like_pat = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
 
-    // 1. 精确/包含人物姓名直查
+    // 1. 精确/包含人物姓名直查（支持完整查询或任一长词命中，按拍摄时间倒序截取）
     {
         let (mut clauses, mut values) = build_filter_clauses(library_id, filters);
         let p_like = push_param(&mut values, SqlValue::Text(like_pat.clone()));
@@ -303,7 +297,8 @@ fn direct_metadata_and_people_hits(
             )"
         ));
         let sql = format!(
-            "SELECT a.asset_id FROM logical_assets a WHERE {} LIMIT {p_lim}",
+            "SELECT a.asset_id FROM logical_assets a WHERE {}
+             ORDER BY COALESCE(a.captured_at, a.imported_at) DESC, a.asset_id ASC LIMIT {p_lim}",
             clauses.join(" AND ")
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -313,18 +308,29 @@ fn direct_metadata_and_people_hits(
         }
     }
 
-    // 2. 文件名 / 相机型号 / 拍摄日期直查
+    // 2. 文件名 / 相机型号 / 拍摄日期直查（多词联合时要求每个长词分别匹配元数据或人物名）
     if q.chars().count() >= 2 {
         let (mut clauses, mut values) = build_filter_clauses(library_id, filters);
-        let p_like = push_param(&mut values, SqlValue::Text(like_pat));
+        let mut term_preds = Vec::new();
+        let active_terms: Vec<&str> = if terms.len() >= 2 { terms } else { vec![q.as_str()] };
+        for t in active_terms {
+            let tp = push_param(&mut values, SqlValue::Text(format!("%{}%", t.replace('%', "\\%").replace('_', "\\_"))));
+            term_preds.push(format!(
+                "(lower(a.primary_filename) LIKE {tp} ESCAPE '\\'
+                  OR lower(coalesce(a.camera_make, '') || ' ' || coalesce(a.camera_model, '') || ' ' || coalesce(a.lens_model, '')) LIKE {tp} ESCAPE '\\'
+                  OR coalesce(a.captured_at, '') LIKE {tp} ESCAPE '\\'
+                  OR EXISTS (
+                      SELECT 1 FROM analysis_face_observations o2
+                      JOIN analysis_face_identities i2 ON i2.identity_id = o2.identity_id
+                      WHERE o2.asset_id = a.asset_id AND i2.display_name IS NOT NULL AND lower(i2.display_name) LIKE {tp} ESCAPE '\\'
+                  ))"
+            ));
+        }
         let p_lim = push_param(&mut values, SqlValue::Integer(max_candidates as i64));
-        clauses.push(format!(
-            "(lower(a.primary_filename) LIKE {p_like} ESCAPE '\\'
-              OR lower(coalesce(a.camera_make, '') || ' ' || coalesce(a.camera_model, '') || ' ' || coalesce(a.lens_model, '')) LIKE {p_like} ESCAPE '\\'
-              OR coalesce(a.captured_at, '') LIKE {p_like} ESCAPE '\\')"
-        ));
+        clauses.push(format!("({})", term_preds.join(" AND ")));
         let sql = format!(
-            "SELECT a.asset_id, a.primary_filename FROM logical_assets a WHERE {} LIMIT {p_lim}",
+            "SELECT a.asset_id, a.primary_filename FROM logical_assets a WHERE {}
+             ORDER BY COALESCE(a.captured_at, a.imported_at) DESC, a.asset_id ASC LIMIT {p_lim}",
             clauses.join(" AND ")
         );
         let mut stmt = conn.prepare(&sql)?;

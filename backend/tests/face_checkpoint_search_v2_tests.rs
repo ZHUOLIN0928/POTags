@@ -229,3 +229,105 @@ fn search_query_parser_preserves_chinese_words_and_classifies_intent() {
     let floor = adaptive_semantic_floor(0.22, 0.06, 0.03);
     assert!((0.10..=0.24).contains(&floor));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bidirectional_rejection_blocks_consolidation_and_outlier_trim_preserves_core() -> anyhow::Result<()> {
+    use potags_core::face_model::{build_identity_model, dot_normalized, PositiveSample};
+    use potags_core::faces::{assign_face_identity, consolidate_fragmented_identities};
+    use potags_core::onnx_analysis::FaceEmbedding;
+
+    let samples = vec![
+        PositiveSample { embedding: vec![1.0, 0.0, 0.0, 0.0], quality: 0.9, user_confirmed: true },
+        PositiveSample { embedding: vec![0.99, 0.14, 0.0, 0.0], quality: 0.88, user_confirmed: true },
+        PositiveSample { embedding: vec![0.98, 0.18, 0.0, 0.0], quality: 0.85, user_confirmed: false },
+        PositiveSample { embedding: vec![0.10, 0.995, 0.0, 0.0], quality: 0.45, user_confirmed: false },
+    ];
+    let model = build_identity_model(&samples, &[], 0.50).unwrap();
+    let core_sim = dot_normalized(&model.main_proto, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+    assert!(core_sim >= 0.96, "离群错脸不应拖偏已确认核心质心: {core_sim}");
+
+    let db = Database::memory()?;
+    db.insert_library("lib-r", "排斥凝聚测试")?;
+    let mut conn = db.conn;
+    let now = Database::now();
+    for aid in ["r-1", "r-2"] {
+        conn.execute(
+            "INSERT INTO logical_assets(asset_id, origin_library_id, media_kind, primary_filename, imported_at, updated_at)
+             VALUES(?1, 'lib-r', 'photo', ?1, ?2, ?2)",
+            params![aid, now],
+        )?;
+    }
+    let tx = conn.transaction()?;
+    let mk = |v: Vec<f32>| FaceEmbedding {
+        confidence: 0.95, x: 0.1, y: 0.1, width: 0.2, height: 0.2, embedding: v, quality_score: 0.9,
+    };
+    let id_a = assign_face_identity(&tx, "lib-r", "r-1", 0, &mk(vec![1.0, 0.0, 0.0, 0.0]))?;
+    let id_b = assign_face_identity(&tx, "lib-r", "r-2", 0, &mk(vec![0.35, 0.936, 0.0, 0.0]))?;
+    assert_ne!(id_a, id_b);
+    // 手动使 id_b 质心向 id_a 靠拢并注入双向排斥记录（模拟曾被移出/拒识过的错脸簇）
+    let blob_close = potags_core::face_model::encode_vec_blob(&[0.95, 0.312, 0.0, 0.0]);
+    tx.execute(
+        "UPDATE analysis_face_observations SET embedding_blob = ?1, embedding_json = '[0.95,0.312,0,0]' WHERE asset_id = 'r-2'",
+        [&blob_close],
+    )?;
+    tx.execute(
+        "UPDATE analysis_face_identities SET embedding_blob = ?1, embedding_json = '[0.95,0.312,0,0]' WHERE identity_id = ?2",
+        params![blob_close, id_b],
+    )?;
+    tx.execute(
+        "INSERT INTO analysis_face_rejections(asset_id, face_ordinal, rejected_identity_id, embedding_blob, created_at)
+         VALUES('r-2', 0, ?1, ?2, ?3)",
+        params![id_a, blob_close, now],
+    )?;
+    let merged = consolidate_fragmented_identities(&tx, "lib-r")?;
+    tx.commit()?;
+    assert_eq!(merged, 0, "存在双向排斥记录的簇绝对不允许自动合并");
+    Ok(())
+}
+
+#[test]
+fn missing_model_dir_and_disabled_siglip_truthfully_pause_semantic_job() -> anyhow::Result<()> {
+    let prev_cfg = potags_core::model_lifecycle::runtime_performance_config();
+    let prev_override = potags_core::model_lifecycle::model_dir_override();
+
+    let dir = tempdir()?;
+    let empty_models = dir.path().join("empty-models");
+    fs::create_dir_all(&empty_models)?;
+    let media = dir.path().join("media");
+    fs::create_dir_all(&media)?;
+    fs::write(media.join("a.jpg"), b"\xff\xd8\xff\xe0\x00\x04a\xff\xd9")?;
+
+    let engine = Engine::open(dir.path().join("truth.sqlite"))?;
+    let created = engine.library_create(LibraryCreateParams {
+        name: "真值测试".into(),
+        db_dir: dir.path().to_string_lossy().into(),
+        initial_root_paths: vec![media.to_string_lossy().into()],
+    })?;
+    let lid = created["library_id"].as_str().unwrap().to_string();
+
+    let res = engine.set_performance_config(json!({
+        "model_dir": empty_models.to_string_lossy(),
+        "enable_siglip2": false
+    }))?;
+    assert_eq!(res["enable_siglip2"], false);
+    assert_eq!(res["models_status"]["packs"]["siglip2"]["enabled"], false);
+    assert_eq!(res["models_status"]["packs"]["siglip2"]["installed"], false);
+
+    // 即使手动写入旧运行状态，jobs.status 真值校准也绝不返回 running / queued
+    {
+        let conn = Connection::open(dir.path().join("truth.sqlite"))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO background_jobs(job_id, library_id, job_type, title, status, schedule_policy, total_items, processed_items, failed_items, created_at, updated_at)
+             VALUES('job-sem-fake', ?1, 'semantic_embed', 'SigLIP2', 'running', 'idle_only', 10, 0, 0, 'now', 'now')",
+            [&lid],
+        )?;
+    }
+    let st = engine.jobs_status(JobsParams { library_id: lid })?;
+    let sem = st["jobs"].as_array().unwrap().iter().find(|j| j["job_type"] == "semantic_embed").unwrap();
+    assert_eq!(sem["status"], "paused");
+
+    potags_core::model_lifecycle::set_model_dir_override(prev_override);
+    potags_core::model_lifecycle::update_runtime_performance_config(prev_cfg);
+    Ok(())
+}

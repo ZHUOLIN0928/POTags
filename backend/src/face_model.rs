@@ -147,6 +147,25 @@ pub fn build_identity_model(
         return None;
     }
 
+    // 先构造核心锚点（优先已确认或高质量人脸），再剔除/降权明显离群误入样本，防止质心漂移
+    let has_confirmed = positives.iter().any(|s| s.user_confirmed && s.embedding.len() == dim);
+    let has_hi_q = positives.iter().any(|s| s.quality >= 0.45 && s.embedding.len() == dim);
+    let mut anchor = vec![0.0f32; dim];
+    for s in positives {
+        if s.embedding.len() != dim
+            || (has_confirmed && !s.user_confirmed)
+            || (!has_confirmed && has_hi_q && s.quality < 0.45)
+        {
+            continue;
+        }
+        let aw = (0.30 + 0.70 * s.quality.clamp(0.15, 1.0)) * if s.user_confirmed { 1.6 } else { 1.0 };
+        for (acc, &v) in anchor.iter_mut().zip(&s.embedding) {
+            *acc += v * aw;
+        }
+    }
+    normalize_in_place(&mut anchor);
+    let use_consistency = positives.len() >= 4 && anchor.iter().any(|&x| x.abs() > 1e-6);
+
     let mut weighted = vec![0.0f32; dim];
     let mut total_w = 0.0f32;
     for sample in positives {
@@ -155,7 +174,16 @@ pub fn build_identity_model(
         }
         let q = sample.quality.clamp(0.15, 1.0);
         let confirm_boost = if sample.user_confirmed { 1.6 } else { 1.0 };
-        let w = (0.30 + 0.70 * q) * confirm_boost;
+        let core_factor = if use_consistency && !sample.user_confirmed {
+            let sim = dot_normalized(&sample.embedding, &anchor).unwrap_or(0.0);
+            if sim < 0.34 { 0.0 } else if sim < 0.50 { 0.25 + 0.75 * ((sim - 0.34) / 0.16) } else { 1.0 }
+        } else {
+            1.0
+        };
+        let w = (0.30 + 0.70 * q) * confirm_boost * core_factor;
+        if w <= 0.0 {
+            continue;
+        }
         for (acc, &v) in weighted.iter_mut().zip(&sample.embedding) {
             *acc += v * w;
         }
@@ -205,7 +233,8 @@ pub fn build_identity_model(
         .filter(|s| {
             s.embedding.len() == dim
                 && (s.quality >= MIN_QUALITY_FOR_SUB_PROTO || s.user_confirmed)
-                && dot_normalized(&s.embedding, &weighted).unwrap_or(0.0) >= 0.42
+                && dot_normalized(&s.embedding, &weighted).unwrap_or(0.0)
+                    >= if s.user_confirmed { 0.42 } else { 0.48 }
         })
         .collect();
     candidates.sort_by(|a, b| {
@@ -264,25 +293,27 @@ pub fn score_face_against_identity(
     base_threshold: f32,
 ) -> Option<MatchDecision> {
     let main_sim = dot_normalized(face_emb, &model.main_proto)?;
-    let (sub_max, sub_min) = if model.sub_protos.is_empty() {
+    let (sub_max, sub_avg) = if model.sub_protos.is_empty() {
         (main_sim, main_sim)
     } else {
         let mut mx = f32::NEG_INFINITY;
-        let mut mn = f32::INFINITY;
+        let mut sum = 0.0f32;
+        let mut cnt = 0usize;
         for sub in &model.sub_protos {
             if let Some(s) = dot_normalized(face_emb, sub) {
                 mx = mx.max(s);
-                mn = mn.min(s);
+                sum += s;
+                cnt += 1;
             }
         }
-        if mx.is_finite() && mn.is_finite() {
-            (mx, mn)
+        if mx.is_finite() && cnt > 0 {
+            (mx, sum / cnt as f32)
         } else {
             (main_sim, main_sim)
         }
     };
 
-    let mut score = 0.58 * main_sim + 0.42 * sub_max;
+    let mut score = 0.65 * main_sim + 0.35 * sub_max;
 
     // 负原型排斥检查：对已移除/否决的错误人脸及其近邻实施硬拦截与软惩罚
     let max_neg_sim = model
@@ -312,8 +343,9 @@ pub fn score_face_against_identity(
         .max(base_threshold * 0.92)
         + quality_penalty;
 
-    // 一致性门控：不允许仅靠某一个偏移子原型搭桥而主质心或最远核心子原型极低
-    if main_sim < eff_threshold - 0.08 || sub_min < eff_threshold - 0.18 {
+    // 一致性门控：大簇更看重主质心（防子原型滚雪球漂移），子原型用均值代替单一极端最小值的误伤
+    let max_main_lag = if !model.user_labeled && model.sample_count >= 5 { 0.04 } else { 0.07 };
+    if main_sim < eff_threshold - max_main_lag || sub_avg < eff_threshold - 0.14 {
         return None;
     }
 

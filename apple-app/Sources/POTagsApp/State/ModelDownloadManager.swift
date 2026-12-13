@@ -127,6 +127,7 @@ public final class ModelDownloadManager {
     public var states: [LocalModelPackID: ModelPackDownloadState] = [:]
     public var lastFeedbackMessage: String?
     public var lastFeedbackIsError: Bool = false
+    @ObservationIgnored public var onPackDownloadCompleted: ((LocalModelPackID) -> Void)?
 
     @ObservationIgnored private var activeTasks: [LocalModelPackID: Task<Void, Never>] = [:]
 
@@ -213,6 +214,7 @@ public final class ModelDownloadManager {
                 self.lastFeedbackIsError = false
                 self.lastFeedbackMessage = "\(pack.shortTitle)已下载"
                 onCompleted?()
+                self.onPackDownloadCompleted?(pack)
             } catch {
                 guard let self, self.requests[pack] == request else { return }
                 self.requests[pack] = nil
@@ -241,12 +243,20 @@ public final class ModelDownloadManager {
         let trimmed = rawModelDir.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             let expanded = (trimmed as NSString).expandingTildeInPath
+            // 若旧默认仍指向空置的内置盘 Application Support，且外置盘已挂载，自动切到共享外置模型目录
+            let appSupportDefault = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+                .first?.appendingPathComponent("POTags/Extensions").path
+            if expanded == appSupportDefault,
+               FileManager.default.fileExists(atPath: "/Volumes/ZHUOLIN"),
+               !LocalModelInventory.probe(in: expanded).directoryExists || LocalModelInventory.probe(in: expanded).readyCount == 0 {
+                return URL(fileURLWithPath: LocalModelInventory.sharedExternalModelDir, isDirectory: true)
+            }
             return URL(fileURLWithPath: expanded, isDirectory: true)
         }
         if !inventory.resolvedModelRoot.isEmpty {
             return URL(fileURLWithPath: inventory.resolvedModelRoot, isDirectory: true)
         }
-        return URL(fileURLWithPath: POTagsFormatters.defaultExtensionsDirectory(), isDirectory: true)
+        return URL(fileURLWithPath: LocalModelInventory.sharedExternalModelDir, isDirectory: true)
     }
 
     private nonisolated static func performDownload(
@@ -269,7 +279,7 @@ public final class ModelDownloadManager {
                let attrs = try? fm.attributesOfItem(atPath: destURL.path),
                let size = attrs[.size] as? Int64, size > 0 {
                 if let expected = spec.expectedSHA256 {
-                    if sha256Hex(of: destURL) == expected {
+                    if ModelDownloadTransfer.sha256Hex(of: destURL) == expected {
                         continue
                     }
                 } else {
@@ -277,92 +287,16 @@ public final class ModelDownloadManager {
                 }
             }
 
-            guard let url = URL(string: spec.urlString) else {
-                throw NSError(domain: "POTagsModelDownload", code: 1, userInfo: [NSLocalizedDescriptionKey: "无效下载地址"])
-            }
-
             let fileLabel = destURL.lastPathComponent
             let baseProgress = Double(idx) / Double(totalFiles)
             onProgress(baseProgress, "下载 \(fileLabel) (\(idx + 1)/\(totalFiles))")
-
-            let (asyncBytes, response) = try await URLSession.shared.bytes(from: url)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                throw NSError(
-                    domain: "POTagsModelDownload",
-                    code: http.statusCode,
-                    userInfo: [NSLocalizedDescriptionKey: "服务器返回 HTTP \(http.statusCode)"]
-                )
-            }
-
-            let expectedLen = response.expectedContentLength
-            let tempURL = destURL.appendingPathExtension("download-\(UUID().uuidString)")
-            guard fm.createFile(atPath: tempURL.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
-            defer { try? fm.removeItem(at: tempURL) }
-            let handle = try FileHandle(forWritingTo: tempURL)
-            defer {
-                try? handle.close()
-            }
-
-            var hasher = SHA256()
-            var buffer = Data()
-            buffer.reserveCapacity(256 * 1024)
-            var downloaded: Int64 = 0
-            var lastReportedBytes: Int64 = 0
-
-            for try await byte in asyncBytes {
-                try Task.checkCancellation()
-                buffer.append(byte)
-                downloaded += 1
-                if buffer.count >= 256 * 1024 {
-                    hasher.update(data: buffer)
-                    try handle.write(contentsOf: buffer)
-                    buffer.removeAll(keepingCapacity: true)
-                    if downloaded - lastReportedBytes >= 512 * 1024 {
-                        lastReportedBytes = downloaded
-                        let fileRatio = expectedLen > 0 ? min(0.99, Double(downloaded) / Double(expectedLen)) : 0
-                        let overall = (Double(idx) + fileRatio) / Double(totalFiles)
-                        let mb = Double(downloaded) / (1024.0 * 1024.0)
-                        onProgress(overall, String(format: "%.1f MB", mb))
-                    }
-                }
-            }
-            if !buffer.isEmpty {
-                hasher.update(data: buffer)
-                try handle.write(contentsOf: buffer)
-            }
-            try handle.close()
-
-            try Task.checkCancellation()
-            guard downloaded > 0 else { throw CocoaError(.fileReadCorruptFile) }
-            if let expected = spec.expectedSHA256 {
-                let actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-                guard actual == expected else {
-                    throw NSError(
-                        domain: "POTagsModelDownload",
-                        code: 2,
-                        userInfo: [NSLocalizedDescriptionKey: "\(fileLabel) 校验和不匹配"]
-                    )
-                }
-            }
-
-            if fm.fileExists(atPath: destURL.path) {
-                _ = try fm.replaceItemAt(destURL, withItemAt: tempURL)
-            } else {
-                try fm.moveItem(at: tempURL, to: destURL)
-            }
-            onProgress(Double(idx + 1) / Double(totalFiles), "完成 \(fileLabel)")
+            try await ModelDownloadTransfer.downloadFile(
+                spec: spec,
+                destURL: destURL,
+                fileIndex: idx,
+                totalFiles: totalFiles,
+                onProgress: onProgress
+            )
         }
-    }
-
-    private nonisolated static func sha256Hex(of url: URL) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while true {
-            let chunk = handle.readData(ofLength: 1024 * 1024)
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }

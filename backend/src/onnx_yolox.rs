@@ -35,8 +35,16 @@ struct YoloXModel {
 
 static YOLOX: ModelSlot<YoloXModel> = ModelSlot::new();
 
-pub fn yolo_available() -> bool {
+pub fn yolo_installed() -> bool {
     model_path("object_detection_yolox_2022nov.onnx").is_file()
+}
+
+pub fn yolo_available() -> bool {
+    crate::model_lifecycle::runtime_performance_config().enable_yolox && yolo_installed()
+}
+
+pub fn is_loaded() -> bool {
+    YOLOX.is_loaded()
 }
 
 pub fn unload_if_idle(ttl: Duration) -> bool {

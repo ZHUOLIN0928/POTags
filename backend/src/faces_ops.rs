@@ -128,8 +128,24 @@ pub fn batch_unassign_faces(
     items: &[(String, i64)],
     now: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
+    let (_, created, suspects) =
+        batch_unassign_faces_detailed(tx, library_id, person_id, items, now)?;
+    Ok((created, suspects))
+}
+
+pub fn batch_unassign_faces_detailed(
+    tx: &Transaction<'_>,
+    library_id: &str,
+    person_id: &str,
+    items: &[(String, i64)],
+    now: &str,
+) -> Result<(usize, Vec<String>, Vec<String>)> {
     let mut removed: Vec<(String, i64, String, Vec<u8>, Vec<f32>)> = Vec::new();
+    let mut seen_obs = std::collections::HashSet::new();
     for (asset_id, ordinal) in items {
+        if !seen_obs.insert((asset_id.clone(), *ordinal)) {
+            continue;
+        }
         let Ok((lib, old_id, emb_json, emb_blob)) = load_observation_full(tx, asset_id, *ordinal) else {
             continue;
         };
@@ -148,21 +164,26 @@ pub fn batch_unassign_faces(
         removed.push((asset_id.clone(), *ordinal, emb_json, emb_blob, vec));
     }
 
-    // 把被移出的错误人脸内部按较高阈值聚合（同图互斥），避免拆出 N 个碎簇
-    let mut created_clusters: Vec<(String, Vec<f32>, Vec<String>)> = Vec::new();
+    // 把被移出的错误人脸内部按更新质心聚合（同图互斥），避免拆出 N 个碎簇或首帧偏移
+    let mut created_clusters: Vec<(String, Vec<f32>, Vec<f32>, Vec<String>)> = Vec::new();
     for (asset_id, ordinal, emb_json, emb_blob, vec) in &removed {
         let matched_idx = created_clusters
             .iter()
             .enumerate()
-            .filter(|(_, (_, _, assets))| !assets.contains(asset_id))
-            .filter_map(|(idx, (_, proto, _))| {
+            .filter(|(_, (_, _, _, assets))| !assets.contains(asset_id))
+            .filter_map(|(idx, (_, _, proto, _))| {
                 dot_normalized(vec, proto).filter(|&s| s >= 0.48).map(|s| (idx, s))
             })
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(idx, _)| idx);
 
         let target_id = if let Some(idx) = matched_idx {
-            created_clusters[idx].2.push(asset_id.clone());
+            for (acc, &v) in created_clusters[idx].1.iter_mut().zip(vec.iter()) {
+                *acc += v;
+            }
+            created_clusters[idx].2 = created_clusters[idx].1.clone();
+            crate::face_model::normalize_in_place(&mut created_clusters[idx].2);
+            created_clusters[idx].3.push(asset_id.clone());
             created_clusters[idx].0.clone()
         } else {
             let new_id = format!("person-auto-{}", uuid());
@@ -172,7 +193,7 @@ pub fn batch_unassign_faces(
                  ) VALUES(?1, ?2, NULL, ?3, ?4, 1, 0, ?5, ?5)",
                 params![new_id, library_id, emb_json, emb_blob, now],
             )?;
-            created_clusters.push((new_id.clone(), vec.clone(), vec![asset_id.clone()]));
+            created_clusters.push((new_id.clone(), vec.clone(), vec.clone(), vec![asset_id.clone()]));
             new_id
         };
 
@@ -184,7 +205,7 @@ pub fn batch_unassign_faces(
         let _ = crate::semantic_tags::rebuild_asset_tags_fts(tx, asset_id);
     }
 
-    for (cid, _, _) in &created_clusters {
+    for (cid, _, _, _) in &created_clusters {
         recompute_identity_prototype(tx, cid, now)?;
     }
     recompute_identity_prototype(tx, person_id, now)?;
@@ -207,7 +228,7 @@ pub fn batch_unassign_faces(
             if let Some(v) = decode_embedding_fallback(blob.as_deref(), &j) {
                 if removed
                     .iter()
-                    .any(|(_, _, _, _, neg)| dot_normalized(&v, neg).unwrap_or(0.0) >= 0.56)
+                    .any(|(_, _, _, _, neg)| dot_normalized(&v, neg).unwrap_or(0.0) >= 0.54)
                 {
                     if !suspects.contains(&aid) {
                         suspects.push(aid);
@@ -217,8 +238,8 @@ pub fn batch_unassign_faces(
         }
     }
 
-    let new_ids = created_clusters.into_iter().map(|(id, _, _)| id).collect();
-    Ok((new_ids, suspects))
+    let new_ids = created_clusters.into_iter().map(|(id, _, _, _)| id).collect();
+    Ok((removed.len(), new_ids, suspects))
 }
 
 fn reassign_single_face(tx: &Transaction<'_>, asset_id: &str, payload: &Value, now: &str) -> Result<()> {

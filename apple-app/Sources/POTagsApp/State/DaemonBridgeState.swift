@@ -19,6 +19,7 @@ public final class DaemonBridgeState {
     public var isSyncingLibrary: Bool = false
     public var lastSyncMessage: String?
     public var daemonJobs: [BackgroundJob] = []
+    public var daemonModelsStatus: DaemonModelsStatus?
     public var videoSeekCommand: VideoSeekCommand = VideoSeekCommand()
     public var suggestedMatchesByAssetId: [String: [SuggestedConceptMatch]] = [:]
     public var matchedVideoSegmentsByAssetId: [String: VideoSearchMatchedSegment] = [:]
@@ -48,6 +49,7 @@ public final class DaemonBridgeState {
         syncedRootPaths = []
         daemonRoots = []
         daemonJobs = []
+        daemonModelsStatus = nil
         lastSyncMessage = nil
         suggestedMatchesByAssetId.removeAll()
         matchedVideoSegmentsByAssetId.removeAll()

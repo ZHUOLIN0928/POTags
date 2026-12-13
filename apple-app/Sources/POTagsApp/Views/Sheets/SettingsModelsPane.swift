@@ -86,7 +86,11 @@ struct SettingsModelsPane: View {
                     HStack(spacing: 10) {
                         Text("模型存放位置").font(POTagsTheme.fontBody)
                         Spacer()
-                        Text(POTagsFormatters.shortPathDisplay(store.preferences.externalModelDir))
+                        Text(POTagsFormatters.shortPathDisplay(
+                            downloads.inventory.resolvedModelRoot.isEmpty
+                                ? store.preferences.externalModelDir
+                                : downloads.inventory.resolvedModelRoot
+                        ))
                             .font(POTagsTheme.fontSubheadline)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -110,13 +114,14 @@ struct SettingsModelsPane: View {
     }
 
     private func refreshInventory(showFeedback: Bool) async {
-        guard let probed = await store.modelDownloads.refreshInventory(modelDir: store.preferences.externalModelDir),
-              showFeedback else { return }
+        await store.handleModelConfigurationChanged()
+        let probed = store.modelDownloads.inventory
+        guard showFeedback else { return }
         feedbackIsError = false
         if !probed.directoryExists {
             feedbackMessage = "尚未建立模型目录"
         } else {
-            feedbackMessage = "已检测到本地模型 \(probed.readyCount)/\(probed.totalCount)。"
+            feedbackMessage = "已检测到本地模型 \(probed.readyCount)/\(probed.totalCount)（\(probed.resolvedModelRoot)）。"
         }
     }
 

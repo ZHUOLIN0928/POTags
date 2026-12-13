@@ -581,4 +581,43 @@ struct InteractionRegressionTests {
         #expect(albumsAfter.first(where: { $0.albumId == "smart-documents-receipts" })?.assetCount == 1)
         #expect(albumsAfter.first(where: { $0.albumId == "smart-privacy-review" })?.assetCount == 0)
     }
+
+    @Test("DaemonModelsStatus and JobsPerformanceConfigParams encode and decode model dir and pack switches")
+    func daemonModelStatusContractRoundTrip() throws {
+        let pingJSON = """
+        {
+          "engine_version": "potagsd/2.1.0",
+          "contract_version": "1.0.0",
+          "uptime_sec": 3,
+          "db_path": "/Volumes/ZHUOLIN/AppData/POTags/potags.sqlite",
+          "models_status": {
+            "model_dir": "/Volumes/ZHUOLIN/AppData/POTags/models",
+            "packs": {
+              "siglip2": { "installed": false, "enabled": true, "available": false, "loaded": false }
+            }
+          }
+        }
+        """.data(using: .utf8)!
+        let ping = try JSONDecoder().decode(SystemPingResult.self, from: pingJSON)
+        #expect(ping.modelsStatus?.modelDir == "/Volumes/ZHUOLIN/AppData/POTags/models")
+        #expect(ping.modelsStatus?.status(forKey: "siglip2")?.installed == false)
+
+        let cfg = JobsPerformanceConfigParams(
+            maxMemoryMb: 4096,
+            workerConcurrency: 4,
+            idleThresholdSecs: 30,
+            idleRequireAcPower: false,
+            idleMaxCpuPct: 55,
+            modelTtlSecs: 120,
+            modelDir: "/Volumes/ZHUOLIN/AppData/POTags/models",
+            enableYolox: true,
+            enableFaces: true,
+            enableSiglip2: false,
+            enableNsfw: true
+        )
+        let data = try JSONEncoder().encode(cfg)
+        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        #expect(obj?["model_dir"] as? String == "/Volumes/ZHUOLIN/AppData/POTags/models")
+        #expect(obj?["enable_siglip2"] as? Bool == false)
+    }
 }

@@ -138,6 +138,12 @@ public struct JobsPerformanceConfigParams: Codable, Sendable, Equatable {
     public let idleRequireAcPower: Bool
     public let idleMaxCpuPct: Double
     public let modelTtlSecs: Int
+    public let modelDir: String?
+    public let enableYolox: Bool?
+    public let enableFaces: Bool?
+    public let enableSiglip2: Bool?
+    public let enableNsfw: Bool?
+    public let modelsStatus: DaemonModelsStatus?
 
     public init(
         maxMemoryMb: Int,
@@ -145,7 +151,13 @@ public struct JobsPerformanceConfigParams: Codable, Sendable, Equatable {
         idleThresholdSecs: Double,
         idleRequireAcPower: Bool,
         idleMaxCpuPct: Double,
-        modelTtlSecs: Int
+        modelTtlSecs: Int,
+        modelDir: String? = nil,
+        enableYolox: Bool? = nil,
+        enableFaces: Bool? = nil,
+        enableSiglip2: Bool? = nil,
+        enableNsfw: Bool? = nil,
+        modelsStatus: DaemonModelsStatus? = nil
     ) {
         self.maxMemoryMb = maxMemoryMb
         self.workerConcurrency = workerConcurrency
@@ -153,6 +165,12 @@ public struct JobsPerformanceConfigParams: Codable, Sendable, Equatable {
         self.idleRequireAcPower = idleRequireAcPower
         self.idleMaxCpuPct = idleMaxCpuPct
         self.modelTtlSecs = modelTtlSecs
+        self.modelDir = modelDir
+        self.enableYolox = enableYolox
+        self.enableFaces = enableFaces
+        self.enableSiglip2 = enableSiglip2
+        self.enableNsfw = enableNsfw
+        self.modelsStatus = modelsStatus
     }
 
     enum CodingKeys: String, CodingKey {
@@ -162,5 +180,11 @@ public struct JobsPerformanceConfigParams: Codable, Sendable, Equatable {
         case idleRequireAcPower = "idle_require_ac_power"
         case idleMaxCpuPct = "idle_max_cpu_pct"
         case modelTtlSecs = "model_ttl_secs"
+        case modelDir = "model_dir"
+        case enableYolox = "enable_yolox"
+        case enableFaces = "enable_faces"
+        case enableSiglip2 = "enable_siglip2"
+        case enableNsfw = "enable_nsfw"
+        case modelsStatus = "models_status"
     }
 }

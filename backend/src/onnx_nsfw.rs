@@ -19,8 +19,16 @@ pub fn nsfw_model_path() -> PathBuf {
     model_path(NSFW_MODEL_FILE)
 }
 
-pub fn nsfw_available() -> bool {
+pub fn nsfw_installed() -> bool {
     nsfw_model_path().is_file()
+}
+
+pub fn nsfw_available() -> bool {
+    crate::model_lifecycle::runtime_performance_config().enable_nsfw && nsfw_installed()
+}
+
+pub fn is_loaded() -> bool {
+    NSFW_SLOT.is_loaded()
 }
 
 pub fn unload_if_idle(ttl: Duration) -> bool {

@@ -49,21 +49,30 @@ struct ModelPackRow: View {
                 downloadButton("重试")
             case .idle:
                 if downloads.isReady(pack) {
-                    Label("已下载", systemImage: "checkmark")
+                    let runtime = store.daemonPackStatus(for: pack)
+                    let stateText: String = {
+                        guard let runtime else { return "已就绪" }
+                        if !runtime.enabled { return "已停用" }
+                        if runtime.loaded { return "运行中" }
+                        return runtime.available ? "已就绪" : "待同步"
+                    }()
+                    Label(stateText, systemImage: runtime?.enabled == false ? "pause.circle" : "checkmark")
                         .font(POTagsTheme.fontFootnoteMedium)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(runtime?.loaded == true ? Color.accentColor : Color.secondary)
                         .help(downloads.inventory.resolvedModelRoot)
-                    // This is a persisted UI preference, not an inference switch.
                     let prefs = store.performancePrefs
-                    Toggle("仅存偏好，暂不生效", isOn: Binding(
+                    Toggle("启用推理", isOn: Binding(
                         get: { prefs.isPackEnabled(pack) },
-                        set: { prefs.setPackEnabled(pack, enabled: $0) }
+                        set: { enabled in
+                            prefs.setPackEnabled(pack, enabled: enabled)
+                            Task { await store.handleModelConfigurationChanged() }
+                        }
                     ))
                     .font(POTagsTheme.fontFootnoteMedium)
                     .toggleStyle(.switch)
                     .fixedSize()
-                    .accessibilityLabel("\(pack.shortTitle) 使用偏好，暂不生效")
-                    .help("只记录是否希望使用该模型，不改变当前服务的运行状态。")
+                    .accessibilityLabel("启用 \(pack.shortTitle) 本地推理")
+                    .help("开启或停用此模型并立即热更新本地推理引擎状态。")
                 } else {
                     let status = downloads.inventory.statusLabel(for: pack)
                     Text(status == "未下载" ? pack.sizeLabel : status)

@@ -1,13 +1,13 @@
 use crate::{
     db::Database,
     media_quality,
-    scheduler::{advance_job, complete_job_if_empty, upsert_signal},
+    scheduler::{advance_job, complete_job_if_empty},
+    scheduler_writers::{mark_cap_status, mark_cap_transient_or_failed, write_faces, write_ocr, write_provenance},
     semantic_tags::{self, CAP_AUTO_TAGS},
     siglip2, Engine,
 };
 use anyhow::Result;
-use rusqlite::{params, Connection, Transaction};
-use serde_json::json;
+use rusqlite::Connection;
 use std::collections::HashMap;
 
 const CAP_CORE: (&str, &str) = ("core_vision", "v2");
@@ -33,9 +33,9 @@ fn active_capabilities() -> Vec<(&'static str, &'static str)> {
     caps
 }
 
-fn missing_cap_predicate() -> String {
-    let clauses: Vec<String> = active_capabilities()
-        .into_iter()
+fn predicate_for_caps(caps: &[(&str, &str)]) -> String {
+    let clauses: Vec<String> = caps
+        .iter()
         .map(|(cap, ver)| {
             format!(
                 "NOT EXISTS (SELECT 1 FROM analysis_capability_state c
@@ -47,6 +47,10 @@ fn missing_cap_predicate() -> String {
     format!("({})", clauses.join(" OR "))
 }
 
+fn missing_cap_predicate() -> String {
+    predicate_for_caps(&active_capabilities())
+}
+
 pub(crate) fn complete_analysis_jobs_if_empty(
     conn: &Connection,
     library_id: &str,
@@ -55,15 +59,16 @@ pub(crate) fn complete_analysis_jobs_if_empty(
     if !crate::scheduler::can_complete_library_jobs(conn, library_id)? {
         return Ok(());
     }
-    let missing = missing_cap_predicate();
-    let pending = format!(
+    // 核心视觉/OCR/溯源/隐私完成状态独立于可选的 SigLIP2/ONNX 语义模型，不被缺失或暂停的语义模型卡住
+    let core_missing = predicate_for_caps(&[CAP_CORE, CAP_QUALITY, crate::privacy_guard::CAP_PRIVACY_GUARD]);
+    let core_pending = format!(
         "SELECT 1 FROM file_instances f
          JOIN watch_roots r ON r.root_id = f.watch_root_id
          JOIN logical_assets a ON a.asset_id = f.asset_id
          WHERE r.library_id = ?2 AND r.is_online = 1 AND f.role = 'primary'
            AND f.hash_state IN ('pending', 'verified')
            AND a.vault_state = 'none' AND a.is_deleted = 0
-           AND ((a.media_kind != 'video' AND {missing})
+           AND ((a.media_kind != 'video' AND {core_missing})
                 OR (a.media_kind = 'video' AND NOT EXISTS (
                     SELECT 1 FROM analysis_capability_state c
                     WHERE c.asset_id = f.asset_id
@@ -74,7 +79,7 @@ pub(crate) fn complete_analysis_jobs_if_empty(
         vver = crate::video_analysis::CAP_VIDEO_TIMELINE.1,
     );
     for kind in ["ocr_extract", "ai_provenance"] {
-        complete_job_if_empty(conn, library_id, kind, &pending, now)?;
+        complete_job_if_empty(conn, library_id, kind, &core_pending, now)?;
     }
     if siglip2::vision_available() {
         let sem_pending = format!(
@@ -100,6 +105,17 @@ pub(crate) fn complete_analysis_jobs_if_empty(
             vver = crate::video_analysis::CAP_VIDEO_TIMELINE.1,
         );
         complete_job_if_empty(conn, library_id, "semantic_embed", &sem_pending, now)?;
+    } else {
+        let msg = if !siglip2::vision_installed() {
+            "未检测到 SigLIP2 模型文件，请在设置中下载"
+        } else {
+            "已关闭 SigLIP2 模型推理开关"
+        };
+        let _ = conn.execute(
+            "UPDATE background_jobs SET status = 'paused', current_item_label = ?1, updated_at = ?2
+             WHERE library_id = ?3 AND job_type = 'semantic_embed' AND status IN ('queued', 'running')",
+            rusqlite::params![msg, now, library_id],
+        );
     }
     Ok(())
 }
@@ -213,55 +229,47 @@ impl Engine {
             c2pa: Option<crate::provenance::C2paVerification>,
         }
 
-        let compute_one = |work: WorkItem| -> ComputedItem {
+        // Phase 1：先并行完成预览解码 + Apple Vision + 质量/哈希 + 元数据/C2PA，若遇 CoreML/ANE 内存争用则卸载重型 ORT 会话后自动重跑一次
+        struct Phase1Item {
+            work: WorkItem,
+            preview: Option<image::RgbImage>,
+            vision: Option<crate::vision_ocr::ImageAnalysis>,
+            vision_used_fallback: bool,
+            fingerprint: Option<media_quality::MediaFingerprint>,
+            generator: Option<&'static str>,
+            c2pa: Option<crate::provenance::C2paVerification>,
+            core_errors: Vec<String>,
+        }
+        let unloaded_for_vision = std::sync::atomic::AtomicBool::new(false);
+        let run_phase1 = |work: WorkItem| -> Phase1Item {
             let mut core_errors: Vec<String> = Vec::new();
-            let vision = if work.need_core || work.need_quality || work.need_faces {
-                match crate::vision_ocr::analyze(&work.path) {
-                    Ok(v) => Some(v),
-                    Err(e) => {
-                        core_errors.push(format!("{e:#}"));
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            let preview = if work.need_quality || work.need_yolo || work.need_faces || work.need_siglip || work.need_privacy {
+            let preview = if work.need_quality || work.need_yolo || work.need_faces || work.need_siglip || work.need_privacy || work.need_core {
                 crate::pixels::preview(&work.path).ok()
             } else {
                 None
             };
-            let nsfw_prob = if work.need_privacy {
-                preview
-                    .as_ref()
-                    .and_then(|img| crate::onnx_nsfw::classify_nsfw_probability(img).ok().flatten())
-            } else {
-                None
-            };
-            let objects = if work.need_yolo {
-                preview
-                    .as_ref()
-                    .and_then(|img| crate::onnx_analysis::detect_objects(img).ok())
-            } else {
-                None
-            };
-            let vision_faces = vision.as_ref().map(|v| v.faces.as_slice()).unwrap_or_default();
-            // 降低前置门控阈值（0.75 -> 0.55）防止 Vision 漏检侧脸/小脸时跳过更强的 YuNet+SFace
-            let run_sface = work.need_faces && (vision.is_none() || vision_faces.iter().any(|f| f.confidence >= 0.55));
-            let mut sface_errored = false;
-            let embeddings = if run_sface {
-                match preview.as_ref() {
-                    Some(img) => match crate::onnx_analysis::detect_faces_and_embed(&work.path, img) {
-                        Ok(v) if !v.is_empty() => Some(v),
-                        Ok(_) => None,
-                        Err(_) => {
-                            sface_errored = true;
-                            None
+            let mut vision_used_fallback = false;
+            let vision = if work.need_core || work.need_quality || work.need_faces {
+                match crate::vision_ocr::analyze(&work.path) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        if msg.contains("CRImageReaderError") && !unloaded_for_vision.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            let _ = crate::onnx_nsfw::force_unload();
+                            let _ = siglip2::force_unload();
                         }
-                    },
-                    None => {
-                        sface_errored = true;
-                        None
+                        match crate::vision_ocr::analyze(&work.path) {
+                            Ok(v) => Some(v),
+                            Err(e2) => {
+                                core_errors.push(format!("{e2:#}"));
+                                if let Some(ref img) = preview {
+                                    vision_used_fallback = true;
+                                    Some(crate::vision_ocr::analyze_preview_fallback(&work.path, img))
+                                } else {
+                                    None
+                                }
+                            }
+                        }
                     }
                 }
             } else {
@@ -271,13 +279,6 @@ impl Engine {
                 preview
                     .as_ref()
                     .map(|img| media_quality::compute_fingerprint(img, vision.as_ref().and_then(|v| v.aesthetics)))
-            } else {
-                None
-            };
-            let semantic_vec = if work.need_siglip {
-                preview
-                    .as_ref()
-                    .and_then(|img| siglip2::embed_image(img).ok())
             } else {
                 None
             };
@@ -294,20 +295,15 @@ impl Engine {
             } else {
                 (None, None)
             };
-            ComputedItem {
+            Phase1Item {
                 work,
-                core_errors,
+                preview,
                 vision,
-                preview_ok: preview.is_some(),
-                nsfw_prob,
-                objects,
-                run_sface,
-                sface_errored,
-                embeddings,
+                vision_used_fallback,
                 fingerprint,
-                semantic_vec,
                 generator,
                 c2pa,
+                core_errors,
             }
         };
 
@@ -315,8 +311,8 @@ impl Engine {
             .worker_concurrency
             .clamp(1, 4)
             .min(work_items.len());
-        let computed: Vec<ComputedItem> = if workers <= 1 {
-            work_items.into_iter().map(compute_one).collect()
+        let phase1_items: Vec<Phase1Item> = if workers <= 1 {
+            work_items.into_iter().map(run_phase1).collect()
         } else {
             let chunk_len = work_items.len().div_ceil(workers);
             let mut chunks: Vec<Vec<WorkItem>> = Vec::with_capacity(workers);
@@ -331,7 +327,98 @@ impl Engine {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = chunks
                     .into_iter()
-                    .map(|chunk| scope.spawn(move || chunk.into_iter().map(compute_one).collect::<Vec<_>>()))
+                    .map(|chunk| scope.spawn(move || chunk.into_iter().map(run_phase1).collect::<Vec<_>>()))
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect()
+            })
+        };
+
+        // Phase 2：Vision 已脱离内存争用窗口，按序/并发执行 ONNX（YOLOX -> YuNet/SFace -> SigLIP2 -> NSFW）
+        let run_phase2 = |p1: Phase1Item| -> (ComputedItem, bool) {
+            let work = p1.work;
+            let objects = if work.need_yolo {
+                p1.preview
+                    .as_ref()
+                    .and_then(|img| crate::onnx_analysis::detect_objects(img).ok())
+            } else {
+                None
+            };
+            let vision_faces = p1.vision.as_ref().map(|v| v.faces.as_slice()).unwrap_or_default();
+            let yolo_has_person = objects.as_ref().is_some_and(|objs| objs.iter().any(|o| o.label == "person"));
+            let run_sface = work.need_faces
+                && (p1.vision.is_none() || p1.vision_used_fallback || yolo_has_person || vision_faces.iter().any(|f| f.confidence >= 0.35));
+            let mut sface_errored = false;
+            let embeddings = if run_sface {
+                match p1.preview.as_ref() {
+                    Some(img) => match crate::onnx_analysis::detect_faces_and_embed(&work.path, img) {
+                        Ok(v) if !v.is_empty() => Some(v),
+                        Ok(_) => None,
+                        Err(_) => {
+                            sface_errored = true;
+                            None
+                        }
+                    },
+                    None => {
+                        sface_errored = true;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let semantic_vec = if work.need_siglip {
+                p1.preview
+                    .as_ref()
+                    .and_then(|img| siglip2::embed_image(img).ok())
+            } else {
+                None
+            };
+            let nsfw_prob = if work.need_privacy {
+                p1.preview
+                    .as_ref()
+                    .and_then(|img| crate::onnx_nsfw::classify_nsfw_probability(img).ok().flatten())
+            } else {
+                None
+            };
+            (
+                ComputedItem {
+                    work,
+                    core_errors: p1.core_errors,
+                    vision: p1.vision,
+                    preview_ok: p1.preview.is_some(),
+                    nsfw_prob,
+                    objects,
+                    run_sface,
+                    sface_errored,
+                    embeddings,
+                    fingerprint: p1.fingerprint,
+                    semantic_vec,
+                    generator: p1.generator,
+                    c2pa: p1.c2pa,
+                },
+                p1.vision_used_fallback,
+            )
+        };
+        let computed: Vec<(ComputedItem, bool)> = if workers <= 1 {
+            phase1_items.into_iter().map(run_phase2).collect()
+        } else {
+            let chunk_len = phase1_items.len().div_ceil(workers);
+            let mut chunks: Vec<Vec<Phase1Item>> = Vec::with_capacity(workers);
+            let mut iter = phase1_items.into_iter();
+            loop {
+                let chunk: Vec<Phase1Item> = iter.by_ref().take(chunk_len).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                chunks.push(chunk);
+            }
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunks
+                    .into_iter()
+                    .map(|chunk| scope.spawn(move || chunk.into_iter().map(run_phase2).collect::<Vec<_>>()))
                     .collect();
                 handles
                     .into_iter()
@@ -342,7 +429,7 @@ impl Engine {
 
         let mut processed = 0usize;
         let mut any_new_faces = false;
-        for item in computed {
+        for (item, used_fallback) in computed {
             let work = item.work;
             let asset_id = work.asset_id;
             let vision_faces = item.vision.as_ref().map(|v| v.faces.as_slice()).unwrap_or_default();
@@ -362,9 +449,16 @@ impl Engine {
                 let text = item.vision.as_ref().map(|v| v.text.as_slice()).unwrap_or_default();
                 write_ocr(&tx, &asset_id, text, &now)?;
                 write_provenance(&tx, &asset_id, item.generator, item.c2pa.as_ref(), &item.core_errors, &now)?;
-                mark_cap_status(&tx, &asset_id, CAP_CORE, if item.vision.is_some() { "done" } else { "failed" }, &now)?;
-                advance_job(&tx, library_id, "ocr_extract", item.vision.is_none(), &now)?;
-                advance_job(&tx, library_id, "ai_provenance", !item.core_errors.is_empty(), &now)?;
+                let mut ocr_failed = false;
+                if item.vision.is_some() && !used_fallback {
+                    mark_cap_status(&tx, &asset_id, CAP_CORE, "done", &now)?;
+                } else if used_fallback {
+                    mark_cap_status(&tx, &asset_id, CAP_CORE, "done", &now)?;
+                } else {
+                    ocr_failed = mark_cap_transient_or_failed(&tx, &asset_id, CAP_CORE, &now)?;
+                }
+                advance_job(&tx, library_id, "ocr_extract", ocr_failed, &now)?;
+                advance_job(&tx, library_id, "ai_provenance", !item.core_errors.is_empty() && item.generator.is_none() && item.c2pa.is_none(), &now)?;
             }
             if work.need_yolo {
                 if let Some(ref objs) = item.objects {
@@ -436,101 +530,4 @@ fn load_done_caps(conn: &Connection, asset_id: &str) -> Result<HashMap<String, S
         .query_map([asset_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
     Ok(map)
-}
-
-fn mark_cap_status(tx: &Transaction<'_>, asset_id: &str, cap: (&str, &str), status: &str, now: &str) -> Result<()> {
-    tx.execute(
-        "INSERT OR REPLACE INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at)
-         VALUES(?1, ?2, ?3, ?4, ?5)",
-        params![asset_id, cap.0, cap.1, status, now],
-    )?;
-    Ok(())
-}
-
-fn write_ocr(
-    tx: &Transaction<'_>,
-    asset_id: &str,
-    text: &[crate::vision_ocr::RecognizedText],
-    now: &str,
-) -> Result<()> {
-    tx.execute(
-        "DELETE FROM asset_signals WHERE asset_id = ?1 AND extractor_name = 'apple_vision' AND signal_type = 'ocr_text'",
-        [asset_id],
-    )?;
-    if !text.is_empty() {
-        let summary = text.iter().map(|i| i.text.as_str()).collect::<Vec<_>>().join(" ");
-        let conf = text.iter().map(|i| i.confidence).sum::<f32>() / text.len() as f32;
-        let lines: Vec<_> = text
-            .iter()
-            .map(|l| json!({"text": l.text, "confidence": l.confidence, "box": {"x": l.x, "y": l.y, "width": l.width, "height": l.height}}))
-            .collect();
-        let payload = json!({"extractor": "apple_vision", "revision": "system", "lines": lines});
-        upsert_signal(tx, &format!("signal-{asset_id}-ocr"), asset_id, "ocr_text", "apple_vision", "1", Some(conf), Some(&summary), &payload.to_string(), now)?;
-        tx.execute("UPDATE fts_asset_search SET ocr_text = ?1 WHERE asset_id = ?2", params![crate::text_index::tokenize(&summary), asset_id])?;
-    } else {
-        tx.execute("UPDATE fts_asset_search SET ocr_text = '' WHERE asset_id = ?1", [asset_id])?;
-    }
-    Ok(())
-}
-
-fn write_faces(
-    tx: &Transaction<'_>,
-    library_id: &str,
-    asset_id: &str,
-    vision_faces: &[crate::vision_ocr::DetectedFace],
-    embeddings: Option<&[crate::onnx_analysis::FaceEmbedding]>,
-    now: &str,
-) -> Result<()> {
-    let (ext, count, conf, payload) = if let Some(embs) = embeddings {
-        // 清理旧的 apple_vision face_summary，避免同资产残留双份 face_summary
-        let _ = tx.execute(
-            "DELETE FROM asset_signals WHERE asset_id = ?1 AND signal_type = 'face_summary' AND extractor_name = 'apple_vision'",
-            [asset_id],
-        );
-        let avg = if embs.is_empty() { 0.0 } else { embs.iter().map(|f| f.confidence).sum::<f32>() / embs.len() as f32 };
-        let items = embs.iter().enumerate().map(|(i, f)| {
-            let id = crate::faces::assign_face_identity(tx, library_id, asset_id, i, f)?;
-            let name = tx.query_row("SELECT display_name FROM analysis_face_identities WHERE identity_id = ?1", [&id], |r| r.get::<_, Option<String>>(0))?;
-            Ok(json!({
-                "ordinal": i, "confidence": f.confidence, "quality": (f.quality_score * 1000.0).round() / 1000.0,
-                "identity_id": id, "display_name": name,
-                "box": {"x": f.x, "y": f.y, "width": f.width, "height": f.height},
-                "embedding_model": "sface"
-            }))
-        }).collect::<Result<Vec<_>>>()?;
-        ("yunet_sface", embs.len(), avg, json!({"extractor": "yunet_sface", "embedding_model": "opencv_zoo_sface_2021dec", "faces": items}))
-    } else {
-        let avg = if vision_faces.is_empty() { 0.0 } else { vision_faces.iter().map(|f| f.confidence).sum::<f32>() / vision_faces.len() as f32 };
-        let items: Vec<_> = vision_faces.iter().map(|f| json!({"confidence": f.confidence, "box": {"x": f.x, "y": f.y, "width": f.width, "height": f.height}})).collect();
-        ("apple_vision", vision_faces.len(), avg, json!({"extractor": "apple_vision_face_rectangles", "faces": items}))
-    };
-    upsert_signal(tx, &format!("signal-{asset_id}-faces"), asset_id, "face_summary", ext, "1", Some(conf), Some(&format!("检测到 {count} 张人脸")), &payload.to_string(), now)
-}
-
-fn write_provenance(
-    tx: &Transaction<'_>,
-    asset_id: &str,
-    generator: Option<&'static str>,
-    c2pa: Option<&crate::provenance::C2paVerification>,
-    errors: &[String],
-    now: &str,
-) -> Result<()> {
-    let mut signed_ai = None;
-    if let Some(c2pa) = c2pa {
-        if c2pa.has_manifest {
-            let state = c2pa.validation_state.as_deref().unwrap_or("invalid");
-            upsert_signal(tx, &format!("signal-{asset_id}-c2pa"), asset_id, "c2pa_manifest", "c2pa-rs", "0.92", Some(1.0), Some(&format!("C2PA 验签状态: {state}")), &serde_json::to_string(c2pa)?, now)?;
-            tx.execute("UPDATE fts_asset_search SET ai_provenance_text = trim(coalesce(ai_provenance_text, '') || ' ' || ?1) WHERE asset_id = ?2", params![format!("C2PA {state}"), asset_id])?;
-            if matches!(state, "valid" | "trusted") {
-                tx.execute("UPDATE logical_assets SET ai_provenance_kind = 'c2pa_verified', updated_at = ?1 WHERE asset_id = ?2 AND ai_provenance_kind != 'ai_generated'", params![now, asset_id])?;
-            }
-        }
-        signed_ai = c2pa.digital_sources.iter().find_map(|s| crate::metadata::generator(s)).filter(|_| matches!(c2pa.validation_state.as_deref(), Some("valid" | "trusted")));
-    }
-    let label = generator.or(signed_ai);
-    if let Some(label) = label {
-        tx.execute("UPDATE logical_assets SET ai_provenance_kind = 'ai_generated', updated_at = ?1 WHERE asset_id = ?2", params![now, asset_id])?;
-        tx.execute("UPDATE fts_asset_search SET ai_provenance_text = trim(coalesce(ai_provenance_text, '') || ' ' || ?1) WHERE asset_id = ?2", params![crate::text_index::tokenize(label), asset_id])?;
-    }
-    upsert_signal(tx, &format!("analysis-{asset_id}"), asset_id, "ai_provenance", "potags-analysis-v2", "2", None, label, &json!({"generator": label, "errors": errors}).to_string(), now)
 }

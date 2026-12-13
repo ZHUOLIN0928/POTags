@@ -54,6 +54,8 @@ pub(crate) mod scanner_probe;
 pub mod scheduler;
 #[cfg(target_os = "macos")]
 pub mod scheduler_analysis;
+#[cfg(target_os = "macos")]
+mod scheduler_writers;
 #[cfg(not(target_os = "macos"))]
 mod scheduler_quality;
 pub mod search_hybrid;

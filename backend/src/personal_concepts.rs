@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 pub use crate::personal_search::{
-    encode_vec as encode_prototype_vec, score_personal_concepts, search_personal_feedback,
+    encode_vec as encode_prototype_vec, score_personal_concepts,
+    search_personal_concepts_with_rejections, search_personal_feedback,
     PROTOTYPE_MODEL as PERSONAL_PROTOTYPE_MODEL,
 };
 
@@ -187,6 +188,7 @@ pub fn recompute_personal_prototype(
            AND (a.origin_library_id = ?3 OR EXISTS (
                 SELECT 1 FROM libraries l
                 WHERE l.library_id = a.origin_library_id AND l.merge_state = 'merged_attached'
+                  AND EXISTS (SELECT 1 FROM libraries p WHERE p.library_id = ?3 AND p.is_primary = 1)
            ))",
     )?;
     let (mut pos_vecs, mut neg_vecs, mut tagged_ids) = (Vec::new(), Vec::new(), HashSet::new());

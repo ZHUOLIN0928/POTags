@@ -29,7 +29,10 @@ pub fn compute_fingerprint(
     preview: &RgbImage,
     aesthetic: Option<(f32, bool)>,
 ) -> MediaFingerprint {
-    let dyn_img = DynamicImage::ImageRgb8(preview.clone());
+    let gray = image::imageops::grayscale(preview);
+    let (sharpness_score, peak_crispness, exposure_score, exposure_flag) =
+        analyze_sharpness_and_exposure(&gray);
+    let dyn_img = DynamicImage::ImageLuma8(gray);
     let phasher = HasherConfig::new()
         .hash_alg(HashAlg::Mean)
         .preproc_dct()
@@ -42,8 +45,6 @@ pub fn compute_fingerprint(
 
     let phash_u64 = hash_bytes_to_u64(phasher.hash_image(&dyn_img).as_bytes());
     let dhash_u64 = hash_bytes_to_u64(dhasher.hash_image(&dyn_img).as_bytes());
-    let (sharpness_score, peak_crispness, exposure_score, exposure_flag) =
-        analyze_sharpness_and_exposure(preview);
 
     let (aesthetic_score, is_utility) = match aesthetic {
         Some((score, util)) => (Some(score), util),
@@ -172,20 +173,20 @@ fn hash_bytes_to_u64(bytes: &[u8]) -> u64 {
     u64::from_be_bytes(buf)
 }
 
-fn analyze_sharpness_and_exposure(preview: &RgbImage) -> (f32, f32, f32, &'static str) {
-    let gray = DynamicImage::ImageRgb8(preview.clone()).into_luma8();
+fn analyze_sharpness_and_exposure(gray: &image::GrayImage) -> (f32, f32, f32, &'static str) {
     let (w, h) = gray.dimensions();
-    let resized = if w.max(h) > ANALYSIS_MAX_EDGE {
+    let resized_opt = if w.max(h) > ANALYSIS_MAX_EDGE {
         let scale = ANALYSIS_MAX_EDGE as f32 / w.max(h) as f32;
-        image::imageops::resize(
-            &gray,
+        Some(image::imageops::resize(
+            gray,
             ((w as f32 * scale).round() as u32).max(4),
             ((h as f32 * scale).round() as u32).max(4),
             FilterType::Triangle,
-        )
+        ))
     } else {
-        gray
+        None
     };
+    let resized = resized_opt.as_ref().unwrap_or(gray);
     let (rw, rh) = resized.dimensions();
     let buf = resized.as_raw();
     let total = (rw * rh).max(1) as f64;

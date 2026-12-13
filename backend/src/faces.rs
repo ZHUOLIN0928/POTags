@@ -31,65 +31,107 @@ pub fn assign_face_identity(
     ordinal: usize,
     face: &crate::onnx_analysis::FaceEmbedding,
 ) -> Result<String> {
+    let mut ids = assign_face_identities_for_asset(tx, library_id, asset_id, std::slice::from_ref(face), ordinal)?;
+    Ok(ids.pop().unwrap_or_default())
+}
+
+#[cfg(target_os = "macos")]
+pub fn assign_face_identities_for_asset(
+    tx: &Transaction<'_>,
+    library_id: &str,
+    asset_id: &str,
+    faces: &[crate::onnx_analysis::FaceEmbedding],
+    start_ordinal: usize,
+) -> Result<Vec<String>> {
     use rusqlite::params;
 
-    let candidates = load_candidate_models(tx, library_id, asset_id, ordinal as i64)?;
+    if faces.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut candidates = load_candidate_models(tx, library_id, asset_id, start_ordinal as i64)?;
     let threshold = face_cluster_threshold();
-    let quality = face.quality_score.clamp(0.0, 1.0);
     let now = Database::now();
-    let emb_blob = encode_vec_blob(&face.embedding);
-    let emb_json = serde_json::to_string(&face.embedding)?;
+    let mut assigned_ids = Vec::with_capacity(faces.len());
+    let mut same_asset_identities: HashSet<String> = HashSet::new();
 
-    let matched = select_best_identity(&face.embedding, quality, &candidates, threshold);
-    let identity_id = if let Some(winner) = matched {
-        winner.identity_id.clone()
-    } else {
-        let identity_id = format!("person-auto-{}", uuid());
-        tx.execute(
-            "INSERT INTO analysis_face_identities(
-                identity_id, library_id, embedding_json, embedding_blob, sample_count, created_at, updated_at
-             ) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?5)",
-            params![identity_id, library_id, emb_json, emb_blob, now],
-        )?;
-        identity_id
-    };
+    for (offset, face) in faces.iter().enumerate() {
+        let ordinal = start_ordinal + offset;
+        let quality = face.quality_score.clamp(0.0, 1.0);
+        let emb_blob = encode_vec_blob(&face.embedding);
+        let emb_json = serde_json::to_string(&face.embedding)?;
 
-    let bbox = json!({
-        "x": face.x, "y": face.y, "width": face.width, "height": face.height,
-        "quality": (quality * 1000.0).round() / 1000.0
-    });
-    tx.execute(
-        "INSERT OR REPLACE INTO analysis_face_observations(
-            asset_id, face_ordinal, library_id, identity_id, embedding_json, embedding_blob,
-            bbox_json, confidence, quality_score, is_user_confirmed, created_at
-         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)",
-        params![
-            asset_id,
-            ordinal as i64,
-            library_id,
-            identity_id,
-            emb_json,
-            emb_blob,
-            bbox.to_string(),
-            face.confidence,
-            quality,
-            now
-        ],
-    )?;
-
-    // 仅当归并到已有簇且人脸达到种子质量（或簇还很小）时重算质量加权原型与子原型，防止低质模糊脸漂移质心
-    if let Some(winner) = matched {
-        if quality >= MIN_QUALITY_FOR_SEED || winner.sample_count < 3 {
-            crate::faces_ops::recompute_identity_prototype(tx, &identity_id, &now)?;
+        // 按候选互斥（同图不同人脸不可归入同一人）+ 每人负样本约束筛选
+        let filtered: Vec<_> = candidates
+            .iter()
+            .filter(|m| !same_asset_identities.contains(&m.identity_id))
+            .cloned()
+            .collect();
+        let matched = select_best_identity(&face.embedding, quality, &filtered, threshold);
+        let identity_id = if let Some(winner) = matched {
+            winner.identity_id.clone()
         } else {
+            let identity_id = format!("person-auto-{}", uuid());
             tx.execute(
-                "UPDATE analysis_face_identities SET sample_count = sample_count + 1, updated_at = ?1 WHERE identity_id = ?2",
-                params![now, identity_id],
+                "INSERT INTO analysis_face_identities(
+                    identity_id, library_id, embedding_json, embedding_blob, sample_count, created_at, updated_at
+                 ) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?5)",
+                params![identity_id, library_id, emb_json, emb_blob, now],
             )?;
+            candidates.push(crate::face_model::IdentityModel {
+                identity_id: identity_id.clone(),
+                main_proto: face.embedding.clone(),
+                sub_protos: Vec::new(),
+                neg_protos: Vec::new(),
+                adaptive_threshold: None,
+                sample_count: 1,
+                user_labeled: false,
+            });
+            identity_id
+        };
+
+        let bbox = json!({
+            "x": face.x, "y": face.y, "width": face.width, "height": face.height,
+            "quality": (quality * 1000.0).round() / 1000.0
+        });
+        tx.execute(
+            "INSERT OR REPLACE INTO analysis_face_observations(
+                asset_id, face_ordinal, library_id, identity_id, embedding_json, embedding_blob,
+                bbox_json, confidence, quality_score, is_user_confirmed, created_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)",
+            params![
+                asset_id,
+                ordinal as i64,
+                library_id,
+                identity_id,
+                emb_json,
+                emb_blob,
+                bbox.to_string(),
+                face.confidence,
+                quality,
+                now
+            ],
+        )?;
+
+        if let Some(winner) = matched {
+            if quality >= MIN_QUALITY_FOR_SEED || winner.sample_count < 3 {
+                crate::faces_ops::recompute_identity_prototype(tx, &identity_id, &now)?;
+                if let Some(refreshed) = crate::face_model::load_single_identity_model(tx, &identity_id)? {
+                    if let Some(slot) = candidates.iter_mut().find(|c| c.identity_id == identity_id) {
+                        *slot = refreshed;
+                    }
+                }
+            } else {
+                tx.execute(
+                    "UPDATE analysis_face_identities SET sample_count = sample_count + 1, updated_at = ?1 WHERE identity_id = ?2",
+                    params![now, identity_id],
+                )?;
+            }
         }
+        same_asset_identities.insert(identity_id.clone());
+        assigned_ids.push(identity_id);
     }
 
-    Ok(identity_id)
+    Ok(assigned_ids)
 }
 
 /// 保守二阶互近邻全连接凝聚：在不误并的前提下自动合并高置信碎片簇，减少用户手动合并次数。
@@ -101,7 +143,7 @@ pub fn consolidate_fragmented_identities(tx: &Transaction<'_>, library_id: &str)
     let ids: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT identity_id FROM analysis_face_identities
-             WHERE library_id = ?1 ORDER BY user_labeled DESC, sample_count DESC LIMIT 200",
+             WHERE library_id = ?1 ORDER BY user_labeled DESC, sample_count DESC, updated_at DESC LIMIT 1200",
         )?;
         let rows = stmt
             .query_map([library_id], |r| r.get::<_, String>(0))?
@@ -111,6 +153,27 @@ pub fn consolidate_fragmented_identities(tx: &Transaction<'_>, library_id: &str)
     if ids.len() < 2 {
         return Ok(0);
     }
+
+    // 双向硬排斥对：若簇 A 中有人脸被标记为明确不属于簇 B（或反向），禁止自动合并 A 与 B
+    let rejected_cluster_pairs: HashSet<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT o.identity_id, r.rejected_identity_id
+             FROM analysis_face_rejections r
+             JOIN analysis_face_observations o
+               ON o.asset_id = r.asset_id AND o.face_ordinal = r.face_ordinal
+             WHERE o.library_id = ?1",
+        )?;
+        let mut set = HashSet::new();
+        let rows = stmt.query_map([library_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for r in rows {
+            let (cur, rej) = r?;
+            set.insert((cur.clone(), rej.clone()));
+            set.insert((rej, cur));
+        }
+        set
+    };
 
     let mut models = Vec::with_capacity(ids.len());
     let mut assets_by_id: HashMap<String, HashSet<String>> = HashMap::new();
@@ -145,10 +208,16 @@ pub fn consolidate_fragmented_identities(tx: &Transaction<'_>, library_id: &str)
             let Some(main_sim) = dot_normalized(&a.main_proto, &b.main_proto) else {
                 continue;
             };
-            let req = main_req
+            let mut req = main_req
                 .max(a.adaptive_threshold.unwrap_or(0.0))
                 .max(b.adaptive_threshold.unwrap_or(0.0));
+            if !a.user_labeled && !b.user_labeled && a.sample_count >= 5 && b.sample_count >= 5 {
+                req = req.max(main_req + 0.04);
+            }
             if main_sim < req {
+                continue;
+            }
+            if rejected_cluster_pairs.contains(&(a.identity_id.clone(), b.identity_id.clone())) {
                 continue;
             }
             if let (Some(sa), Some(sb)) = (assets_by_id.get(&a.identity_id), assets_by_id.get(&b.identity_id)) {
@@ -156,26 +225,30 @@ pub fn consolidate_fragmented_identities(tx: &Transaction<'_>, library_id: &str)
                     continue;
                 }
             }
-            if a.neg_protos
-                .iter()
-                .any(|neg| dot_normalized(neg, &b.main_proto).unwrap_or(0.0) >= 0.42)
-                || b.neg_protos
-                    .iter()
-                    .any(|neg| dot_normalized(neg, &a.main_proto).unwrap_or(0.0) >= 0.42)
-            {
+            let pb = if b.sub_protos.is_empty() { std::slice::from_ref(&b.main_proto) } else { &b.sub_protos };
+            let pa = if a.sub_protos.is_empty() { std::slice::from_ref(&a.main_proto) } else { &a.sub_protos };
+            if a.neg_protos.iter().any(|neg| {
+                dot_normalized(neg, &b.main_proto).unwrap_or(0.0) >= 0.42
+                    || pb.iter().any(|vb| dot_normalized(neg, vb).unwrap_or(0.0) >= 0.44)
+            }) || b.neg_protos.iter().any(|neg| {
+                dot_normalized(neg, &a.main_proto).unwrap_or(0.0) >= 0.42
+                    || pa.iter().any(|va| dot_normalized(neg, va).unwrap_or(0.0) >= 0.44)
+            }) {
                 continue;
             }
-            let pa = if a.sub_protos.is_empty() { std::slice::from_ref(&a.main_proto) } else { &a.sub_protos };
-            let pb = if b.sub_protos.is_empty() { std::slice::from_ref(&b.main_proto) } else { &b.sub_protos };
-            let mut min_cross = f32::INFINITY;
+            let mut sum_cross = 0.0f32;
+            let mut max_cross = f32::NEG_INFINITY;
+            let mut pair_cnt = 0usize;
             for va in pa {
                 for vb in pb {
                     if let Some(s) = dot_normalized(va, vb) {
-                        min_cross = min_cross.min(s);
+                        sum_cross += s;
+                        max_cross = max_cross.max(s);
+                        pair_cnt += 1;
                     }
                 }
             }
-            if !min_cross.is_finite() || min_cross < cross_min_req {
+            if pair_cnt == 0 || (sum_cross / pair_cnt as f32) < cross_min_req || max_cross < main_req - 0.04 {
                 continue;
             }
             if best_neighbor[i].map(|(_, s)| main_sim > s).unwrap_or(true) {

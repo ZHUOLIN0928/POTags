@@ -188,7 +188,7 @@ pub fn build_safe_fts_query(query: &str) -> Option<String> {
 pub fn adaptive_semantic_floor(top1: f32, mean: f32, std_dev: f32) -> f32 {
     let z_gate = mean + 1.35 * std_dev;
     let rel_gate = top1 * 0.64;
-    z_gate.max(rel_gate).clamp(0.10, 0.24)
+    z_gate.max(rel_gate).clamp(0.055, 0.24)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -284,19 +284,27 @@ pub fn best_fuzzy_match(term: &str, haystack: &str, tokens: &[&str]) -> f64 {
         return 1.0;
     }
     let mut best = 0.0f64;
-    let t_chars: Vec<char> = term.chars().collect();
+    let term_char_len = term.chars().count();
+    let mut slice_buf = String::with_capacity(term.len() + 8);
+    let mut char_buf: Vec<char> = Vec::with_capacity(32);
     for tok in tokens {
         let jw = strsim::jaro_winkler(term, tok);
         if jw > best {
             best = jw;
         }
-        let h_chars: Vec<char> = tok.chars().collect();
-        if t_chars.len() >= 2 && h_chars.len() > t_chars.len() && h_chars.len() <= 80 {
-            let win = t_chars.len();
-            for start in 0..=(h_chars.len() - win) {
-                let slice: String = h_chars[start..start + win].iter().collect();
-                let dist = strsim::levenshtein(term, &slice);
-                let sim = 1.0 - (dist as f64 / win as f64);
+        if term_char_len < 2 {
+            continue;
+        }
+        char_buf.clear();
+        char_buf.extend(tok.chars());
+        if char_buf.len() > term_char_len && char_buf.len() <= 80 {
+            for win in char_buf.windows(term_char_len) {
+                slice_buf.clear();
+                for &ch in win {
+                    slice_buf.push(ch);
+                }
+                let dist = strsim::levenshtein(term, &slice_buf);
+                let sim = 1.0 - (dist as f64 / term_char_len as f64);
                 if sim > best {
                     best = sim;
                 }

@@ -19,7 +19,23 @@ public struct LocalModelInventory: Equatable, Sendable {
         if let ext = ProcessInfo.processInfo.environment["POTAGS_EXTENSIONS_DIR"], !ext.isEmpty {
             return URL(fileURLWithPath: ext, isDirectory: true).appendingPathComponent("models").path
         }
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let fm = FileManager.default
+        let populatedCandidates = [
+            "/Volumes/ZHUOLIN/AppData/POTags/Extensions/models",
+            "/Volumes/ZHUOLIN/AppData/POTags/Extensions",
+            "/Volumes/ZHUOLIN/AppData/POTags/models",
+            "/Volumes/ZHUOLIN/Project/POTags/POTags-v2/code/.dev/models",
+        ]
+        for path in populatedCandidates {
+            if fm.fileExists(atPath: "\(path)/siglip2/vision_model_int8.onnx")
+                || fm.fileExists(atPath: "\(path)/object_detection_yolox_2022nov.onnx") {
+                return path
+            }
+        }
+        if fm.fileExists(atPath: "/Volumes/ZHUOLIN") {
+            return "/Volumes/ZHUOLIN/AppData/POTags/Extensions/models"
+        }
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         return appSupport?.appendingPathComponent("POTags/Extensions/models").path
             ?? "\(NSHomeDirectory())/Library/Application Support/POTags/Extensions/models"
     }()

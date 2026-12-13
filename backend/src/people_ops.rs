@@ -16,20 +16,46 @@ impl Engine {
         let db = self.db.lock().unwrap();
         ensure_library(&db, lib_id)?;
 
-        let sql = "SELECT i.identity_id,
-                          COALESCE(i.display_name, '人物 ' || substr(i.identity_id, 1, 6)),
-                          COALESCE(pr.is_favorite, 0),
-                          COALESCE(pr.is_hidden, 0),
-                          COUNT(DISTINCT a.asset_id) AS cnt,
-                          COALESCE(pr.cover_asset_id, MIN(o.asset_id)) AS cover_id
-                   FROM analysis_face_identities i
-                   JOIN analysis_face_observations o ON o.identity_id = i.identity_id
-                   JOIN logical_assets a ON a.asset_id = o.asset_id
-                   LEFT JOIN analysis_face_prefs pr ON pr.identity_id = i.identity_id
-                   WHERE i.library_id = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none'
-                   GROUP BY i.identity_id
-                   HAVING cnt > 0
-                   ORDER BY COALESCE(pr.is_favorite, 0) DESC, cnt DESC, i.identity_id ASC";
+        let sql = "WITH ranked_people AS (
+                       SELECT i.identity_id,
+                              COALESCE(i.display_name, '人物 ' || substr(i.identity_id, 1, 6)) AS name,
+                              COALESCE(pr.is_favorite, 0) AS is_fav,
+                              COALESCE(pr.is_hidden, 0) AS is_hidden,
+                              COUNT(DISTINCT a.asset_id) AS cnt,
+                              COALESCE(
+                                  (SELECT o_pref.asset_id
+                                   FROM analysis_face_observations o_pref
+                                   JOIN logical_assets a_pref ON a_pref.asset_id = o_pref.asset_id
+                                   WHERE o_pref.identity_id = i.identity_id
+                                     AND o_pref.asset_id = pr.cover_asset_id
+                                     AND a_pref.is_deleted = 0
+                                     AND a_pref.vault_state = 'none'
+                                   LIMIT 1),
+                                  (SELECT o_best.asset_id
+                                   FROM analysis_face_observations o_best
+                                   JOIN logical_assets a_best ON a_best.asset_id = o_best.asset_id
+                                   WHERE o_best.identity_id = i.identity_id
+                                     AND a_best.is_deleted = 0
+                                     AND a_best.vault_state = 'none'
+                                   ORDER BY COALESCE(o_best.is_user_confirmed, 0) DESC,
+                                            COALESCE(o_best.quality_score, 0.0) DESC,
+                                            o_best.confidence DESC
+                                   LIMIT 1)
+                              ) AS cover_id
+                       FROM analysis_face_identities i
+                       JOIN analysis_face_observations o ON o.identity_id = i.identity_id
+                       JOIN logical_assets a ON a.asset_id = o.asset_id
+                       LEFT JOIN analysis_face_prefs pr ON pr.identity_id = i.identity_id
+                       WHERE i.library_id = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none'
+                       GROUP BY i.identity_id
+                       HAVING cnt > 0
+                   )
+                   SELECT rp.identity_id, rp.name, rp.is_fav, rp.is_hidden, rp.cnt, rp.cover_id,
+                          (SELECT ob.bbox_json FROM analysis_face_observations ob
+                           WHERE ob.identity_id = rp.identity_id AND ob.asset_id = rp.cover_id
+                           ORDER BY COALESCE(ob.quality_score, 0.0) DESC LIMIT 1) AS cover_bbox
+                   FROM ranked_people rp
+                   ORDER BY rp.is_fav DESC, rp.cnt DESC, rp.identity_id ASC";
         let mut stmt = db.conn.prepare(sql)?;
         let mut people = Vec::new();
         let mut hidden_count = 0usize;
@@ -41,21 +67,13 @@ impl Engine {
             let is_hidden = row.get::<_, i64>(3)? != 0;
             let count: i64 = row.get(4)?;
             let cover_id: String = row.get(5)?;
+            let bbox_raw: Option<String> = row.get(6)?;
             if is_hidden {
                 hidden_count += 1;
                 if !include_hidden {
                     continue;
                 }
             }
-            let bbox_raw: Option<String> = db
-                .conn
-                .query_row(
-                    "SELECT bbox_json FROM analysis_face_observations
-                     WHERE identity_id = ?1 AND asset_id = ?2 LIMIT 1",
-                    params![pid, cover_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
             let cover_bbox = bbox_raw
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .unwrap_or(Value::Null);
@@ -209,12 +227,12 @@ impl Engine {
                     pairs.push((aid, ord));
                 }
                 let tx = db.tx()?;
-                let (created_ids, suspect_assets) =
-                    crate::faces_ops::batch_unassign_faces(&tx, lib_id, person_id, &pairs, &now)?;
+                let (removed_count, created_ids, suspect_assets) =
+                    crate::faces_ops::batch_unassign_faces_detailed(&tx, lib_id, person_id, &pairs, &now)?;
                 tx.commit()?;
                 Ok(json!({
                     "person_id": person_id,
-                    "removed_count": pairs.len(),
+                    "removed_count": removed_count,
                     "created_person_ids": created_ids,
                     "suspect_asset_ids": suspect_assets,
                     "prototype_updated": true

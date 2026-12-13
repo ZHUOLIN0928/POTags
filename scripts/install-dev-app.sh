@@ -71,9 +71,29 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# 3. 同步最新可执行文件（拷贝避免跨外置盘卸载失效，且耗时 <0.2s）
+# 3. 同步最新可执行文件与后端守护进程 potagsd（拷贝避免跨外置盘卸载失效，且耗时 <0.2s）
 cp -f "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/POTagsApp"
 chmod +x "$APP_BUNDLE/Contents/MacOS/POTagsApp"
+
+DAEMON_BIN="${POTAGS_DAEMON_BIN:-}"
+if [[ -z "$DAEMON_BIN" ]]; then
+  for cand in \
+    "$POTAGS_SHARED_DEV_DIR/cargo-target/release/potagsd" \
+    "$CODE_ROOT/backend/target/release/potagsd" \
+    "$POTAGS_SHARED_DEV_DIR/cargo-target/debug/potagsd" \
+    "$CODE_ROOT/backend/target/debug/potagsd"; do
+    if [[ -x "$cand" ]]; then
+      DAEMON_BIN="$cand"
+      break
+    fi
+  done
+fi
+if [[ -n "$DAEMON_BIN" && -x "$DAEMON_BIN" ]]; then
+  cp -f "$DAEMON_BIN" "$APP_BUNDLE/Contents/Resources/potagsd"
+  chmod +x "$APP_BUNDLE/Contents/Resources/potagsd"
+else
+  echo "[WARN] 未找到已编译的 potagsd（请运行 cargo build --release --manifest-path backend/Cargo.toml）" >&2
+fi
 
 # 4. 如有 .icns 与亮/暗色动态 Dock 图标资源则写入 Resources/
 if [[ -f "$ICON_PATH" ]]; then

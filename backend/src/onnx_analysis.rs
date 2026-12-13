@@ -24,9 +24,58 @@ pub(crate) fn runtime() -> Result<&'static ort::environment::Environment> {
     Ok(ONNX_RUNTIME.get().expect("ONNX Runtime 环境已初始化"))
 }
 
+fn resolve_in_dir(dir: &Path, filename: &str) -> PathBuf {
+    let direct = dir.join(filename);
+    if direct.is_file() {
+        return direct;
+    }
+    let nested = dir.join("models").join(filename);
+    if nested.is_file() {
+        return nested;
+    }
+    direct
+}
+
+pub(crate) fn resolved_model_dir() -> PathBuf {
+    let normalize = |base: PathBuf| -> PathBuf {
+        let nested = base.join("models");
+        if !base.join("siglip2").is_dir()
+            && !base.join("object_detection_yolox_2022nov.onnx").is_file()
+            && (nested.join("siglip2").is_dir() || nested.join("object_detection_yolox_2022nov.onnx").is_file())
+        {
+            nested
+        } else {
+            base
+        }
+    };
+    if let Some(dir) = crate::model_lifecycle::model_dir_override() {
+        return normalize(dir);
+    }
+    if let Some(dir) = std::env::var_os("POTAGS_MODEL_DIR").map(PathBuf::from) {
+        return normalize(dir);
+    }
+    if let Some(ext) = std::env::var_os("POTAGS_EXTENSIONS_DIR").map(PathBuf::from) {
+        return normalize(ext.join("models"));
+    }
+    let local = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/models");
+    if local.is_dir() {
+        return local;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|parent| parent.join("resources/models")))
+        .unwrap_or_else(|| PathBuf::from("resources/models"))
+}
+
 pub(crate) fn model_path(filename: &str) -> PathBuf {
+    if let Some(directory) = crate::model_lifecycle::model_dir_override() {
+        return resolve_in_dir(&directory, filename);
+    }
     if let Some(directory) = std::env::var_os("POTAGS_MODEL_DIR").map(PathBuf::from) {
-        return directory.join(filename);
+        return resolve_in_dir(&directory, filename);
+    }
+    if let Some(ext) = std::env::var_os("POTAGS_EXTENSIONS_DIR").map(PathBuf::from) {
+        return resolve_in_dir(&ext.join("models"), filename);
     }
     let local = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("resources/models")
@@ -39,6 +88,41 @@ pub(crate) fn model_path(filename: &str) -> PathBuf {
         .and_then(|path| path.parent().map(|parent| parent.join("resources/models")))
         .unwrap_or_else(|| PathBuf::from("resources/models"))
         .join(filename)
+}
+
+pub fn models_health_json() -> serde_json::Value {
+    let cfg = crate::model_lifecycle::runtime_performance_config();
+    let dir = resolved_model_dir();
+    let sig_installed = crate::siglip2::vision_installed() && crate::siglip2::text_installed();
+    serde_json::json!({
+        "model_dir": dir.to_string_lossy(),
+        "packs": {
+            "yolox": {
+                "installed": crate::onnx_yolox::yolo_installed(),
+                "enabled": cfg.enable_yolox,
+                "available": crate::onnx_yolox::yolo_available(),
+                "loaded": crate::onnx_yolox::is_loaded(),
+            },
+            "faces": {
+                "installed": crate::onnx_faces::faces_installed(),
+                "enabled": cfg.enable_faces,
+                "available": crate::onnx_faces::faces_available(),
+                "loaded": crate::onnx_faces::is_loaded(),
+            },
+            "siglip2": {
+                "installed": sig_installed,
+                "enabled": cfg.enable_siglip2,
+                "available": crate::siglip2::vision_available() && crate::siglip2::text_available(),
+                "loaded": crate::siglip2::is_loaded(),
+            },
+            "nsfw": {
+                "installed": crate::onnx_nsfw::nsfw_installed(),
+                "enabled": cfg.enable_nsfw,
+                "available": crate::onnx_nsfw::nsfw_available(),
+                "loaded": crate::onnx_nsfw::is_loaded(),
+            }
+        }
+    })
 }
 
 pub(crate) fn load_coreml_session(path: &Path, model_name: &str) -> Result<(Session, String)> {

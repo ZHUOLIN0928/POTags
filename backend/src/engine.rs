@@ -141,7 +141,8 @@ impl Engine {
             "engine_version": concat!("potagsd/", env!("CARGO_PKG_VERSION")),
             "contract_version": "1.0.0",
             "uptime_sec": self.started.elapsed().as_secs(),
-            "db_path": db_path.to_string_lossy()
+            "db_path": db_path.to_string_lossy(),
+            "models_status": crate::model_lifecycle::models_status_json()
         })
     }
 

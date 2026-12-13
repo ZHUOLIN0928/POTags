@@ -4,7 +4,8 @@ use rusqlite::{params, Connection};
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashMap},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
+    time::Instant,
 };
 
 pub const SIGLIP2_MODEL_NAME: &str = "siglip2_base_p16_224_int8";
@@ -12,11 +13,18 @@ pub const SIGLIP2_MODEL_NAME: &str = "siglip2_base_p16_224_int8";
 struct CachedLibraryVectors {
     fingerprint: (i64, String, i64),
     dim: usize,
+    last_used: Instant,
     asset_ids: Vec<String>,
     matrix: Vec<f32>,
 }
 
-static VECTOR_CACHE: OnceLock<Mutex<HashMap<String, CachedLibraryVectors>>> = OnceLock::new();
+static VECTOR_CACHE: OnceLock<Mutex<HashMap<String, Arc<CachedLibraryVectors>>>> = OnceLock::new();
+
+pub fn clear_vector_cache() {
+    if let Some(cache) = VECTOR_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
 
 pub fn encode_f32_blob(vec: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(vec.len() * 4);
@@ -119,8 +127,17 @@ fn db_cache_key(conn: &Connection, library_id: &str) -> Option<String> {
 
 fn current_fingerprint(conn: &Connection, library_id: &str) -> Result<(i64, String, i64)> {
     let (cnt, max_ts): (i64, String) = conn.query_row(
-        "SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM analysis_semantic_vectors WHERE model_name = ?1",
-        [SIGLIP2_MODEL_NAME],
+        "SELECT COUNT(*), COALESCE(MAX(v.updated_at), '')
+         FROM analysis_semantic_vectors v
+         WHERE v.model_name = ?1
+           AND v.library_id IN (
+               SELECT ?2
+               UNION ALL
+               SELECT l.library_id FROM libraries l
+               WHERE l.merge_state = 'merged_attached'
+                 AND EXISTS (SELECT 1 FROM libraries p WHERE p.library_id = ?2 AND p.is_primary = 1)
+           )",
+        params![SIGLIP2_MODEL_NAME, library_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let visible_cnt: i64 = conn.query_row(
@@ -139,7 +156,12 @@ fn current_fingerprint(conn: &Connection, library_id: &str) -> Result<(i64, Stri
     Ok((cnt, max_ts, visible_cnt))
 }
 
-fn load_library_matrix(conn: &Connection, library_id: &str, expected_dim: usize) -> Result<(Vec<String>, Vec<f32>)> {
+fn load_library_matrix(
+    conn: &Connection,
+    library_id: &str,
+    expected_dim: usize,
+    est_rows: usize,
+) -> Result<(Vec<String>, Vec<f32>)> {
     let mut stmt = conn.prepare_cached(
         "SELECT v.asset_id, v.vector_blob
          FROM analysis_semantic_vectors v
@@ -155,8 +177,8 @@ fn load_library_matrix(conn: &Connection, library_id: &str, expected_dim: usize)
                  AND EXISTS (SELECT 1 FROM libraries p WHERE p.library_id = ?2 AND p.is_primary = 1)
            )",
     )?;
-    let mut ids = Vec::new();
-    let mut matrix = Vec::new();
+    let mut ids = Vec::with_capacity(est_rows);
+    let mut matrix = Vec::with_capacity(est_rows.saturating_mul(expected_dim));
     let expected_bytes = expected_dim * 4;
     let mut rows = stmt.query(params![SIGLIP2_MODEL_NAME, library_id])?;
     while let Some(row) = rows.next()? {
@@ -172,6 +194,73 @@ fn load_library_matrix(conn: &Connection, library_id: &str, expected_dim: usize)
     Ok((ids, matrix))
 }
 
+fn get_or_load_cached(
+    conn: &Connection,
+    library_id: &str,
+    dim: usize,
+) -> Result<Option<Arc<CachedLibraryVectors>>> {
+    let Some(cache_key) = db_cache_key(conn, library_id) else {
+        return Ok(None);
+    };
+    let fp = current_fingerprint(conn, library_id)?;
+    let cache = VECTOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+        .filter(|c| c.fingerprint == fp && c.dim == dim)
+        .cloned()
+    {
+        return Ok(Some(hit));
+    }
+    let (asset_ids, matrix) = load_library_matrix(conn, library_id, dim, fp.0.max(0) as usize)?;
+    let entry = Arc::new(CachedLibraryVectors {
+        fingerprint: fp,
+        dim,
+        last_used: Instant::now(),
+        asset_ids,
+        matrix,
+    });
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 4 && !guard.contains_key(&cache_key) {
+        if let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, v)| v.last_used)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(cache_key, Arc::clone(&entry));
+    Ok(Some(entry))
+}
+
+/// 共享给个人原型等模块零拷贝无锁扫描进程内向量矩阵，避免重复读 SQLite BLOB 与堆分配。
+pub fn scan_library_vectors<F>(
+    conn: &Connection,
+    library_id: &str,
+    dim: usize,
+    mut visitor: F,
+) -> Result<()>
+where
+    F: FnMut(&str, &[f32]),
+{
+    if dim == 0 {
+        return Ok(());
+    }
+    if let Some(entry) = get_or_load_cached(conn, library_id, dim)? {
+        for (aid, vec) in entry.asset_ids.iter().zip(entry.matrix.chunks_exact(dim)) {
+            visitor(aid, vec);
+        }
+        return Ok(());
+    }
+    let (asset_ids, matrix) = load_library_matrix(conn, library_id, dim, 64)?;
+    for (aid, vec) in asset_ids.iter().zip(matrix.chunks_exact(dim)) {
+        visitor(aid, vec);
+    }
+    Ok(())
+}
+
 /// 进程内紧致矩阵向量检索（附带分布均值与标准差，供自适应噪声门控使用）。
 pub fn search_vectors_with_stats(
     conn: &Connection,
@@ -185,47 +274,19 @@ pub fn search_vectors_with_stats(
     }
     let dim = query_vec.len();
 
-    // 对持久化磁盘库启用内存紧致矩阵缓存；内存单测库直接扫描避免跨测试 key 冲突
-    if let Some(cache_key) = db_cache_key(conn, library_id) {
-        let fp = current_fingerprint(conn, library_id)?;
-        let cache = VECTOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let needs_reload = {
-            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .get(&cache_key)
-                .map(|c| c.fingerprint != fp || c.dim != dim)
-                .unwrap_or(true)
-        };
-        if needs_reload {
-            let (asset_ids, matrix) = load_library_matrix(conn, library_id, dim)?;
-            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len() >= 8 && !guard.contains_key(&cache_key) {
-                guard.clear();
-            }
-            guard.insert(
-                cache_key.clone(),
-                CachedLibraryVectors {
-                    fingerprint: fp,
-                    dim,
-                    asset_ids,
-                    matrix,
-                },
-            );
-        }
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&cache_key) {
-            return Ok(scan_contiguous_matrix(
-                &entry.asset_ids,
-                &entry.matrix,
-                dim,
-                query_vec,
-                min_score,
-                top_k,
-            ));
-        }
+    // 锁内仅克隆 Arc，实际 SIMD 扫描完全无锁并发执行
+    if let Some(entry) = get_or_load_cached(conn, library_id, dim)? {
+        return Ok(scan_contiguous_matrix(
+            &entry.asset_ids,
+            &entry.matrix,
+            dim,
+            query_vec,
+            min_score,
+            top_k,
+        ));
     }
 
-    let (asset_ids, matrix) = load_library_matrix(conn, library_id, dim)?;
+    let (asset_ids, matrix) = load_library_matrix(conn, library_id, dim, 64)?;
     Ok(scan_contiguous_matrix(
         &asset_ids,
         &matrix,

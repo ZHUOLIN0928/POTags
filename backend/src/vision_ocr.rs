@@ -102,7 +102,7 @@ fn analyze_image(path: &Path) -> Result<ImageAnalysis> {
     let (text, faces) = match run_text_and_faces_url(&url) {
         Ok(res) => res,
         Err(url_err) => {
-            // URL 方式在外置盘或特殊 EXIF 下失败时，以全新请求改走内存 NSData 兜底
+            // URL 方式在外置盘或特殊 EXIF 下失败时，以全新请求改走内存 NSData 兜底，且绝不丢弃人脸检测
             let bytes = std::fs::read(path)
                 .with_context(|| format!("读取图像失败 ({url_err:#}): {}", path.display()))?;
             run_text_and_faces_data(&bytes)
@@ -120,12 +120,59 @@ fn analyze_image(path: &Path) -> Result<ImageAnalysis> {
     })
 }
 
-fn build_ocr_request() -> Retained<VNRecognizeTextRequest> {
+/// 当 Accurate Vision 因系统内存/ANE 压力持续失败时，从本地 RGB 预览图提取 Fast OCR、URL/人脸与美学分作为降级兜底。
+pub fn analyze_preview_fallback(path: &Path, preview: &RgbImage) -> ImageAnalysis {
+    objc2::rc::autoreleasepool(|_| {
+        let path_string = NSString::from_str(&path.to_string_lossy());
+        let url = NSURL::fileURLWithPath(&path_string);
+        let text = recognize_rgb(preview).unwrap_or_default();
+        let faces = run_faces_only_url(&url);
+        let aesthetics = run_aesthetics_url(&url);
+        ImageAnalysis {
+            text,
+            faces,
+            aesthetics,
+        }
+    })
+}
+
+fn build_ocr_request(fast: bool) -> Retained<VNRecognizeTextRequest> {
     let request = VNRecognizeTextRequest::new();
-    request.setRecognitionLevel(objc2_vision::VNRequestTextRecognitionLevel::Accurate);
-    request.setAutomaticallyDetectsLanguage(true);
+    request.setRecognitionLevel(if fast {
+        objc2_vision::VNRequestTextRecognitionLevel::Fast
+    } else {
+        objc2_vision::VNRequestTextRecognitionLevel::Accurate
+    });
+    request.setAutomaticallyDetectsLanguage(!fast);
     request.setUsesLanguageCorrection(true);
     request
+}
+
+fn run_faces_only_url(url: &NSURL) -> Vec<DetectedFace> {
+    let options = NSDictionary::new();
+    let handler = unsafe {
+        VNImageRequestHandler::initWithURL_options(VNImageRequestHandler::alloc(), url, &options)
+    };
+    let face_request = unsafe { VNDetectFaceRectanglesRequest::new() };
+    let requests = NSArray::from_retained_slice(&[face_request.clone().into_super().into_super()]);
+    if handler.performRequests_error(&requests).is_ok() {
+        collect_faces(&face_request)
+    } else {
+        Vec::new()
+    }
+}
+
+fn run_faces_only_data(data: &NSData) -> Vec<DetectedFace> {
+    let options = NSDictionary::new();
+    let handler =
+        VNImageRequestHandler::initWithData_options(VNImageRequestHandler::alloc(), data, &options);
+    let face_request = unsafe { VNDetectFaceRectanglesRequest::new() };
+    let requests = NSArray::from_retained_slice(&[face_request.clone().into_super().into_super()]);
+    if handler.performRequests_error(&requests).is_ok() {
+        collect_faces(&face_request)
+    } else {
+        Vec::new()
+    }
 }
 
 fn collect_faces(face_request: &VNDetectFaceRectanglesRequest) -> Vec<DetectedFace> {
@@ -150,14 +197,14 @@ fn run_text_and_faces_url(url: &NSURL) -> Result<(Vec<RecognizedText>, Vec<Detec
     let handler = unsafe {
         VNImageRequestHandler::initWithURL_options(VNImageRequestHandler::alloc(), url, &options)
     };
-    let request = build_ocr_request();
+    let request = build_ocr_request(false);
     let face_request = unsafe { VNDetectFaceRectanglesRequest::new() };
     let requests = NSArray::from_retained_slice(&[
         request.clone().into_super().into_super(),
         face_request.clone().into_super().into_super(),
     ]);
     if let Err(batch_err) = handler.performRequests_error(&requests) {
-        let fresh_ocr = build_ocr_request();
+        let fresh_ocr = build_ocr_request(false);
         let ocr_only = NSArray::from_retained_slice(&[fresh_ocr.clone().into_super().into_super()]);
         let fresh_handler = unsafe {
             VNImageRequestHandler::initWithURL_options(VNImageRequestHandler::alloc(), url, &options)
@@ -165,7 +212,8 @@ fn run_text_and_faces_url(url: &NSURL) -> Result<(Vec<RecognizedText>, Vec<Detec
         fresh_handler
             .performRequests_error(&ocr_only)
             .map_err(|e| anyhow::anyhow!("batch={batch_err:?}; ocr_only={e:?}"))?;
-        return Ok((collect_text_results(&fresh_ocr), Vec::new()));
+        let faces = run_faces_only_url(url);
+        return Ok((collect_text_results(&fresh_ocr), faces));
     }
     Ok((collect_text_results(&request), collect_faces(&face_request)))
 }
@@ -178,14 +226,14 @@ fn run_text_and_faces_data(bytes: &[u8]) -> Result<(Vec<RecognizedText>, Vec<Det
         &data,
         &options,
     );
-    let request = build_ocr_request();
+    let request = build_ocr_request(false);
     let face_request = unsafe { VNDetectFaceRectanglesRequest::new() };
     let requests = NSArray::from_retained_slice(&[
         request.clone().into_super().into_super(),
         face_request.clone().into_super().into_super(),
     ]);
     if let Err(batch_err) = handler.performRequests_error(&requests) {
-        let fresh_ocr = build_ocr_request();
+        let fresh_ocr = build_ocr_request(false);
         let ocr_only = NSArray::from_retained_slice(&[fresh_ocr.clone().into_super().into_super()]);
         let fresh_handler = VNImageRequestHandler::initWithData_options(
             VNImageRequestHandler::alloc(),
@@ -195,7 +243,8 @@ fn run_text_and_faces_data(bytes: &[u8]) -> Result<(Vec<RecognizedText>, Vec<Det
         fresh_handler
             .performRequests_error(&ocr_only)
             .map_err(|e| anyhow::anyhow!("data_batch={batch_err:?}; data_ocr={e:?}"))?;
-        return Ok((collect_text_results(&fresh_ocr), Vec::new()));
+        let faces = run_faces_only_data(&data);
+        return Ok((collect_text_results(&fresh_ocr), faces));
     }
     Ok((collect_text_results(&request), collect_faces(&face_request)))
 }

@@ -149,6 +149,11 @@ public final class AppStore {
 
     public init() {
         self.rpcBackend = UnixSocketRPCBackend(socketPath: UnixSocketRPCBackend.defaultSocketPath)
+        self.modelDownloads.onPackDownloadCompleted = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handleModelConfigurationChanged()
+            }
+        }
     }
 
     func replaceRPCBackend(socketPath: String) {

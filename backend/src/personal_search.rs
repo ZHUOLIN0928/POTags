@@ -52,31 +52,6 @@ pub fn search_personal_feedback(
     if q.is_empty() {
         return Ok((Vec::new(), HashSet::new(), HashSet::new()));
     }
-    let terms: Vec<&str> = q.split_whitespace().collect();
-
-    let mut matched_concepts: Vec<(String, Vec<f32>, Option<Vec<f32>>, f32)> = Vec::new();
-    let mut cstmt = conn.prepare(
-        "SELECT tag, pos_centroid_blob, neg_centroid_blob, threshold
-         FROM analysis_personal_concepts
-         WHERE library_id = ?1 AND model_name = ?2 AND pos_centroid_blob IS NOT NULL",
-    )?;
-    let mut crows = cstmt.query(params![library_id, PROTOTYPE_MODEL])?;
-    while let Some(row) = crows.next()? {
-        let tag: String = row.get(0)?;
-        let tag_low = tag.to_lowercase();
-        let tag_len = tag_low.chars().count();
-        let q_len = q.chars().count();
-        let matches = tag_low == q
-            || (tag_len >= 2 && q.contains(&tag_low))
-            || (q_len >= 2 && tag_low.contains(&q))
-            || terms.iter().any(|t| t.chars().count() >= 2 && (tag_low == *t || tag_low.contains(t)));
-        if matches {
-            let pos = decode_vec(&row.get::<_, Vec<u8>>(1)?);
-            let neg = row.get::<_, Option<Vec<u8>>>(2)?.map(|b| decode_vec(&b));
-            let thr = row.get::<_, f64>(3)? as f32;
-            matched_concepts.push((tag, pos, neg, thr));
-        }
-    }
 
     let mut positive_ids = HashSet::new();
     let mut rejected_ids = HashSet::new();
@@ -89,15 +64,16 @@ pub fn search_personal_feedback(
            AND (a.origin_library_id = ?1 OR EXISTS (
                SELECT 1 FROM libraries l
                WHERE l.library_id = a.origin_library_id AND l.merge_state = 'merged_attached'
+                 AND EXISTS (SELECT 1 FROM libraries p WHERE p.library_id = ?1 AND p.is_primary = 1)
            ))",
     )?;
     let mut urows = ustmt.query([library_id])?;
+    let q_len = q.chars().count();
     while let Some(row) = urows.next()? {
         let aid: String = row.get(0)?;
         let tag_low = row.get::<_, String>(1)?.to_lowercase();
         let pol: i64 = row.get(2)?;
         let tag_len = tag_low.chars().count();
-        let q_len = q.chars().count();
         let matched = tag_low == q
             || (tag_len >= 2 && q.contains(&tag_low))
             || (q_len >= 2 && tag_low.contains(&q));
@@ -110,42 +86,71 @@ pub fn search_personal_feedback(
         }
     }
 
+    let ranked = search_personal_concepts_with_rejections(conn, library_id, query, &rejected_ids, top_k)?;
+    Ok((ranked, positive_ids, rejected_ids))
+}
+
+/// 个人原型纯视觉检索（复用已加载的显式否决集与进程内 SigLIP2 向量矩阵，避免重复读库和堆分配）。
+pub fn search_personal_concepts_with_rejections(
+    conn: &Connection,
+    library_id: &str,
+    query: &str,
+    rejected_ids: &HashSet<String>,
+    top_k: usize,
+) -> Result<Vec<(String, f32)>> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || top_k == 0 {
+        return Ok(Vec::new());
+    }
+    let terms: Vec<&str> = q.split_whitespace().collect();
+    let q_len = q.chars().count();
+
+    let mut matched_concepts: Vec<(String, Vec<f32>, Option<Vec<f32>>, f32)> = Vec::new();
+    let mut cstmt = conn.prepare(
+        "SELECT tag, pos_centroid_blob, neg_centroid_blob, threshold
+         FROM analysis_personal_concepts
+         WHERE library_id = ?1 AND model_name = ?2 AND pos_centroid_blob IS NOT NULL",
+    )?;
+    let mut crows = cstmt.query(params![library_id, PROTOTYPE_MODEL])?;
+    while let Some(row) = crows.next()? {
+        let tag: String = row.get(0)?;
+        let tag_low = tag.to_lowercase();
+        let tag_len = tag_low.chars().count();
+        let matches = tag_low == q
+            || (tag_len >= 2 && q.contains(&tag_low))
+            || (q_len >= 2 && tag_low.contains(&q))
+            || terms.iter().any(|t| t.chars().count() >= 2 && (tag_low == *t || tag_low.contains(t)));
+        if matches {
+            let pos = decode_vec(&row.get::<_, Vec<u8>>(1)?);
+            let neg = row.get::<_, Option<Vec<u8>>>(2)?.map(|b| decode_vec(&b));
+            let thr = row.get::<_, f64>(3)? as f32;
+            matched_concepts.push((tag, pos, neg, thr));
+        }
+    }
     if matched_concepts.is_empty() {
-        return Ok((Vec::new(), positive_ids, rejected_ids));
+        return Ok(Vec::new());
     }
 
-    let mut vstmt = conn.prepare(
-        "SELECT v.asset_id, v.vector_blob
-         FROM analysis_semantic_vectors v
-         JOIN logical_assets a ON a.asset_id = v.asset_id
-         WHERE v.model_name = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none'
-           AND (a.origin_library_id = ?2 OR EXISTS (
-                SELECT 1 FROM libraries l
-                WHERE l.library_id = a.origin_library_id AND l.merge_state = 'merged_attached'
-           ))",
-    )?;
+    let dim = matched_concepts[0].1.len();
     let mut best_scores: HashMap<String, f32> = HashMap::new();
-    let mut vrows = vstmt.query(params![PROTOTYPE_MODEL, library_id])?;
-    while let Some(row) = vrows.next()? {
-        let aid: String = row.get(0)?;
-        if rejected_ids.contains(&aid) {
-            continue;
+    crate::siglip2_vectors::scan_library_vectors(conn, library_id, dim, |aid, vec| {
+        if rejected_ids.contains(aid) {
+            return;
         }
-        let vec = decode_vec(&row.get::<_, Vec<u8>>(1)?);
         for (_, pos, neg, thr) in &matched_concepts {
-            let s = prototype_score(&vec, pos, neg.as_deref());
+            let s = prototype_score(vec, pos, neg.as_deref());
             if s >= *thr {
-                let entry = best_scores.entry(aid.clone()).or_insert(0.0);
+                let entry = best_scores.entry(aid.to_string()).or_insert(0.0);
                 if s > *entry {
                     *entry = s;
                 }
             }
         }
-    }
+    })?;
     let mut ranked: Vec<(String, f32)> = best_scores.into_iter().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     ranked.truncate(top_k);
-    Ok((ranked, positive_ids, rejected_ids))
+    Ok(ranked)
 }
 
 pub fn suggest_untagged_matches(
@@ -165,6 +170,7 @@ pub fn suggest_untagged_matches(
            AND (a.origin_library_id = ?2 OR EXISTS (
                 SELECT 1 FROM libraries l
                 WHERE l.library_id = a.origin_library_id AND l.merge_state = 'merged_attached'
+                  AND EXISTS (SELECT 1 FROM libraries p WHERE p.library_id = ?2 AND p.is_primary = 1)
            ))",
     )?;
     let mut scored: Vec<(String, String, f32)> = Vec::new();

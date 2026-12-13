@@ -43,7 +43,7 @@ impl Engine {
         let mut stmt = db.conn.prepare(
             "SELECT o.asset_id, o.face_ordinal, o.identity_id, o.embedding_blob, o.embedding_json,
                     o.bbox_json, a.primary_filename, r.abs_path, f.rel_path,
-                    COALESCE(i.user_labeled, 0), COALESCE(o.quality_score, 1.0)
+                    COALESCE(i.user_labeled, 0), COALESCE(o.quality_score, 1.0), COALESCE(i.sample_count, 1)
              FROM analysis_face_observations o
              JOIN analysis_face_identities i ON i.identity_id = o.identity_id
              JOIN logical_assets a ON a.asset_id = o.asset_id
@@ -89,6 +89,7 @@ impl Engine {
                 row.get::<_, Option<String>>(8)?,
                 row.get::<_, i64>(9)?,
                 row.get::<_, f32>(10)?,
+                row.get::<_, i64>(11)?,
             ))
         })?;
 
@@ -105,6 +106,7 @@ impl Engine {
                 rel,
                 user_labeled,
                 quality,
+                cluster_size,
             ) = row?;
             if user_labeled != 0 || quality < 0.22 {
                 continue;
@@ -120,7 +122,11 @@ impl Engine {
                 .iter()
                 .filter_map(|s| dot_normalized(s, &emb))
                 .fold(main_sim, f32::max);
-            let mut sim = 0.58 * main_sim + 0.42 * sub_max;
+            let mut sim = 0.65 * main_sim + 0.35 * sub_max;
+            // 阻止已形成的大簇低分脸频繁被跨簇拉取去确认，除非余弦足够高
+            if main_sim < min_sim - 0.05 || (cluster_size >= 5 && sim < 0.56) {
+                continue;
+            }
 
             // 已被移除/拒识的错误人物近邻直接过滤，不反复骚扰用户确认
             let max_neg = target_model
@@ -249,20 +255,30 @@ impl Engine {
                 let _ = crate::semantic_tags::rebuild_asset_tags_fts(&tx, &asset_id);
             }
             "reject" => {
-                let rej_blob = match obs_blob {
-                    Some(b) if !b.is_empty() => b,
-                    _ => decode_embedding_fallback(None, &obs_json)
-                        .map(|v| encode_vec_blob(&v))
-                        .unwrap_or_default(),
-                };
-                tx.execute(
-                    "INSERT OR REPLACE INTO analysis_face_rejections(
-                        asset_id, face_ordinal, rejected_identity_id, embedding_blob, created_at
-                     ) VALUES(?1, ?2, ?3, ?4, ?5)",
-                    params![asset_id, face_ordinal, person_id, rej_blob, now],
-                )?;
-                // 否决同样立即更新人物负样本权重与自适应边界！
-                recompute_identity_prototype(&tx, person_id, &now)?;
+                if old_identity == person_id {
+                    crate::faces_ops::batch_unassign_faces_detailed(
+                        &tx,
+                        lib_id,
+                        person_id,
+                        &[(asset_id.clone(), face_ordinal)],
+                        &now,
+                    )?;
+                } else {
+                    let rej_blob = match obs_blob {
+                        Some(b) if !b.is_empty() => b,
+                        _ => decode_embedding_fallback(None, &obs_json)
+                            .map(|v| encode_vec_blob(&v))
+                            .unwrap_or_default(),
+                    };
+                    tx.execute(
+                        "INSERT OR REPLACE INTO analysis_face_rejections(
+                            asset_id, face_ordinal, rejected_identity_id, embedding_blob, created_at
+                         ) VALUES(?1, ?2, ?3, ?4, ?5)",
+                        params![asset_id, face_ordinal, person_id, rej_blob, now],
+                    )?;
+                    // 否决同样立即更新人物负样本权重与自适应边界！
+                    recompute_identity_prototype(&tx, person_id, &now)?;
+                }
             }
             _ => return Err(anyhow!("INVALID_PARAMS")),
         }

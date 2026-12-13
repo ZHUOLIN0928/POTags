@@ -21,105 +21,116 @@ pub(crate) fn recompute_duplicate_groups(
     fp: &MediaFingerprint,
     now: &str,
 ) -> Result<()> {
-    let peers = load_library_fingerprints(tx, library_id)?;
+    let hash_index = load_hash_index(tx, library_id)?;
     let my_b3 = load_primary_blake3(tx, asset_id)?;
-    let my_vec = load_semantic_vec(tx, asset_id)?;
+    let exact_b3_ids: std::collections::HashSet<String> = match my_b3.as_deref() {
+        Some(hash) => find_exact_blake3_matches(tx, library_id, asset_id, hash)?,
+        None => std::collections::HashSet::new(),
+    };
     let my_hash_informative = is_informative_hash(fp.phash_u64) && is_informative_hash(fp.dhash_u64);
+
+    // Phase 1：全内存零分配位距离 + 索引哈希初筛（O(N) 整型位异或，无任何向量解码或子查询）
+    struct MatchCand {
+        asset_id: String,
+        p_dist: u32,
+        d_dist: u32,
+        is_exact_b3: bool,
+        both_informative: bool,
+        dup_group_id: Option<String>,
+    }
+    let mut cands = Vec::new();
+    for entry in &hash_index {
+        if entry.asset_id == asset_id {
+            continue;
+        }
+        let is_exact_b3 = exact_b3_ids.contains(&entry.asset_id);
+        let p_dist = (fp.phash_u64 ^ entry.phash_u64).count_ones();
+        let d_dist = (fp.dhash_u64 ^ entry.dhash_u64).count_ones();
+        let both_informative = my_hash_informative
+            && is_informative_hash(entry.phash_u64)
+            && is_informative_hash(entry.dhash_u64);
+        let hash_match = both_informative && p_dist <= PHASH_NEAR_MAX_DIST && d_dist <= DHASH_NEAR_MAX_DIST;
+        if is_exact_b3 || hash_match {
+            cands.push(MatchCand {
+                asset_id: entry.asset_id.clone(),
+                p_dist,
+                d_dist,
+                is_exact_b3,
+                both_informative,
+                dup_group_id: entry.dup_group_id.clone(),
+            });
+        }
+    }
+
+    if cands.is_empty() {
+        return persist_singleton_dup_state(tx, asset_id, fp, now);
+    }
+
+    // Phase 2：仅对命中的极少数候选（以及同组现有成员）按需解码语义向量与质量排序字段
+    let need_semantic = cands.iter().any(|c| !c.is_exact_b3);
+    let my_vec = if need_semantic { load_semantic_vec(tx, asset_id)? } else { None };
+    let mut detail_ids: std::collections::HashSet<String> = cands.iter().map(|c| c.asset_id.clone()).collect();
+    detail_ids.insert(asset_id.to_string());
+    let peers = load_peer_details(tx, &detail_ids, my_vec.is_some())?;
+
     let mut matched_ids = vec![asset_id.to_string()];
     let mut best_kind = "near";
     let mut best_sim: f32 = 0.0;
     let mut existing_group: Option<String> = None;
 
-    for peer in &peers {
-        if peer.asset_id == asset_id {
-            continue;
-        }
-        let p_dist = (fp.phash_u64 ^ peer.phash_u64).count_ones();
-        let d_dist = (fp.dhash_u64 ^ peer.dhash_u64).count_ones();
-        let exact_b3 = my_b3.is_some() && my_b3 == peer.blake3;
-        let both_informative =
-            my_hash_informative && is_informative_hash(peer.phash_u64) && is_informative_hash(peer.dhash_u64);
-        let semantic_ok = match (&my_vec, &peer.semantic_vec) {
-            (Some(a), Some(b)) => crate::siglip2::dot_product(a, b) >= SEMANTIC_NEAR_MIN_COSINE,
-            _ => true,
+    for c in &cands {
+        let semantic_ok = if !c.is_exact_b3 {
+            match (&my_vec, peers.get(&c.asset_id).and_then(|p| p.semantic_vec.as_ref())) {
+                (Some(a), Some(b)) => crate::siglip2::dot_product(a, b) >= SEMANTIC_NEAR_MIN_COSINE,
+                _ => true,
+            }
+        } else {
+            true
         };
-        let is_exact = exact_b3
-            || (both_informative
-                && p_dist <= EXACT_HASH_MAX_DIST
-                && d_dist <= EXACT_HASH_MAX_DIST
+        let is_exact = c.is_exact_b3
+            || (c.both_informative
+                && c.p_dist <= EXACT_HASH_MAX_DIST
+                && c.d_dist <= EXACT_HASH_MAX_DIST
                 && semantic_ok);
-        let is_near = both_informative
-            && p_dist <= PHASH_NEAR_MAX_DIST
-            && d_dist <= DHASH_NEAR_MAX_DIST
-            && semantic_ok;
+        let is_near = c.both_informative && semantic_ok;
         if is_exact || is_near {
             if is_exact {
                 best_kind = "exact";
             }
-            let sim = 1.0 - ((p_dist + d_dist) as f32 / 128.0);
+            let sim = 1.0 - ((c.p_dist + c.d_dist) as f32 / 128.0);
             if sim > best_sim {
                 best_sim = sim;
             }
-            if existing_group.is_none() && peer.dup_group_id.is_some() {
-                existing_group = peer.dup_group_id.clone();
+            if existing_group.is_none() && c.dup_group_id.is_some() {
+                existing_group = c.dup_group_id.clone();
             }
-            matched_ids.push(peer.asset_id.clone());
+            matched_ids.push(c.asset_id.clone());
         }
     }
 
     if matched_ids.len() == 1 {
-        let primary_copies: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM file_instances
-                 WHERE asset_id = ?1 AND role = 'primary' AND hash_state != 'missing'",
-                [asset_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(1);
-        if primary_copies >= 2 {
-            let group_id = format!("exact-{}", &blake3::hash(asset_id.as_bytes()).to_hex()[..8]);
-            tx.execute(
-                "UPDATE analysis_media_fingerprints SET dup_group_id = ?1, dup_kind = 'exact', updated_at = ?2
-                 WHERE asset_id = ?3",
-                params![group_id, now, asset_id],
-            )?;
-            write_phash_signal(
-                tx,
-                asset_id,
-                fp.phash_u64,
-                fp.dhash_u64,
-                true,
-                Some(&group_id),
-                Some("exact"),
-                1.0,
-                primary_copies as usize,
-                true,
-                now,
-            )?;
-            return Ok(());
-        }
-        write_phash_signal(
-            tx,
-            asset_id,
-            fp.phash_u64,
-            fp.dhash_u64,
-            false,
-            None,
-            None,
-            1.0,
-            1,
-            false,
-            now,
-        )?;
-        return Ok(());
+        return persist_singleton_dup_state(tx, asset_id, fp, now);
     }
 
     let group_id = existing_group.unwrap_or_else(|| {
         format!("dup-{}", &blake3::hash(asset_id.as_bytes()).to_hex()[..8])
     });
 
+    // 若既存分组还包含其他未直连成员，一并补查详情保持组内统一择优
+    let mut missing_group_ids = std::collections::HashSet::new();
+    for entry in &hash_index {
+        if entry.dup_group_id.as_deref() == Some(group_id.as_str()) && !peers.contains_key(&entry.asset_id) {
+            missing_group_ids.insert(entry.asset_id.clone());
+        }
+    }
+    let extra_peers = if missing_group_ids.is_empty() {
+        HashMap::new()
+    } else {
+        load_peer_details(tx, &missing_group_ids, false)?
+    };
+
     let mut group_members: HashMap<String, PeerRow> = HashMap::new();
-    for peer in peers {
+    for (_, peer) in peers.into_iter().chain(extra_peers.into_iter()) {
         if matched_ids.contains(&peer.asset_id) || peer.dup_group_id.as_deref() == Some(&group_id) {
             group_members.insert(peer.asset_id.clone(), peer);
         }
@@ -158,6 +169,56 @@ pub(crate) fn recompute_duplicate_groups(
         )?;
     }
     Ok(())
+}
+
+fn persist_singleton_dup_state(
+    tx: &Transaction<'_>,
+    asset_id: &str,
+    fp: &MediaFingerprint,
+    now: &str,
+) -> Result<()> {
+    let primary_copies: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM file_instances
+             WHERE asset_id = ?1 AND role = 'primary' AND hash_state != 'missing'",
+            [asset_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+    if primary_copies >= 2 {
+        let group_id = format!("exact-{}", &blake3::hash(asset_id.as_bytes()).to_hex()[..8]);
+        tx.execute(
+            "UPDATE analysis_media_fingerprints SET dup_group_id = ?1, dup_kind = 'exact', updated_at = ?2
+             WHERE asset_id = ?3",
+            params![group_id, now, asset_id],
+        )?;
+        return write_phash_signal(
+            tx,
+            asset_id,
+            fp.phash_u64,
+            fp.dhash_u64,
+            true,
+            Some(&group_id),
+            Some("exact"),
+            1.0,
+            primary_copies as usize,
+            true,
+            now,
+        );
+    }
+    write_phash_signal(
+        tx,
+        asset_id,
+        fp.phash_u64,
+        fp.dhash_u64,
+        false,
+        None,
+        None,
+        1.0,
+        1,
+        false,
+        now,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -215,6 +276,13 @@ fn write_phash_signal(
     Ok(())
 }
 
+struct HashIndexEntry {
+    asset_id: String,
+    phash_u64: u64,
+    dhash_u64: u64,
+    dup_group_id: Option<String>,
+}
+
 struct PeerRow {
     asset_id: String,
     phash_u64: u64,
@@ -222,7 +290,6 @@ struct PeerRow {
     sharpness_score: f32,
     aesthetic_score: f32,
     pixels: u64,
-    blake3: Option<String>,
     dup_group_id: Option<String>,
     dup_kind: Option<String>,
     semantic_vec: Option<Vec<f32>>,
@@ -237,38 +304,85 @@ impl PeerRow {
     }
 }
 
-fn load_library_fingerprints(tx: &Transaction<'_>, library_id: &str) -> Result<Vec<PeerRow>> {
+fn load_hash_index(tx: &Transaction<'_>, library_id: &str) -> Result<Vec<HashIndexEntry>> {
     let mut stmt = tx.prepare(
-        "SELECT fp.asset_id, fp.phash_u64, fp.dhash_u64, fp.sharpness_score,
-                COALESCE(fp.aesthetic_score, 0.0),
-                COALESCE(a.width, 0) * COALESCE(a.height, 0),
-                (SELECT fi.blake3_hash FROM file_instances fi
-                 WHERE fi.asset_id = fp.asset_id AND fi.role = 'primary' LIMIT 1),
-                fp.dup_group_id, fp.dup_kind,
-                (SELECT v.vector_blob FROM analysis_semantic_vectors v
-                 WHERE v.asset_id = fp.asset_id AND v.model_name = ?2 LIMIT 1)
+        "SELECT fp.asset_id, fp.phash_u64, fp.dhash_u64, fp.dup_group_id
          FROM analysis_media_fingerprints fp
          JOIN logical_assets a ON a.asset_id = fp.asset_id
          WHERE fp.library_id = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none'",
     )?;
     let rows = stmt
-        .query_map(params![library_id, crate::siglip2::SIGLIP2_MODEL_NAME], |r| {
-            let blob: Option<Vec<u8>> = r.get(9)?;
-            Ok(PeerRow {
+        .query_map([library_id], |r| {
+            Ok(HashIndexEntry {
                 asset_id: r.get(0)?,
                 phash_u64: r.get::<_, i64>(1)? as u64,
                 dhash_u64: r.get::<_, i64>(2)? as u64,
-                sharpness_score: r.get::<_, f64>(3)? as f32,
-                aesthetic_score: r.get::<_, f64>(4)? as f32,
-                pixels: r.get::<_, i64>(5)?.max(0) as u64,
-                blake3: r.get(6)?,
-                dup_group_id: r.get(7)?,
-                dup_kind: r.get(8)?,
-                semantic_vec: blob.map(|b| crate::siglip2::decode_f32_blob(&b)),
+                dup_group_id: r.get(3)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+fn find_exact_blake3_matches(
+    tx: &Transaction<'_>,
+    library_id: &str,
+    asset_id: &str,
+    blake3_hash: &str,
+) -> Result<std::collections::HashSet<String>> {
+    let mut stmt = tx.prepare(
+        "SELECT DISTINCT fi.asset_id
+         FROM file_instances fi
+         JOIN analysis_media_fingerprints fp ON fp.asset_id = fi.asset_id
+         JOIN logical_assets a ON a.asset_id = fi.asset_id
+         WHERE fi.blake3_hash = ?1 AND fi.role = 'primary' AND fi.asset_id != ?2
+           AND fp.library_id = ?3 AND a.is_deleted = 0 AND a.vault_state = 'none'",
+    )?;
+    let set = stmt
+        .query_map(params![blake3_hash, asset_id, library_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    Ok(set)
+}
+
+fn load_peer_details(
+    tx: &Transaction<'_>,
+    ids: &std::collections::HashSet<String>,
+    include_semantic: bool,
+) -> Result<HashMap<String, PeerRow>> {
+    let mut map = HashMap::with_capacity(ids.len());
+    let mut stmt = tx.prepare(
+        "SELECT fp.asset_id, fp.phash_u64, fp.dhash_u64, fp.sharpness_score,
+                COALESCE(fp.aesthetic_score, 0.0),
+                COALESCE(a.width, 0) * COALESCE(a.height, 0),
+                fp.dup_group_id, fp.dup_kind
+         FROM analysis_media_fingerprints fp
+         JOIN logical_assets a ON a.asset_id = fp.asset_id
+         WHERE fp.asset_id = ?1 LIMIT 1",
+    )?;
+    for id in ids {
+        if let Some(mut peer) = stmt
+            .query_row([id], |r| {
+                Ok(PeerRow {
+                    asset_id: r.get(0)?,
+                    phash_u64: r.get::<_, i64>(1)? as u64,
+                    dhash_u64: r.get::<_, i64>(2)? as u64,
+                    sharpness_score: r.get::<_, f64>(3)? as f32,
+                    aesthetic_score: r.get::<_, f64>(4)? as f32,
+                    pixels: r.get::<_, i64>(5)?.max(0) as u64,
+                    dup_group_id: r.get(6)?,
+                    dup_kind: r.get(7)?,
+                    semantic_vec: None,
+                })
+            })
+            .optional()?
+        {
+            if include_semantic {
+                peer.semantic_vec = load_semantic_vec(tx, &peer.asset_id)?;
+            }
+            map.insert(id.clone(), peer);
+        }
+    }
+    Ok(map)
 }
 
 fn load_semantic_vec(tx: &Transaction<'_>, asset_id: &str) -> Result<Option<Vec<f32>>> {

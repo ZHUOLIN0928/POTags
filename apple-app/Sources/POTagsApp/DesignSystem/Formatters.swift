@@ -86,7 +86,22 @@ public enum POTagsFormatters {
         if let custom = ProcessInfo.processInfo.environment["POTAGS_EXTENSIONS_DIR"], !custom.isEmpty {
             return custom
         }
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let fm = FileManager.default
+        let externalCandidates = [
+            "/Volumes/ZHUOLIN/AppData/POTags/Extensions",
+            "/Volumes/ZHUOLIN/Project/POTags/POTags-v2/code/.dev/models"
+        ]
+        for candidate in externalCandidates {
+            let siglip = "\(candidate)/siglip2/vision_model_int8.onnx"
+            let yolox = "\(candidate)/object_detection_yolox_2022nov.onnx"
+            if fm.fileExists(atPath: siglip) || fm.fileExists(atPath: yolox) {
+                return candidate
+            }
+        }
+        if fm.fileExists(atPath: "/Volumes/ZHUOLIN") {
+            return "/Volumes/ZHUOLIN/AppData/POTags/Extensions"
+        }
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         return appSupport?.appendingPathComponent("POTags/Extensions").path ?? NSHomeDirectory()
     }
 

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use std::{
+    path::PathBuf,
     sync::{Mutex, OnceLock, RwLock},
     time::{Duration, Instant},
 };
@@ -18,6 +19,14 @@ pub struct RuntimePerformanceConfig {
     pub idle_require_ac_power: bool,
     pub idle_max_cpu_pct: f64,
     pub model_ttl_secs: u64,
+    pub enable_yolox: bool,
+    pub enable_faces: bool,
+    pub enable_siglip2: bool,
+    pub enable_nsfw: bool,
+}
+
+fn env_flag_default_true(key: &str) -> bool {
+    std::env::var(key).ok().as_deref() != Some("0")
 }
 
 impl RuntimePerformanceConfig {
@@ -56,11 +65,32 @@ impl RuntimePerformanceConfig {
             idle_require_ac_power,
             idle_max_cpu_pct,
             model_ttl_secs,
+            enable_yolox: env_flag_default_true("POTAGS_ENABLE_YOLOX"),
+            enable_faces: env_flag_default_true("POTAGS_ENABLE_FACES"),
+            enable_siglip2: env_flag_default_true("POTAGS_ENABLE_SIGLIP2"),
+            enable_nsfw: env_flag_default_true("POTAGS_ENABLE_NSFW"),
         }
     }
 }
 
 static RUNTIME_PERF: OnceLock<RwLock<RuntimePerformanceConfig>> = OnceLock::new();
+static MODEL_DIR_OVERRIDE: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+
+pub fn model_dir_override() -> Option<PathBuf> {
+    MODEL_DIR_OVERRIDE
+        .get_or_init(|| RwLock::new(None))
+        .read()
+        .unwrap()
+        .clone()
+}
+
+pub fn set_model_dir_override(dir: Option<PathBuf>) -> bool {
+    let lock = MODEL_DIR_OVERRIDE.get_or_init(|| RwLock::new(None));
+    let mut guard = lock.write().unwrap();
+    let changed = *guard != dir;
+    *guard = dir;
+    changed
+}
 
 pub fn runtime_performance_config() -> RuntimePerformanceConfig {
     *RUNTIME_PERF
@@ -79,6 +109,10 @@ pub fn update_runtime_performance_config(cfg: RuntimePerformanceConfig) {
         idle_require_ac_power: cfg.idle_require_ac_power,
         idle_max_cpu_pct: cfg.idle_max_cpu_pct.clamp(15.0, 95.0),
         model_ttl_secs: cfg.model_ttl_secs,
+        enable_yolox: cfg.enable_yolox,
+        enable_faces: cfg.enable_faces,
+        enable_siglip2: cfg.enable_siglip2,
+        enable_nsfw: cfg.enable_nsfw,
     };
 }
 
@@ -420,6 +454,20 @@ pub fn force_unload_all_models() -> usize {
         unloaded += crate::siglip2::force_unload();
     }
     unloaded
+}
+
+pub fn models_status_json() -> serde_json::Value {
+    #[cfg(target_os = "macos")]
+    {
+        crate::onnx_analysis::models_health_json()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        serde_json::json!({
+            "model_dir": model_dir_override().map(|p| p.to_string_lossy().into_owned()),
+            "packs": {}
+        })
+    }
 }
 
 #[cfg(test)]

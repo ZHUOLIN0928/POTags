@@ -257,6 +257,14 @@ pub(crate) fn reconcile_jobs_with_db_truth(
         )
         .unwrap_or(0);
 
+    #[cfg(target_os = "macos")]
+    let (sem_installed, sem_enabled) = (
+        crate::siglip2::vision_installed(),
+        crate::model_lifecycle::runtime_performance_config().enable_siglip2,
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (sem_installed, sem_enabled) = (false, false);
+
     let fallback_active = if global_policy == "paused" { "paused" } else { "queued" };
     for job in jobs.iter_mut() {
         let kind = job["job_type"].as_str().unwrap_or("").to_string();
@@ -274,6 +282,16 @@ pub(crate) fn reconcile_jobs_with_db_truth(
             let cur_status = obj.get("status").and_then(Value::as_str).unwrap_or("");
             if cur_status == "completed" && done + failed < online_total {
                 obj.insert("status".into(), json!(fallback_active));
+            }
+            // 模型权重缺失或开关关闭时，绝不允许假报 running / queued
+            if kind == "semantic_embed" && (!sem_installed || !sem_enabled) && done + failed < online_total {
+                obj.insert("status".into(), json!("paused"));
+                let msg = if !sem_installed {
+                    "未检测到 SigLIP2 模型文件，请在设置中下载"
+                } else {
+                    "已关闭 SigLIP2 模型推理开关"
+                };
+                obj.insert("current_item_label".into(), json!(msg));
             }
         }
     }

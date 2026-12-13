@@ -163,6 +163,7 @@ impl Engine {
                 "overall_progress": progress,
                 "active_summary": format!("{prefix} · {}%", (progress * 100.0).round() as i64),
                 "checkpoints": checkpoints,
+                "models_status": crate::model_lifecycle::models_status_json(),
                 "resource_budget": {
                     "memory_footprint_mb": metrics.process_rss_mb,
                     "on_ac_power": metrics.on_ac_power != 0,
@@ -212,7 +213,8 @@ impl Engine {
     }
 
     pub fn set_performance_config(&self, p: Value) -> Result<Value> {
-        let mut cfg = crate::model_lifecycle::runtime_performance_config();
+        let prev = crate::model_lifecycle::runtime_performance_config();
+        let mut cfg = prev;
         if let Some(v) = p.get("max_memory_mb").and_then(Value::as_u64) {
             cfg.max_memory_mb = v;
         }
@@ -231,7 +233,80 @@ impl Engine {
         if let Some(v) = p.get("model_ttl_secs").and_then(Value::as_u64) {
             cfg.model_ttl_secs = v;
         }
+        if let Some(v) = p.get("enable_yolox").and_then(Value::as_bool) {
+            cfg.enable_yolox = v;
+        }
+        if let Some(v) = p.get("enable_faces").and_then(Value::as_bool) {
+            cfg.enable_faces = v;
+        }
+        if let Some(v) = p.get("enable_siglip2").and_then(Value::as_bool) {
+            cfg.enable_siglip2 = v;
+        }
+        if let Some(v) = p.get("enable_nsfw").and_then(Value::as_bool) {
+            cfg.enable_nsfw = v;
+        }
+        let mut dir_changed = false;
+        if let Some(dir_val) = p.get("model_dir").and_then(Value::as_str) {
+            let trimmed = dir_val.trim();
+            let next_dir = if trimmed.is_empty() {
+                None
+            } else {
+                Some(std::path::PathBuf::from(trimmed))
+            };
+            dir_changed = crate::model_lifecycle::set_model_dir_override(next_dir);
+        }
+        let toggles_changed = cfg.enable_yolox != prev.enable_yolox
+            || cfg.enable_faces != prev.enable_faces
+            || cfg.enable_siglip2 != prev.enable_siglip2
+            || cfg.enable_nsfw != prev.enable_nsfw;
         crate::model_lifecycle::update_runtime_performance_config(cfg);
+        if dir_changed || toggles_changed {
+            let _ = crate::model_lifecycle::force_unload_all_models();
+            let db = self.db.lock().unwrap();
+            let now = Database::now();
+            #[cfg(target_os = "macos")]
+            let sem_ready = crate::siglip2::vision_available();
+            #[cfg(not(target_os = "macos"))]
+            let sem_ready = false;
+            if sem_ready {
+                let _ = db.conn.execute(
+                    "UPDATE background_jobs SET status = 'queued', current_item_label = '模型已就绪 · 等待索引', updated_at = ?1
+                     WHERE job_type = 'semantic_embed' AND status = 'paused'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM analysis_library_policy p
+                           WHERE p.library_id = background_jobs.library_id AND p.policy = 'paused'
+                       )",
+                    [&now],
+                );
+                // 若初始化启动时无模型尚未建 semantic_embed 行，则为在线库补建语义任务以便自动回补向量
+                let _ = db.conn.execute(
+                    "INSERT INTO background_jobs(job_id, library_id, job_type, title, status, schedule_policy, total_items, processed_items, failed_items, created_at, updated_at)
+                     SELECT 'job-sem-' || substr(l.library_id, 1, 8), l.library_id, 'semantic_embed', 'SigLIP2 开放语义向量',
+                            CASE WHEN COALESCE(p.policy, 'idle_only') = 'paused' THEN 'paused' ELSE 'queued' END,
+                            CASE WHEN COALESCE(p.policy, 'idle_only') = 'immediate' THEN 'immediate' ELSE 'idle_only' END,
+                            (SELECT COUNT(DISTINCT a.asset_id) FROM logical_assets a WHERE a.origin_library_id = l.library_id AND a.is_deleted = 0 AND a.vault_state = 'none'),
+                            0, 0, ?1, ?1
+                     FROM libraries l
+                     LEFT JOIN analysis_library_policy p ON p.library_id = l.library_id
+                     WHERE l.merge_state = 'active'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM background_jobs j WHERE j.library_id = l.library_id AND j.job_type = 'semantic_embed'
+                       )",
+                    [&now],
+                );
+            } else {
+                let msg = if !cfg.enable_siglip2 {
+                    "已关闭 SigLIP2 模型推理开关"
+                } else {
+                    "未检测到 SigLIP2 模型文件，请在设置中下载"
+                };
+                let _ = db.conn.execute(
+                    "UPDATE background_jobs SET status = 'paused', current_item_label = ?1, updated_at = ?2
+                     WHERE job_type = 'semantic_embed' AND status IN ('queued', 'running')",
+                    params![msg, now],
+                );
+            }
+        }
         let applied = crate::model_lifecycle::runtime_performance_config();
         Ok(json!({
             "max_memory_mb": applied.max_memory_mb,
@@ -239,7 +314,12 @@ impl Engine {
             "idle_threshold_secs": applied.idle_threshold_secs,
             "idle_require_ac_power": applied.idle_require_ac_power,
             "idle_max_cpu_pct": applied.idle_max_cpu_pct,
-            "model_ttl_secs": applied.model_ttl_secs
+            "model_ttl_secs": applied.model_ttl_secs,
+            "enable_yolox": applied.enable_yolox,
+            "enable_faces": applied.enable_faces,
+            "enable_siglip2": applied.enable_siglip2,
+            "enable_nsfw": applied.enable_nsfw,
+            "models_status": crate::model_lifecycle::models_status_json()
         }))
     }
 

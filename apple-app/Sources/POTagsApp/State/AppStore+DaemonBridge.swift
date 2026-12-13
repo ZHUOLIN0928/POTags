@@ -149,7 +149,7 @@ public extension AppStore {
         _ = try? await rpcBackend.jobsSetPolicy(JobsSetPolicyParams(libraryId: libId, policy: policy))
     }
 
-    /// 将用户自定义的内存上限、并发度与闲时判定规则实时同步至 `potagsd`
+    /// 将用户自定义的内存上限、并发度、闲时规则、模型目录与分包启用开关实时同步至 `potagsd`
     func syncPerformanceConfigToDaemon() async {
         guard rpcConnected else { return }
         let perf = performancePrefs
@@ -159,9 +159,17 @@ public extension AppStore {
             idleThresholdSecs: Double(perf.idleThresholdSeconds),
             idleRequireAcPower: perf.idleRequireACPower,
             idleMaxCpuPct: Double(perf.idleMaxCPUPercent),
-            modelTtlSecs: perf.modelUnloadTTLSeconds
+            modelTtlSecs: perf.modelUnloadTTLSeconds,
+            modelDir: resolveDaemonModelDir(),
+            enableYolox: perf.enableYOLOXPack,
+            enableFaces: perf.enableFacesONNXPack,
+            enableSiglip2: perf.enableSigLIP2Pack,
+            enableNsfw: perf.enableNSFWPack
         )
-        _ = try? await rpcBackend.jobsSetPerformance(params)
+        if let applied = try? await rpcBackend.jobsSetPerformance(params),
+           let modelsStatus = applied.modelsStatus {
+            daemonBridge.daemonModelsStatus = modelsStatus
+        }
     }
 
     // MARK: - Standardized Absolute-Path Asset Mapping (Collision-Safe)

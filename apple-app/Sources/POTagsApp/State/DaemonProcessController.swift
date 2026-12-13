@@ -36,18 +36,19 @@ public final class DaemonProcessController {
         return proc.processIdentifier
     }
 
-    /// 定位可用的 `potagsd` 二进制（优先 Bundle 内置，其次外置盘 Release 产物，仅当 Release 不存在时回退 Debug）
+    /// 定位可用的 `potagsd` 二进制（优先 Bundle 内置，其次环境变量与开发工作区外置 Release/Debug 产物）
     public static func resolveDaemonBinaryPath() -> String? {
         let fm = FileManager.default
         if let bundled = Bundle.main.url(forResource: "potagsd", withExtension: nil)?.path,
            fm.isExecutableFile(atPath: bundled) {
             return bundled
         }
-        if fm.isExecutableFile(atPath: devReleaseBinaryPath) {
-            return devReleaseBinaryPath
-        }
-        if fm.isExecutableFile(atPath: devDebugBinaryPath) {
-            return devDebugBinaryPath
+        let externalDevRelease = "/Volumes/ZHUOLIN/Project/POTags/POTags-v2/code/.dev/cargo-target/release/potagsd"
+        let externalDevDebug = "/Volumes/ZHUOLIN/Project/POTags/POTags-v2/code/.dev/cargo-target/debug/potagsd"
+        for cand in [devReleaseBinaryPath, devDebugBinaryPath, externalDevRelease, externalDevDebug] {
+            if fm.isExecutableFile(atPath: cand) {
+                return cand
+            }
         }
         return nil
     }

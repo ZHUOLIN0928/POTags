@@ -1,0 +1,130 @@
+use crate::scheduler::upsert_signal;
+use anyhow::Result;
+use rusqlite::{params, OptionalExtension, Transaction};
+use serde_json::json;
+
+pub(crate) fn mark_cap_status(
+    tx: &Transaction<'_>,
+    asset_id: &str,
+    cap: (&str, &str),
+    status: &str,
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at)
+         VALUES(?1, ?2, ?3, ?4, ?5)",
+        params![asset_id, cap.0, cap.1, status, now],
+    )?;
+    Ok(())
+}
+
+/// 瞬态失败首次标记 retry_pending 以便下次自动重试，二次仍失败再落为 failed 避免死循环。
+pub(crate) fn mark_cap_transient_or_failed(
+    tx: &Transaction<'_>,
+    asset_id: &str,
+    cap: (&str, &str),
+    now: &str,
+) -> Result<bool> {
+    let prev: Option<String> = tx
+        .query_row(
+            "SELECT status FROM analysis_capability_state
+             WHERE asset_id = ?1 AND capability = ?2 AND model_version = ?3 LIMIT 1",
+            params![asset_id, cap.0, cap.1],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let next_status = if prev.as_deref() == Some("retry_pending") {
+        "failed"
+    } else {
+        "retry_pending"
+    };
+    mark_cap_status(tx, asset_id, cap, next_status, now)?;
+    Ok(next_status == "failed")
+}
+
+pub(crate) fn write_ocr(
+    tx: &Transaction<'_>,
+    asset_id: &str,
+    text: &[crate::vision_ocr::RecognizedText],
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM asset_signals WHERE asset_id = ?1 AND extractor_name = 'apple_vision' AND signal_type = 'ocr_text'",
+        [asset_id],
+    )?;
+    if !text.is_empty() {
+        let summary = text.iter().map(|i| i.text.as_str()).collect::<Vec<_>>().join(" ");
+        let conf = text.iter().map(|i| i.confidence).sum::<f32>() / text.len() as f32;
+        let lines: Vec<_> = text
+            .iter()
+            .map(|l| json!({"text": l.text, "confidence": l.confidence, "box": {"x": l.x, "y": l.y, "width": l.width, "height": l.height}}))
+            .collect();
+        let payload = json!({"extractor": "apple_vision", "revision": "system", "lines": lines});
+        upsert_signal(tx, &format!("signal-{asset_id}-ocr"), asset_id, "ocr_text", "apple_vision", "1", Some(conf), Some(&summary), &payload.to_string(), now)?;
+        tx.execute("UPDATE fts_asset_search SET ocr_text = ?1 WHERE asset_id = ?2", params![crate::text_index::tokenize(&summary), asset_id])?;
+    } else {
+        tx.execute("UPDATE fts_asset_search SET ocr_text = '' WHERE asset_id = ?1", [asset_id])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_faces(
+    tx: &Transaction<'_>,
+    library_id: &str,
+    asset_id: &str,
+    vision_faces: &[crate::vision_ocr::DetectedFace],
+    embeddings: Option<&[crate::onnx_analysis::FaceEmbedding]>,
+    now: &str,
+) -> Result<()> {
+    let (ext, count, conf, payload) = if let Some(embs) = embeddings {
+        let _ = tx.execute(
+            "DELETE FROM asset_signals WHERE asset_id = ?1 AND signal_type = 'face_summary' AND extractor_name = 'apple_vision'",
+            [asset_id],
+        );
+        let avg = if embs.is_empty() { 0.0 } else { embs.iter().map(|f| f.confidence).sum::<f32>() / embs.len() as f32 };
+        let ids = crate::faces::assign_face_identities_for_asset(tx, library_id, asset_id, embs, 0)?;
+        let items = embs.iter().zip(ids.iter()).enumerate().map(|(i, (f, id))| {
+            let name = tx.query_row("SELECT display_name FROM analysis_face_identities WHERE identity_id = ?1", [id], |r| r.get::<_, Option<String>>(0))?;
+            Ok(json!({
+                "ordinal": i, "confidence": f.confidence, "quality": (f.quality_score * 1000.0).round() / 1000.0,
+                "identity_id": id, "display_name": name,
+                "box": {"x": f.x, "y": f.y, "width": f.width, "height": f.height},
+                "embedding_model": "sface"
+            }))
+        }).collect::<Result<Vec<_>>>()?;
+        ("yunet_sface", embs.len(), avg, json!({"extractor": "yunet_sface", "embedding_model": "opencv_zoo_sface_2021dec", "faces": items}))
+    } else {
+        let avg = if vision_faces.is_empty() { 0.0 } else { vision_faces.iter().map(|f| f.confidence).sum::<f32>() / vision_faces.len() as f32 };
+        let items: Vec<_> = vision_faces.iter().map(|f| json!({"confidence": f.confidence, "box": {"x": f.x, "y": f.y, "width": f.width, "height": f.height}})).collect();
+        ("apple_vision", vision_faces.len(), avg, json!({"extractor": "apple_vision_face_rectangles", "faces": items}))
+    };
+    upsert_signal(tx, &format!("signal-{asset_id}-faces"), asset_id, "face_summary", ext, "1", Some(conf), Some(&format!("检测到 {count} 张人脸")), &payload.to_string(), now)
+}
+
+pub(crate) fn write_provenance(
+    tx: &Transaction<'_>,
+    asset_id: &str,
+    generator: Option<&'static str>,
+    c2pa: Option<&crate::provenance::C2paVerification>,
+    errors: &[String],
+    now: &str,
+) -> Result<()> {
+    let mut signed_ai = None;
+    if let Some(c2pa) = c2pa {
+        if c2pa.has_manifest {
+            let state = c2pa.validation_state.as_deref().unwrap_or("invalid");
+            upsert_signal(tx, &format!("signal-{asset_id}-c2pa"), asset_id, "c2pa_manifest", "c2pa-rs", "0.92", Some(1.0), Some(&format!("C2PA 验签状态: {state}")), &serde_json::to_string(c2pa)?, now)?;
+            tx.execute("UPDATE fts_asset_search SET ai_provenance_text = trim(coalesce(ai_provenance_text, '') || ' ' || ?1) WHERE asset_id = ?2", params![format!("C2PA {state}"), asset_id])?;
+            if matches!(state, "valid" | "trusted") {
+                tx.execute("UPDATE logical_assets SET ai_provenance_kind = 'c2pa_verified', updated_at = ?1 WHERE asset_id = ?2 AND ai_provenance_kind != 'ai_generated'", params![now, asset_id])?;
+            }
+        }
+        signed_ai = c2pa.digital_sources.iter().find_map(|s| crate::metadata::generator(s)).filter(|_| matches!(c2pa.validation_state.as_deref(), Some("valid" | "trusted")));
+    }
+    let label = generator.or(signed_ai);
+    if let Some(label) = label {
+        tx.execute("UPDATE logical_assets SET ai_provenance_kind = 'ai_generated', updated_at = ?1 WHERE asset_id = ?2", params![now, asset_id])?;
+        tx.execute("UPDATE fts_asset_search SET ai_provenance_text = trim(coalesce(ai_provenance_text, '') || ' ' || ?1) WHERE asset_id = ?2", params![crate::text_index::tokenize(label), asset_id])?;
+    }
+    upsert_signal(tx, &format!("analysis-{asset_id}"), asset_id, "ai_provenance", "potags-analysis-v2", "2", None, label, &json!({"generator": label, "errors": errors}).to_string(), now)
+}

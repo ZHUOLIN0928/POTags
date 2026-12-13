@@ -53,12 +53,21 @@ public extension AppStore {
         }
 
         daemonBridge.daemonJobs = daemonStatus.jobs
+        if let modelsStatus = daemonStatus.modelsStatus {
+            daemonBridge.daemonModelsStatus = modelsStatus
+        }
         let daemonByType = DaemonJobAggregator.aggregateByType(daemonStatus.jobs)
 
         var mergedJobs = base.jobs
 
         if let semJob = daemonByType["semantic_embed"] {
-            let isWaitingIdle = (semJob.status == .queued || semJob.status == .running)
+            let sigStatus = (daemonStatus.modelsStatus ?? daemonBridge.daemonModelsStatus)?.status(forKey: "siglip2")
+            let sigInstalled = sigStatus?.installed ?? modelDownloads.isReady(.siglip2)
+            let sigEnabled = sigStatus?.enabled ?? performancePrefs.enableSigLIP2Pack
+            let realStatus: JobStatus = (!sigInstalled || !sigEnabled) && semJob.processedItems < semJob.totalItems
+                ? .paused
+                : semJob.status
+            let isWaitingIdle = (realStatus == .queued || realStatus == .running)
                 && semJob.schedulePolicy == .idleOnly
                 && daemonStatus.globalPolicy != .immediate
             let failSuffix = semJob.failedItems > 0 ? "（\(semJob.failedItems) 项失败，可点重跑）" : ""
@@ -66,14 +75,20 @@ public extension AppStore {
                 if semJob.totalItems == 0 {
                     return "暂无在线媒体目录 · 请在设置中确认已链接目录"
                 }
-                if semJob.status == .completed && semJob.failedItems == 0 {
+                if !sigInstalled {
+                    return "未检测到 SigLIP2 模型文件，请在设置 → 扩展模型中下载"
+                }
+                if !sigEnabled {
+                    return "已关闭 SigLIP2 模型推理开关"
+                }
+                if realStatus == .completed && semJob.failedItems == 0 {
                     return "SigLIP2 开放语义与物体索引已就绪（\(semJob.processedItems)/\(semJob.totalItems)）"
                 }
-                if semJob.status == .failed {
+                if realStatus == .failed {
                     return "语义识别存在失败项（已成 \(semJob.processedItems)/\(semJob.totalItems)）\(failSuffix)"
                 }
-                if semJob.status == .paused {
-                    return "已暂停 · 点击继续或手动触发重新识别"
+                if realStatus == .paused {
+                    return !semJob.currentItemLabel.isEmpty ? semJob.currentItemLabel : "已暂停 · 点击继续或手动触发重新识别"
                 }
                 if isWaitingIdle {
                     return "闲时推进中（\(semJob.processedItems)/\(semJob.totalItems) · 切「全力」立即全速）\(failSuffix)"
@@ -84,7 +99,7 @@ public extension AppStore {
                 jobId: "job-semantic",
                 jobType: "semantic_embed",
                 title: "开放语义与物体识别 (SigLIP2)",
-                status: semJob.status,
+                status: realStatus,
                 schedulePolicy: semJob.schedulePolicy,
                 totalItems: semJob.totalItems,
                 processedItems: semJob.processedItems,
@@ -146,17 +161,21 @@ public extension AppStore {
         }
 
         let videoTotal = cachedAllAssets.filter { $0.mediaKind == .video }.count
-        if videoTotal > 0, let semOrOcr = daemonByType["semantic_embed"] ?? daemonByType["ocr_extract"] {
-            let ratio = Double(semOrOcr.processedItems) / Double(max(1, semOrOcr.totalItems))
-            let estimatedVideoDone = semOrOcr.status == .completed
+        if videoTotal > 0, let sourceJob = daemonByType["video_timeline"] ?? daemonByType["ocr_extract"] {
+            let effectiveSem = mergedJobs.first(where: { $0.jobType == "semantic_embed" })
+            let vStatus: JobStatus = sourceJob.jobType == "video_timeline"
+                ? sourceJob.status
+                : (effectiveSem?.status == .paused && sourceJob.status != .completed ? .paused : sourceJob.status)
+            let ratio = Double(sourceJob.processedItems) / Double(max(1, sourceJob.totalItems))
+            let estimatedVideoDone = vStatus == .completed
                 ? videoTotal
                 : min(videoTotal, Int((ratio * Double(videoTotal)).rounded(.down)))
-            let isWaitingIdle = (semOrOcr.status == .queued || semOrOcr.status == .running)
-                && semOrOcr.schedulePolicy == .idleOnly
+            let isWaitingIdle = (vStatus == .queued || vStatus == .running)
+                && sourceJob.schedulePolicy == .idleOnly
                 && daemonStatus.globalPolicy != .immediate
             let vLabel: String = {
-                if semOrOcr.status == .completed { return "已完成 \(videoTotal) 段视频抽帧、时间轴与语义索引" }
-                if semOrOcr.status == .paused { return "已暂停 · 恢复或切换「全力」后继续抽帧解析" }
+                if vStatus == .completed { return "已完成 \(videoTotal) 段视频抽帧、时间轴与语义索引" }
+                if vStatus == .paused { return "已暂停 · 等待语义模型就绪或手动继续" }
                 if isWaitingIdle {
                     return "闲时推进中（空闲 \(performancePrefs.idleThresholdSeconds) 秒自动继续 · 点右上「全力」立即解析）"
                 }
@@ -166,13 +185,13 @@ public extension AppStore {
                 jobId: "job-video-timeline",
                 jobType: "video_timeline",
                 title: "视频时间轴与语义解析",
-                status: semOrOcr.status,
-                schedulePolicy: semOrOcr.schedulePolicy,
+                status: vStatus,
+                schedulePolicy: sourceJob.schedulePolicy,
                 totalItems: videoTotal,
                 processedItems: estimatedVideoDone,
                 failedItems: 0,
                 currentItemLabel: vLabel,
-                updatedAt: semOrOcr.updatedAt
+                updatedAt: sourceJob.updatedAt
             )
             if let idx = mergedJobs.firstIndex(where: { $0.jobId == "job-video-timeline" }) {
                 let prev = mergedJobs[idx]

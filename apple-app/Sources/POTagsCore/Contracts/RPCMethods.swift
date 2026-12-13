@@ -99,19 +99,28 @@ public struct SystemPingResult: Codable, Sendable, Equatable {
     public let contractVersion: String
     public let uptimeSec: Int
     public let dbPath: String?
+    public let modelsStatus: DaemonModelsStatus?
 
     enum CodingKeys: String, CodingKey {
         case engineVersion = "engine_version"
         case contractVersion = "contract_version"
         case uptimeSec = "uptime_sec"
         case dbPath = "db_path"
+        case modelsStatus = "models_status"
     }
 
-    public init(engineVersion: String, contractVersion: String, uptimeSec: Int, dbPath: String? = nil) {
+    public init(
+        engineVersion: String,
+        contractVersion: String,
+        uptimeSec: Int,
+        dbPath: String? = nil,
+        modelsStatus: DaemonModelsStatus? = nil
+    ) {
         self.engineVersion = engineVersion
         self.contractVersion = contractVersion
         self.uptimeSec = uptimeSec
         self.dbPath = dbPath
+        self.modelsStatus = modelsStatus
     }
 }
 
@@ -634,6 +643,7 @@ public struct JobsStatusResult: Codable, Sendable, Equatable {
     public let overallProgress: Double
     public let activeSummary: String
     public let resourceBudget: ResourceBudget?
+    public let modelsStatus: DaemonModelsStatus?
     public let jobs: [BackgroundJob]
 
     enum CodingKeys: String, CodingKey {
@@ -641,6 +651,7 @@ public struct JobsStatusResult: Codable, Sendable, Equatable {
         case overallProgress = "overall_progress"
         case activeSummary = "active_summary"
         case resourceBudget = "resource_budget"
+        case modelsStatus = "models_status"
         case jobs
     }
 
@@ -649,12 +660,14 @@ public struct JobsStatusResult: Codable, Sendable, Equatable {
         overallProgress: Double,
         activeSummary: String,
         resourceBudget: ResourceBudget? = nil,
+        modelsStatus: DaemonModelsStatus? = nil,
         jobs: [BackgroundJob]
     ) {
         self.globalPolicy = globalPolicy
         self.overallProgress = overallProgress
         self.activeSummary = activeSummary
         self.resourceBudget = resourceBudget
+        self.modelsStatus = modelsStatus
         self.jobs = jobs
     }
 }

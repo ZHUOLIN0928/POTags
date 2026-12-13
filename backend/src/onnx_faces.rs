@@ -47,8 +47,16 @@ struct LetterboxInfo {
 
 static FACE_MODELS: ModelSlot<FaceModels> = ModelSlot::new();
 
-pub fn faces_available() -> bool {
+pub fn faces_installed() -> bool {
     model_path(YUNET_MODEL_FILE).is_file() && model_path(SFACE_MODEL_FILE).is_file()
+}
+
+pub fn faces_available() -> bool {
+    crate::model_lifecycle::runtime_performance_config().enable_faces && faces_installed()
+}
+
+pub fn is_loaded() -> bool {
+    FACE_MODELS.is_loaded()
 }
 
 pub fn unload_if_idle(ttl: Duration) -> bool {
@@ -61,7 +69,7 @@ pub fn force_unload() -> bool {
 
 pub fn detect_faces_and_embed(path: &Path, preview: &RgbImage) -> Result<Vec<FaceEmbedding>> {
     FACE_MODELS.with_model(load_face_models, |models| {
-        run_yunet_sface(models, path, preview, 0.78)
+        run_yunet_sface(models, path, preview, 0.72)
     })
 }
 
@@ -246,14 +254,19 @@ fn compute_face_quality(face: &DetectedYuNetFace, aligned: &RgbImage) -> f32 {
     let inter_ocular = ((re.0 - le.0).powi(2) + (re.1 - le.1).powi(2)).sqrt();
     let size_score = ((inter_ocular - 12.0) / 56.0).clamp(0.0, 1.0);
 
-    // 偏航角对称性估计：鼻尖在两眼水平投影中的居中程度（1.0 为正脸，越接近 0 越侧脸）
-    let eye_span = (re.0 - le.0).abs().max(1.0);
-    let nose_rel = ((nose.0 - le.0) / eye_span).clamp(-0.5, 1.5);
+    // 偏航角对称性估计：将鼻尖投影到两眼归一化轴向量上，旋转倾斜下仍保持对称度量
+    let (ux, uy) = if inter_ocular > 1.0 {
+        ((re.0 - le.0) / inter_ocular, (re.1 - le.1) / inter_ocular)
+    } else {
+        (1.0, 0.0)
+    };
+    let proj = (nose.0 - le.0) * ux + (nose.1 - le.1) * uy;
+    let nose_rel = (proj / inter_ocular.max(1.0)).clamp(-0.5, 1.5);
     let yaw_asym = (nose_rel - 0.5).abs();
     let yaw_score = (1.0 - (yaw_asym / 0.55)).clamp(0.0, 1.0);
 
-    // 嘴角与双眼滚转角一致性
-    let roll_rad = (re.1 - le.1).atan2((re.0 - le.0).abs().max(1.0)).abs();
+    // 嘴角与双眼滚转角一致性（保留水平方向符号，避免倒置/反序角被误判为 0 滚转）
+    let roll_rad = (re.1 - le.1).atan2(re.0 - le.0).abs();
     let roll_score = (1.0 - (roll_rad / 0.85)).clamp(0.0, 1.0);
     let mouth_w = ((rm.0 - lm.0).powi(2) + (rm.1 - lm.1).powi(2)).sqrt();
     let geom_score = (mouth_w / inter_ocular.max(1.0)).clamp(0.3, 1.5);
