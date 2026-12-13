@@ -1,0 +1,27 @@
+# 外置盘开发与临时产物
+.dev/
+.worktrees/
+.DS_Store
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# 模型权重与大体积媒体
+*.onnx
+*.mlpackage
+*.mlmodelc
+*.safetensors
+*.bin
+*.ply
+models/
+
+# Rust / Swift / Python / Node 构建产物
+target/
+.build/
+.swiftpm/
+DerivedData/
+__pycache__/
+.venv/
+*.pyc
+node_modules/
+dist/

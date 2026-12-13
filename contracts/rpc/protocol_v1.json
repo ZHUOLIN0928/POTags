@@ -1,0 +1,225 @@
+{
+  "contract_name": "potags-local-rpc",
+  "contract_version": "1.0.0",
+  "transport": {
+    "primary": "unix_domain_socket",
+    "fallback": "stdio_jsonl",
+    "encoding": "utf-8",
+    "framing": "newline_delimited_json_rpc_2_0"
+  },
+  "error_codes": {
+    "-32600": "INVALID_REQUEST",
+    "-32601": "METHOD_NOT_FOUND",
+    "-32602": "INVALID_PARAMS",
+    "-32001": "LIBRARY_NOT_FOUND",
+    "-32002": "ROOT_OFFLINE",
+    "-32003": "ASSET_NOT_FOUND",
+    "-32004": "VAULT_LOCKED",
+    "-32005": "CRYPTO_AUTH_FAILED",
+    "-32006": "MERGE_CONFLICT"
+  },
+  "methods": {
+    "system.ping": {
+      "description": "健康检查，返回引擎版本、契约版本与外置盘存储状态",
+      "params": {},
+      "result": {
+        "engine_version": "string",
+        "contract_version": "string",
+        "uptime_sec": "integer"
+      }
+    },
+    "library.create": {
+      "description": "创建新资源库并绑定首个或多个监听目录",
+      "params": {
+        "name": "string",
+        "db_dir": "string",
+        "initial_root_paths": ["string"]
+      },
+      "result": {
+        "library_id": "string",
+        "watch_root_ids": ["string"],
+        "initial_scan_job_id": "string"
+      }
+    },
+    "library.mount_root": {
+      "description": "为已有资源库新增一个本地或外置盘目录，自动触发秒级快速入库",
+      "params": {
+        "library_id": "string",
+        "abs_path": "string",
+        "display_name": "string?",
+        "auto_ingest_new": "boolean?"
+      },
+      "result": {
+        "root_id": "string",
+        "scan_job_id": "string"
+      }
+    },
+    "library.merge": {
+      "description": "可逆合并另一个资源库（保留 origin_library_id 以支持未来解除合并）",
+      "params": {
+        "target_library_id": "string",
+        "source_library_db_path": "string"
+      },
+      "result": {
+        "attached_library_id": "string",
+        "imported_assets": "integer",
+        "deduped_assets": "integer"
+      }
+    },
+    "library.unmerge": {
+      "description": "按 origin_library_id 无损解除此前合并的资源库",
+      "params": {
+        "target_library_id": "string",
+        "attached_library_id": "string",
+        "export_detached_db_path": "string?"
+      },
+      "result": {
+        "detached_assets": "integer",
+        "detached_albums": "integer"
+      }
+    },
+    "library.export_index": {
+      "description": "仅导出轻量资源库数据包（供跨设备迁移如 Mac -> Windows 重映射使用）",
+      "params": {
+        "library_id": "string",
+        "output_path": "string",
+        "include_thumbnails": "boolean"
+      },
+      "result": {
+        "output_path": "string",
+        "manifest_blake3": "string"
+      }
+    },
+    "library.import_remap": {
+      "description": "一键导入跨设备资源库数据包并自动与本地/外置盘原件重建映射，回报未链接新增文件清单",
+      "params": {
+        "package_path": "string",
+        "target_root_paths": ["string"],
+        "auto_link_untracked": "boolean"
+      },
+      "result": {
+        "library_id": "string",
+        "remapped_files": "integer",
+        "missing_files": "integer",
+        "untracked_discovered_paths": ["string"]
+      }
+    },
+    "assets.list": {
+      "description": "分页查询照片墙列表（支持离线浏览与按相簿/AI来源/在线状态过滤）",
+      "params": {
+        "library_id": "string",
+        "album_id": "string?",
+        "ai_provenance_kind": "string?",
+        "online_only": "boolean?",
+        "cursor": "string?",
+        "limit": "integer"
+      },
+      "result": {
+        "items": ["AssetSummary"],
+        "next_cursor": "string?",
+        "total_count": "integer"
+      }
+    },
+    "assets.detail": {
+      "description": "获取单张资产的完整物理文件实例与全部多维识别信号（EXIF/OCR/C2PA/AI/画质）",
+      "params": {
+        "asset_id": "string"
+      },
+      "result": {
+        "asset": "AssetSummary",
+        "files": ["FileInstance"],
+        "signals": ["AssetSignal"]
+      }
+    },
+    "assets.upsert_signal": {
+      "description": "写入单张资产的多维识别结果（供 Swift Apple Vision OCR / CoreML 引擎回写到 SQLite 与 FTS5）",
+      "params": {
+        "asset_id": "string",
+        "signal_type": "string",
+        "extractor_name": "string",
+        "extractor_version": "string",
+        "confidence": "number?",
+        "text_summary": "string?",
+        "payload_json": "object"
+      },
+      "result": {
+        "signal_id": "string"
+      }
+    },
+    "search.query": {
+      "description": "统一多维搜索（文件名 / OCR 文字 / 地点 / AI 来源 / 语义关键词）",
+      "params": {
+        "library_id": "string",
+        "query": "string",
+        "filters": {
+          "ai_provenance_kind": "string?",
+          "media_kind": "string?",
+          "has_ocr": "boolean?"
+        },
+        "limit": "integer"
+      },
+      "result": {
+        "items": ["AssetSummary"],
+        "total_matched": "integer"
+      }
+    },
+    "albums.list": {
+      "description": "获取左侧边栏相簿清单（智能分类相簿 + 用户相簿）",
+      "params": {
+        "library_id": "string"
+      },
+      "result": {
+        "smart_albums": ["AlbumSummary"],
+        "user_albums": ["AlbumSummary"]
+      }
+    },
+    "jobs.status": {
+      "description": "驱动左下角任务状态胶囊与弹出详情卡的实时任务快照",
+      "params": {
+        "library_id": "string"
+      },
+      "result": {
+        "global_policy": "paused | idle_only | auto | immediate",
+        "overall_progress": "number",
+        "active_summary": "string",
+        "jobs": ["BackgroundJob"]
+      }
+    },
+    "jobs.set_policy": {
+      "description": "用户在任务弹出小卡片中一键切换调度策略（暂停 / 空闲时 / 自动智能 / 立刻全力）",
+      "params": {
+        "library_id": "string",
+        "policy": "paused | idle_only | auto | immediate"
+      },
+      "result": {
+        "applied_policy": "string"
+      }
+    },
+    "export.create": {
+      "description": "执行 4 种导出模式之一（仅原片 / 写回元数据 / 原片+索引打包 / 云盘加密归档包）",
+      "params": {
+        "library_id": "string",
+        "asset_ids": ["string"],
+        "mode": "files_only | embed_metadata | bundle_with_index | encrypted_archive",
+        "target_path": "string",
+        "passphrase_ref": "string?"
+      },
+      "result": {
+        "job_id": "string",
+        "export_id": "string"
+      }
+    },
+    "export.restore_encrypted": {
+      "description": "输入密钥解密从云盘下载的加密归档包并完整恢复原片目录与索引映射",
+      "params": {
+        "archive_path": "string",
+        "restore_dir": "string",
+        "passphrase_ref": "string"
+      },
+      "result": {
+        "job_id": "string",
+        "restored_library_id": "string"
+      }
+    }
+  }
+}

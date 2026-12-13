@@ -1,0 +1,52 @@
+{
+  "fixture_version": "1.0.0",
+  "library_id": "lib-0001-main",
+  "smart_albums": [
+    {
+      "album_id": "smart-favorites",
+      "title": "个人收藏",
+      "album_kind": "smart_category",
+      "system_symbol": "heart",
+      "asset_count": 2
+    },
+    {
+      "album_id": "smart-ai-generated",
+      "title": "AI 生成作品",
+      "album_kind": "smart_category",
+      "system_symbol": "sparkles",
+      "asset_count": 1
+    },
+    {
+      "album_id": "smart-has-ocr",
+      "title": "含文字与票据",
+      "album_kind": "smart_category",
+      "system_symbol": "text.viewfinder",
+      "asset_count": 1
+    },
+    {
+      "album_id": "smart-offline",
+      "title": "离线外置盘原片",
+      "album_kind": "smart_category",
+      "system_symbol": "externaldrive.badge.minus",
+      "asset_count": 1
+    }
+  ],
+  "user_albums": [
+    {
+      "album_id": "album-2026-summer",
+      "origin_library_id": "lib-0001-main",
+      "title": "2026 盛夏海边",
+      "album_kind": "user_manual",
+      "system_symbol": "photo.stack",
+      "asset_count": 1
+    },
+    {
+      "album_id": "album-hangzhou-merged",
+      "origin_library_id": "lib-0002-external-hdd-archive",
+      "title": "西湖秋行（来自已合并库）",
+      "album_kind": "user_manual",
+      "system_symbol": "square.stack.3d.up",
+      "asset_count": 1
+    }
+  ]
+}

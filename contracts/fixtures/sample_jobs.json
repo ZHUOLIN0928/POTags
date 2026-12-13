@@ -1,0 +1,62 @@
+{
+  "fixture_version": "1.0.0",
+  "library_id": "lib-0001-main",
+  "global_policy": "idle_only",
+  "overall_progress": 0.68,
+  "active_summary": "闲时索引中 · 68%",
+  "resource_budget": {
+    "memory_footprint_mb": 142,
+    "external_cache_used_mb": 318,
+    "on_ac_power": true
+  },
+  "jobs": [
+    {
+      "job_id": "job-001",
+      "job_type": "quick_scan",
+      "title": "目录快速入库",
+      "status": "completed",
+      "schedule_policy": "immediate",
+      "total_items": 542,
+      "processed_items": 542,
+      "failed_items": 0,
+      "current_item_label": "已完成全部 542 项入库",
+      "updated_at": "2026-12-12T10:02:11Z"
+    },
+    {
+      "job_id": "job-002",
+      "job_type": "blake3_hash",
+      "title": "BLAKE3 唯一指纹校验",
+      "status": "running",
+      "schedule_policy": "idle_only",
+      "total_items": 542,
+      "processed_items": 374,
+      "failed_items": 0,
+      "current_item_label": "IMG_5102.HEIC",
+      "updated_at": "2026-12-12T10:05:40Z"
+    },
+    {
+      "job_id": "job-003",
+      "job_type": "ai_provenance",
+      "title": "C2PA 与 AI 生成来源识别",
+      "status": "running",
+      "schedule_policy": "idle_only",
+      "total_items": 542,
+      "processed_items": 360,
+      "failed_items": 0,
+      "current_item_label": "comfyui_cyber_library_0042.png",
+      "updated_at": "2026-12-12T10:05:42Z"
+    },
+    {
+      "job_id": "job-004",
+      "job_type": "ocr_extract",
+      "title": "Apple Vision 中英文识字",
+      "status": "queued",
+      "schedule_policy": "idle_only",
+      "total_items": 542,
+      "processed_items": 0,
+      "failed_items": 0,
+      "current_item_label": "等待前置指纹阶段让出资源",
+      "updated_at": "2026-12-12T10:05:42Z"
+    }
+  ]
+}

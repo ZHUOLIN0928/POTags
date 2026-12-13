@@ -1,0 +1,383 @@
+use crate::db::Database;
+use crate::engine::{uuid, Engine};
+use crate::models::{LibraryCreateParams, LibraryMountRootParams};
+use crate::scanner;
+use crate::text_index::tokenize;
+use anyhow::{anyhow, Result};
+use rusqlite::types::{Value as SqlValue, ValueRef};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, ToSql};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const INITIAL_SYNC_BUDGET: Duration = Duration::from_secs(2);
+const SCAN_COMMIT_BATCH_SIZE: usize = 200;
+
+pub(crate) type JsonMap = Map<String, Value>;
+
+impl Engine {
+    pub fn library_create(&self, p: LibraryCreateParams) -> Result<Value> {
+        let library_id = format!("lib-{}", uuid());
+        self.db.lock().unwrap().insert_library(&library_id, &p.name)?;
+        let mut root_ids = Vec::with_capacity(p.initial_root_paths.len());
+        let mut job_id = None;
+        for abs_path in p.initial_root_paths {
+            let res = self.mount_root(LibraryMountRootParams {
+                library_id: library_id.clone(),
+                abs_path,
+                display_name: None,
+                auto_ingest_new: Some(true),
+            })?;
+            root_ids.push(res["root_id"].as_str().unwrap_or_default().to_string());
+            job_id = res["scan_job_id"].as_str().map(str::to_string);
+        }
+        let scan_job = match job_id {
+            Some(id) => id,
+            None => {
+                let db = self.db.lock().unwrap();
+                self.insert_job(&db, &library_id, "quick_scan", "初始扫描", 0, 0, "completed")?
+            }
+        };
+        Ok(json!({
+            "library_id": library_id,
+            "watch_root_ids": root_ids,
+            "initial_scan_job_id": scan_job
+        }))
+    }
+
+    pub fn mount_root(&self, p: LibraryMountRootParams) -> Result<Value> {
+        let root_path = Path::new(&p.abs_path);
+        if !root_path.is_dir() {
+            return Err(anyhow!("ROOT_OFFLINE"));
+        }
+        let normalized_abs = root_path
+            .canonicalize()
+            .unwrap_or_else(|_| root_path.to_path_buf())
+            .to_string_lossy()
+            .trim_end_matches('/')
+            .to_string();
+        let effective_abs = if normalized_abs.is_empty() { "/".to_string() } else { normalized_abs };
+
+        // 幂等去重：若同一库已链接该目录，直接复用现有 root_id，防止并发挂载重复建 root 和双倍 file_instances
+        if let Some(existing_root_id) = {
+            let db = self.db.lock().unwrap();
+            if !db.library_exists(&p.library_id)? { return Err(anyhow!("LIBRARY_NOT_FOUND")); }
+            db.conn
+                .query_row(
+                    "SELECT root_id FROM watch_roots
+                     WHERE library_id = ?1 AND (rtrim(abs_path, '/') = ?2 OR abs_path = ?3)
+                     LIMIT 1",
+                    params![p.library_id, effective_abs, p.abs_path],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+        } {
+            let existing_job_id: String = {
+                let db = self.db.lock().unwrap();
+                db.conn
+                    .query_row(
+                        "SELECT job_id FROM background_jobs
+                         WHERE library_id = ?1 AND job_type = 'quick_scan'
+                         ORDER BY created_at DESC LIMIT 1",
+                        [&p.library_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or_else(|| format!("job-{}", uuid()))
+            };
+            return Ok(json!({ "root_id": existing_root_id, "scan_job_id": existing_job_id, "reused": true }));
+        }
+
+        let root_id = format!("root-{}", uuid());
+        let name = p
+            .display_name
+            .unwrap_or_else(|| path_name(&effective_abs).to_string());
+        let auto_ingest = p.auto_ingest_new.unwrap_or(true);
+
+        let scan_job_id = {
+            let db = self.db.lock().unwrap();
+            if !db.library_exists(&p.library_id)? { return Err(anyhow!("LIBRARY_NOT_FOUND")); }
+            db.insert_root(&root_id, &p.library_id, &name, &effective_abs, auto_ingest)?;
+            self.insert_job(&db, &p.library_id, "quick_scan", "快速扫描入库", 0, 0, "running")?
+        };
+        let scan_guard = self.try_begin_root_scan(&root_id);
+        let mut stream = scanner::StreamingRootScanner::new(root_path.to_path_buf())?;
+        let started = Instant::now();
+        let mut total_inserted = 0i64;
+        while !stream.is_done() {
+            let remaining = INITIAL_SYNC_BUDGET.saturating_sub(started.elapsed());
+            let batch = stream.next_batch(SCAN_COMMIT_BATCH_SIZE, Some(remaining));
+            let done_now = stream.is_done();
+            if !batch.is_empty() || done_now {
+                total_inserted += self.commit_mount_batch(&p.library_id, &root_id, &scan_job_id, &batch, done_now)?;
+            }
+            if done_now || started.elapsed() >= INITIAL_SYNC_BUDGET { break; }
+        }
+        if !stream.is_done() {
+            eprintln!("[potagsd] mount_root continuing in background root={} initial_inserted={}", p.abs_path, total_inserted);
+            let (bg_engine, bg_lib_id, bg_root_id, bg_job_id, bg_abs_path) =
+                (self.clone(), p.library_id.clone(), root_id.clone(), scan_job_id.clone(), p.abs_path.clone());
+            std::thread::spawn(move || {
+                let _guard = scan_guard;
+                let mut bg_total = total_inserted;
+                while !stream.is_done() {
+                    let root_alive = {
+                        let db = bg_engine.db.lock().unwrap();
+                        row_exists(&db.conn, "SELECT 1 FROM watch_roots WHERE root_id = ?1", &bg_root_id).unwrap_or(false)
+                    };
+                    if !root_alive { break; }
+                    let batch = stream.next_batch(SCAN_COMMIT_BATCH_SIZE, None);
+                    let done_now = stream.is_done();
+                    match bg_engine.commit_mount_batch(&bg_lib_id, &bg_root_id, &bg_job_id, &batch, done_now) {
+                        Ok(added) => bg_total += added,
+                        Err(err) => {
+                            eprintln!("[potagsd] background scan batch failed root={bg_abs_path}: {err:#}");
+                            let db = bg_engine.db.lock().unwrap();
+                            let _ = db.conn.execute(
+                                "UPDATE background_jobs SET status = 'failed', error_message = ?1, updated_at = ?2 WHERE job_id = ?3",
+                                params![format!("{err:#}"), Database::now(), bg_job_id],
+                            );
+                            break;
+                        }
+                    }
+                }
+                eprintln!("[potagsd] background scan finished root={bg_abs_path} total_inserted={bg_total}");
+            });
+        }
+        Ok(json!({ "root_id": root_id, "scan_job_id": scan_job_id }))
+    }
+
+    fn commit_mount_batch(
+        &self,
+        library_id: &str,
+        root_id: &str,
+        scan_job_id: &str,
+        batch: &[scanner::ScannedFile],
+        finished: bool,
+    ) -> Result<i64> {
+        let mut db = self.db.lock().unwrap();
+        let now = Database::now();
+        // 持锁后再次确认 watch_root 仍存在，避免扫盘读盘间隙目录被解绑后撞 FOREIGN KEY constraint failed
+        if !row_exists(&db.conn, "SELECT 1 FROM watch_roots WHERE root_id = ?1", root_id)? {
+            let _ = db.conn.execute(
+                "UPDATE background_jobs SET status = 'completed', current_item_label = '目录已解绑，扫描终止', updated_at = ?1 WHERE job_id = ?2",
+                params![now, scan_job_id],
+            );
+            return Ok(0);
+        }
+        let tx = db.tx()?;
+        let count = if batch.is_empty() {
+            0
+        } else {
+            scanner::insert_scanned(&tx, library_id, root_id, batch)? as i64
+        };
+        if finished {
+            tx.execute(
+                "UPDATE watch_roots SET last_scanned_at = ?1 WHERE root_id = ?2",
+                params![now, root_id],
+            )?;
+            tx.execute(
+                "UPDATE background_jobs
+                 SET total_items = total_items + ?1,
+                     processed_items = processed_items + ?1,
+                     status = 'completed',
+                     current_item_label = '快速扫描入库',
+                     updated_at = ?2
+                 WHERE job_id = ?3",
+                params![count, now, scan_job_id],
+            )?;
+        } else {
+            let label = batch
+                .last()
+                .map(|f| f.rel_path.as_str())
+                .unwrap_or("正在扫描目录");
+            tx.execute(
+                "UPDATE background_jobs
+                 SET total_items = total_items + ?1,
+                     processed_items = processed_items + ?1,
+                     status = 'running',
+                     current_item_label = ?2,
+                     updated_at = ?3
+                 WHERE job_id = ?4",
+                params![count, label, now, scan_job_id],
+            )?;
+        }
+        tx.commit()?;
+        for (kind, title) in [
+            ("blake3_hash", "BLAKE3 指纹校验"),
+            ("thumbnail_gen", "离线缩略图生成"),
+            ("ai_provenance", "AI 来源与 C2PA 识别"),
+            ("ocr_extract", "OCR 文字提取"),
+        ] {
+            self.enqueue_or_merge_job(&db, library_id, kind, title, count)?;
+        }
+        #[cfg(target_os = "macos")]
+        if crate::siglip2::vision_available() {
+            self.enqueue_or_merge_job(&db, library_id, "semantic_embed", "SigLIP2 开放语义向量", count)?;
+        }
+        Ok(count)
+    }
+
+    fn enqueue_or_merge_job(
+        &self,
+        db: &crate::db::Database,
+        library_id: &str,
+        kind: &str,
+        title: &str,
+        delta: i64,
+    ) -> Result<()> {
+        if delta <= 0 {
+            return Ok(());
+        }
+        let now = Database::now();
+        let updated = db.conn.execute(
+            "UPDATE background_jobs
+             SET total_items = total_items + ?1,
+                 status = CASE WHEN status = 'completed' THEN 'queued' ELSE status END,
+                 updated_at = ?2
+             WHERE job_id = (
+                 SELECT job_id FROM background_jobs
+                 WHERE library_id = ?3 AND job_type = ?4 AND status IN ('queued', 'running', 'paused', 'completed')
+                 ORDER BY created_at LIMIT 1
+             )",
+            params![delta, now, library_id, kind],
+        )?;
+        if updated == 0 {
+            self.insert_job(db, library_id, kind, title, delta, 0, "queued")?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn row_exists(conn: &Connection, sql: &str, value: &str) -> Result<bool> {
+    Ok(conn.query_row(sql, [value], |_| Ok(())).optional()?.is_some())
+}
+
+pub(crate) fn query_rows(conn: &Connection, sql: &str, p: &[&dyn ToSql]) -> Result<Vec<JsonMap>> {
+    let mut stmt = conn.prepare(sql)?;
+    let cols: Vec<String> = stmt.column_names().into_iter().map(str::to_string).collect();
+    let rows = stmt.query_map(p, |row| {
+        cols.iter()
+            .enumerate()
+            .map(|(i, col)| {
+                let val = match row.get_ref(i)? {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(n) => Value::from(n),
+                    ValueRef::Real(f) => Value::from(f),
+                    ValueRef::Text(s) => Value::String(String::from_utf8_lossy(s).into_owned()),
+                    ValueRef::Blob(b) => Value::String(hex::encode(b)),
+                };
+                Ok((col.clone(), val))
+            })
+            .collect()
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub(crate) fn insert_rows(
+    conn: &Connection,
+    table: &str,
+    rows: Vec<JsonMap>,
+    ov: Option<(&str, &str)>,
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let cols: Vec<String> = conn
+        .prepare(&format!("PRAGMA table_info({table})"))?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|c| rows.iter().any(|r| r.contains_key(c)) || ov.is_some_and(|(k, _)| k == c))
+        .collect();
+    if cols.is_empty() {
+        return Ok(());
+    }
+    let ph = (1..=cols.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let verb = if table == "fts_asset_search" {
+        "INSERT"
+    } else {
+        "INSERT OR IGNORE"
+    };
+    let mut stmt = conn.prepare(&format!("{verb} INTO {table}({}) VALUES({ph})", cols.join(",")))?;
+    for mut row in rows {
+        if let Some((k, v)) = ov {
+            row.insert(k.into(), json!(v));
+        }
+        let vals: Vec<SqlValue> = cols
+            .iter()
+            .map(|c| match row.get(c) {
+                None | Some(Value::Null) => SqlValue::Null,
+                Some(Value::Bool(b)) => SqlValue::Integer(i64::from(*b)),
+                Some(Value::Number(n)) => n
+                    .as_i64()
+                    .map(SqlValue::Integer)
+                    .or_else(|| n.as_f64().map(SqlValue::Real))
+                    .unwrap_or(SqlValue::Null),
+                Some(Value::String(s)) => SqlValue::Text(s.clone()),
+                Some(other) => SqlValue::Text(other.to_string()),
+            })
+            .collect();
+        stmt.execute(params_from_iter(vals))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn insert_fts(
+    conn: &Connection,
+    asset: &JsonMap,
+    signals: &[JsonMap],
+    tags: &str,
+) -> Result<()> {
+    let asset_id = str_val(asset, "asset_id");
+    conn.execute("DELETE FROM fts_asset_search WHERE asset_id = ?1", [asset_id])?;
+    let join_kind = |kinds: &[&str]| {
+        signals
+            .iter()
+            .filter(|s| kinds.contains(&str_val(s, "signal_type")))
+            .map(|s| str_val(s, "text_summary"))
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    conn.execute(
+        "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            asset_id,
+            tokenize(str_val(asset, "primary_filename")),
+            tokenize(str_val(asset, "location_label")),
+            tokenize(&join_kind(&["ocr_text"])),
+            tokenize(&join_kind(&["ai_provenance", "c2pa_manifest"])),
+            tokenize(tags),
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn group_by_asset(items: Vec<JsonMap>) -> HashMap<String, Vec<JsonMap>> {
+    let mut grouped = HashMap::<String, Vec<JsonMap>>::new();
+    for item in items {
+        grouped
+            .entry(str_val(&item, "asset_id").into())
+            .or_default()
+            .push(item);
+    }
+    grouped
+}
+
+pub(crate) fn path_name(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+}
+
+pub(crate) fn str_val<'a>(map: &'a JsonMap, key: &str) -> &'a str {
+    map.get(key).and_then(Value::as_str).unwrap_or("")
+}

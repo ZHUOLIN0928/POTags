@@ -1,0 +1,182 @@
+{
+  "fixture_version": "1.0.0",
+  "library_id": "lib-0001-main",
+  "total_count": 4,
+  "items": [
+    {
+      "asset_id": "b3:8e4f9b2c1a7d0e5f3c8b2a19d4e7f60123456789abcdef0123456789abcdef01",
+      "origin_library_id": "lib-0001-main",
+      "media_kind": "live_photo",
+      "primary_filename": "IMG_4821.HEIC",
+      "captured_at": "2026-08-19T18:42:15+08:00",
+      "imported_at": "2026-12-12T10:00:00Z",
+      "width": 4032,
+      "height": 3024,
+      "duration_ms": 2800,
+      "location_label": "厦门 · 环岛路",
+      "camera_make": "Apple",
+      "camera_model": "iPhone 16 Pro",
+      "thumb_rel_path": "thumbs/8e/8e4f9b2c_512.webp",
+      "is_favorite": true,
+      "rating": 5,
+      "is_online": true,
+      "hash_state": "verified",
+      "ai_provenance_kind": "camera_original",
+      "files": [
+        {
+          "file_id": "file-001",
+          "rel_path": "2026-08-Xiamen/IMG_4821.HEIC",
+          "role": "primary",
+          "mime_type": "image/heic",
+          "byte_size": 3482910,
+          "hash_state": "verified"
+        },
+        {
+          "file_id": "file-002",
+          "rel_path": "2026-08-Xiamen/IMG_4821.MOV",
+          "role": "live_video",
+          "mime_type": "video/quicktime",
+          "byte_size": 4120384,
+          "hash_state": "verified"
+        }
+      ],
+      "signals": [
+        {
+          "signal_type": "ocr_text",
+          "extractor_name": "apple_vision_ocr",
+          "confidence": 0.96,
+          "text_summary": "环岛路木栈道 演武大桥",
+          "payload_json": { "lines": ["环岛路木栈道", "演武大桥"] }
+        },
+        {
+          "signal_type": "ai_provenance",
+          "extractor_name": "potags_c2pa_rust",
+          "confidence": 1.0,
+          "text_summary": "真实相机原片（Apple iPhone 16 Pro EXIF）",
+          "payload_json": { "source": "exif_camera", "has_c2pa": false }
+        }
+      ]
+    },
+    {
+      "asset_id": "b3:2c7a109f4d8e3b6c5a1f0e2d9c8b7a6543210fedcba9876543210fedcba98765",
+      "origin_library_id": "lib-0001-main",
+      "media_kind": "photo",
+      "primary_filename": "comfyui_cyber_library_0042.png",
+      "captured_at": "2026-11-04T22:15:00+08:00",
+      "imported_at": "2026-12-12T10:00:02Z",
+      "width": 2048,
+      "height": 2560,
+      "duration_ms": null,
+      "location_label": null,
+      "camera_make": null,
+      "camera_model": null,
+      "thumb_rel_path": "thumbs/2c/2c7a109f_512.webp",
+      "is_favorite": false,
+      "rating": 4,
+      "is_online": true,
+      "hash_state": "verified",
+      "ai_provenance_kind": "ai_generated",
+      "files": [
+        {
+          "file_id": "file-003",
+          "rel_path": "AI-Creations/comfyui_cyber_library_0042.png",
+          "role": "primary",
+          "mime_type": "image/png",
+          "byte_size": 5219022,
+          "hash_state": "verified"
+        }
+      ],
+      "signals": [
+        {
+          "signal_type": "ai_provenance",
+          "extractor_name": "potags_c2pa_rust",
+          "confidence": 1.0,
+          "text_summary": "AI 生成图像（检测到 PNG ComfyUI workflow 参数块）",
+          "payload_json": {
+            "generator": "ComfyUI",
+            "model_hint": "flux-dev-fp8",
+            "has_c2pa": false
+          }
+        }
+      ]
+    },
+    {
+      "asset_id": "b3:9f112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+      "origin_library_id": "lib-0002-external-hdd-archive",
+      "media_kind": "photo",
+      "primary_filename": "DSCF9012.JPG",
+      "captured_at": "2025-10-03T15:09:44+08:00",
+      "imported_at": "2026-12-12T10:00:05Z",
+      "width": 6240,
+      "height": 4160,
+      "duration_ms": null,
+      "location_label": "杭州 · 西湖",
+      "camera_make": "FUJIFILM",
+      "camera_model": "X-T5",
+      "thumb_rel_path": "thumbs/9f/9f112233_512.webp",
+      "is_favorite": true,
+      "rating": 5,
+      "is_online": false,
+      "hash_state": "verified",
+      "ai_provenance_kind": "c2pa_verified",
+      "files": [
+        {
+          "file_id": "file-004",
+          "rel_path": "2025-Hangzhou/DSCF9012.JPG",
+          "role": "primary",
+          "mime_type": "image/jpeg",
+          "byte_size": 12840120,
+          "hash_state": "verified"
+        },
+        {
+          "file_id": "file-005",
+          "rel_path": "2025-Hangzhou/DSCF9012.xmp",
+          "role": "xmp_sidecar",
+          "mime_type": "application/rdf+xml",
+          "byte_size": 2180,
+          "hash_state": "verified"
+        }
+      ],
+      "signals": [
+        {
+          "signal_type": "c2pa_manifest",
+          "extractor_name": "potags_c2pa_rust",
+          "confidence": 1.0,
+          "text_summary": "C2PA 内容凭证校验通过（相机硬件签名）",
+          "payload_json": { "claim_generator": "FUJIFILM Camera", "signature_valid": true }
+        }
+      ]
+    },
+    {
+      "asset_id": "temp:qh_7710a9b8c7d6e5f4",
+      "origin_library_id": "lib-0001-main",
+      "media_kind": "photo",
+      "primary_filename": "IMG_5102.HEIC",
+      "captured_at": "2026-12-11T09:20:11+08:00",
+      "imported_at": "2026-12-12T10:01:00Z",
+      "width": 4032,
+      "height": 3024,
+      "duration_ms": null,
+      "location_label": "学校 · 图书馆",
+      "camera_make": "Apple",
+      "camera_model": "iPhone 16 Pro",
+      "thumb_rel_path": "thumbs/temp/qh_7710a9b8_512.webp",
+      "is_favorite": false,
+      "rating": 0,
+      "is_online": true,
+      "hash_state": "pending",
+      "ai_provenance_kind": "unknown",
+      "files": [
+        {
+          "file_id": "file-006",
+          "rel_path": "2026-12-Daily/IMG_5102.HEIC",
+          "role": "primary",
+          "mime_type": "image/heic",
+          "byte_size": 2849012,
+          "hash_state": "pending"
+        }
+      ],
+      "signals": []
+    }
+  ]
+}

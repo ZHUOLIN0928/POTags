@@ -1,0 +1,192 @@
+use crate::db::Database;
+use anyhow::{anyhow, Result};
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone)]
+pub struct Engine {
+    pub(crate) db: Arc<Mutex<Database>>,
+    pub(crate) db_path: Arc<PathBuf>,
+    pub(crate) active_scans: Arc<Mutex<HashSet<String>>>,
+    pub(crate) started: std::time::Instant,
+}
+
+pub(crate) struct RootScanGuard {
+    active_scans: Arc<Mutex<HashSet<String>>>,
+    root_id: String,
+}
+
+impl Drop for RootScanGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active_scans.lock() {
+            guard.remove(&self.root_id);
+        }
+    }
+}
+
+impl Engine {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let db = Database::open(path)?;
+        // 启动自愈：回收上次进程异常退出残留的卡死 running 态 quick_scan，避免永久阻塞后续任务收敛
+        let _ = db.conn.execute(
+            "UPDATE background_jobs
+             SET status = 'completed',
+                 processed_items = total_items,
+                 current_item_label = '快速扫描入库',
+                 updated_at = ?1
+             WHERE job_type = 'quick_scan' AND status = 'running'",
+            [Database::now()],
+        );
+        let db_path = Arc::new(db.path.clone());
+        Ok(Self {
+            db: Arc::new(Mutex::new(db)),
+            db_path,
+            active_scans: Arc::new(Mutex::new(HashSet::new())),
+            started: std::time::Instant::now(),
+        })
+    }
+
+    pub fn open_for_mcp(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let conn = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let db_path = Arc::new(path.clone());
+        let engine = Self {
+            db: Arc::new(Mutex::new(Database { conn, path })),
+            db_path,
+            active_scans: Arc::new(Mutex::new(HashSet::new())),
+            started: std::time::Instant::now(),
+        };
+        engine.db.lock().unwrap().conn.execute_batch(
+            "
+            PRAGMA busy_timeout = 5000;
+            CREATE TEMP VIEW logical_assets AS
+                SELECT * FROM main.logical_assets
+                WHERE vault_state = 'none' AND is_deleted = 0;
+            CREATE TEMP VIEW albums AS
+                SELECT a.* FROM main.albums a
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM main.logical_assets v
+                    WHERE v.asset_id = a.cover_asset_id AND v.vault_state = 'encrypted_vault'
+                ) AND (
+                    NOT EXISTS (SELECT 1 FROM main.album_assets WHERE album_id = a.album_id)
+                    OR EXISTS (
+                        SELECT 1 FROM main.album_assets m
+                        JOIN logical_assets p USING(asset_id)
+                        WHERE m.album_id = a.album_id
+                    )
+                );
+            PRAGMA query_only = ON;
+            ",
+        )?;
+        Ok(engine)
+    }
+
+    pub fn memory() -> Result<Self> {
+        let db = Database::memory()?;
+        let db_path = Arc::new(db.path.clone());
+        Ok(Self {
+            db: Arc::new(Mutex::new(db)),
+            db_path,
+            active_scans: Arc::new(Mutex::new(HashSet::new())),
+            started: std::time::Instant::now(),
+        })
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        (*self.db_path).clone()
+    }
+
+    pub(crate) fn try_begin_root_scan(&self, root_id: &str) -> Option<RootScanGuard> {
+        let mut guard = self.active_scans.lock().ok()?;
+        if !guard.insert(root_id.to_string()) {
+            return None;
+        }
+        Some(RootScanGuard {
+            active_scans: Arc::clone(&self.active_scans),
+            root_id: root_id.to_string(),
+        })
+    }
+
+    pub fn system_ping(&self) -> Value {
+        let db_path = self.db_path();
+        json!({
+            "engine_version": "potagsd/0.1.0",
+            "contract_version": "1.0.0",
+            "uptime_sec": self.started.elapsed().as_secs(),
+            "db_path": db_path.to_string_lossy()
+        })
+    }
+
+    pub fn default_library_id(&self) -> Result<String> {
+        let db = self.db.lock().unwrap();
+        db.conn
+            .query_row(
+                "SELECT library_id FROM libraries
+                 WHERE merge_state = 'active'
+                 ORDER BY is_primary DESC, created_at ASC
+                 LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("LIBRARY_NOT_FOUND"))
+    }
+
+    pub(crate) fn insert_job(
+        &self,
+        db: &Database,
+        library_id: &str,
+        kind: &str,
+        title: &str,
+        total: i64,
+        processed: i64,
+        status: &str,
+    ) -> Result<String> {
+        let id = format!("job-{}", uuid());
+        let now = Database::now();
+        db.conn.execute(
+            "INSERT INTO background_jobs(
+                job_id, library_id, job_type, title, status, schedule_policy,
+                total_items, processed_items, failed_items, current_item_label,
+                created_at, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, 'idle_only', ?6, ?7, 0, ?4, ?8, ?8)",
+            params![id, library_id, kind, title, status, total, processed, now],
+        )?;
+        Ok(id)
+    }
+}
+
+pub(crate) fn uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub(crate) fn asset_json_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "asset_id": row.get::<_, String>(0)?,
+        "origin_library_id": row.get::<_, String>(1)?,
+        "media_kind": row.get::<_, String>(2)?,
+        "primary_filename": row.get::<_, String>(3)?,
+        "captured_at": row.get::<_, Option<String>>(4)?,
+        "imported_at": row.get::<_, String>(5)?,
+        "width": row.get::<_, Option<i64>>(6)?,
+        "height": row.get::<_, Option<i64>>(7)?,
+        "duration_ms": row.get::<_, Option<i64>>(8)?,
+        "location_label": row.get::<_, Option<String>>(9)?,
+        "camera_make": row.get::<_, Option<String>>(10)?,
+        "camera_model": row.get::<_, Option<String>>(11)?,
+        "thumb_rel_path": row.get::<_, Option<String>>(12)?.filter(|s| !s.is_empty()),
+        "is_favorite": row.get::<_, i64>(13)? != 0,
+        "rating": row.get::<_, i64>(14)?,
+        "ai_provenance_kind": row.get::<_, String>(15)?,
+        "is_online": row.get::<_, i64>(16).unwrap_or(1) != 0,
+        "hash_state": row.get::<_, String>(17).unwrap_or_else(|_| "pending".into())
+    }))
+}

@@ -1,0 +1,356 @@
+use crate::{
+    db::Database,
+    engine::{asset_json_from_row, Engine},
+    models::*,
+};
+use anyhow::{anyhow, Result};
+use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+pub(crate) const ASSET_COLS: &str = "a.asset_id, a.origin_library_id, a.media_kind, a.primary_filename,
+    a.captured_at, a.imported_at, a.width, a.height, a.duration_ms, a.location_label,
+    a.camera_make, a.camera_model, a.thumb_rel_path, a.is_favorite, a.rating, a.ai_provenance_kind,
+    COALESCE(MAX(CASE WHEN r.is_online = 1 THEN 1 ELSE 0 END), 0),
+    CASE
+        WHEN COUNT(f.file_id) > 0
+             AND MIN(CASE WHEN f.hash_state = 'verified' THEN 1 ELSE 0 END) = 1 THEN 'verified'
+        WHEN COUNT(f.file_id) > 0
+             AND MIN(CASE WHEN f.hash_state = 'missing' THEN 1 ELSE 0 END) = 1 THEN 'missing'
+        ELSE 'pending'
+    END";
+
+pub(crate) const NORMALIZED_TS_SQL: &str =
+    "replace(substr(COALESCE(a.captured_at, a.imported_at), 1, 10), ':', '-') \
+     || replace(substr(COALESCE(a.captured_at, a.imported_at), 11), ' ', 'T')";
+
+pub(crate) const ASSET_JOIN: &str = "LEFT JOIN file_instances f ON f.asset_id = a.asset_id \
+    LEFT JOIN watch_roots r ON r.root_id = f.watch_root_id";
+pub(crate) const LIBRARY_SCOPE: &str = "(a.origin_library_id = ?1 OR EXISTS (SELECT 1 FROM libraries l \
+    WHERE l.library_id = a.origin_library_id AND l.merge_state = 'merged_attached' \
+    AND EXISTS (SELECT 1 FROM libraries p WHERE p.library_id = ?1 AND p.is_primary = 1)))";
+const ONLINE_SQL: &str = "EXISTS (SELECT 1 FROM file_instances fi JOIN watch_roots wr \
+    ON wr.root_id = fi.watch_root_id WHERE fi.asset_id = a.asset_id AND wr.is_online = 1)";
+pub(crate) const OCR_SQL: &str = "EXISTS (SELECT 1 FROM asset_signals s WHERE s.asset_id = a.asset_id \
+    AND s.signal_type = 'ocr_text' AND length(trim(coalesce(s.text_summary, ''))) > 0)";
+
+pub(crate) const SMART_ALBUMS: [(&str, &str, &str, &str); 12] = [
+    ("smart-photos", "照片", "photo", "a.media_kind IN ('photo', 'live_photo')"),
+    ("smart-videos", "视频", "video", "a.media_kind = 'video'"),
+    ("smart-recent", "最近导入", "clock", "1 = 1"),
+    ("smart-camera", "相机原片", "camera", "a.ai_provenance_kind IN ('camera_original', 'c2pa_verified')"),
+    ("smart-ai-generated", "AI 生成", "sparkles", "a.ai_provenance_kind IN ('ai_generated', 'ai_assisted')"),
+    ("smart-has-ocr", "含文字与票据", "text.viewfinder", OCR_SQL),
+    ("smart-offline", "离线原片", "externaldrive.badge.minus", "NOT EXISTS (SELECT 1 FROM file_instances fi JOIN watch_roots wr ON wr.root_id = fi.watch_root_id WHERE fi.asset_id = a.asset_id AND wr.is_online = 1)"),
+    ("smart-favorites", "个人收藏", "heart", "a.is_favorite = 1"),
+    ("smart-duplicates", "重复照片", "square.on.square", "EXISTS (SELECT 1 FROM asset_signals s WHERE s.asset_id = a.asset_id AND s.signal_type = 'phash' AND json_extract(s.payload_json, '$.is_duplicate') = 1)"),
+    ("smart-blurry", "模糊照片", "aqi.medium", "EXISTS (SELECT 1 FROM asset_signals s WHERE s.asset_id = a.asset_id AND s.signal_type = 'quality_score' AND json_extract(s.payload_json, '$.is_blurry') = 1)"),
+    ("smart-documents-receipts", "票据与证件", "doc.text.viewfinder", "EXISTS (SELECT 1 FROM asset_signals s WHERE s.asset_id = a.asset_id AND s.extractor_name = 'potags_privacy_guard' AND json_extract(s.payload_json, '$.is_document_or_receipt') = 1)"),
+    ("smart-privacy-review", "待检私密建议", "lock.shield", "EXISTS (SELECT 1 FROM asset_signals s WHERE s.asset_id = a.asset_id AND s.extractor_name = 'potags_privacy_guard' AND json_extract(s.payload_json, '$.suggest_vault') = 1)"),
+];
+
+pub(crate) fn ensure_library(db: &Database, library_id: &str) -> Result<()> {
+    if !db.library_exists(library_id)? {
+        return Err(anyhow!("LIBRARY_NOT_FOUND"));
+    }
+    Ok(())
+}
+
+fn build_fts_query(query: &str) -> Option<String> {
+    let mut cleaned = query.trim().to_string();
+    for filler in ["拍摄的照片", "拍的照片", "拍的图片", "拍的视频", "拍摄的", "拍的", "的照片", "的图片", "的视频"] {
+        if cleaned.len() > filler.len() {
+            cleaned = cleaned.replace(filler, " ");
+        }
+    }
+    let mut parts = Vec::new();
+    for raw in cleaned.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、' | '+' | '/' | ';' | '；' | '|')) {
+        let raw = raw.trim_matches(|c: char| matches!(c, '在' | '去' | '到' | '的' | '里'));
+        if raw.is_empty() {
+            continue;
+        }
+        let tokenized = crate::text_index::tokenize(raw);
+        let words: Vec<&str> = tokenized
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words.is_empty() {
+            continue;
+        }
+        let phrase = format!("\"{}\"*", words.join(" "));
+        let escaped = raw.replace('\0', "").replace('"', "\"\"");
+        if words.len() == 1 && words[0] == escaped {
+            parts.push(phrase);
+        } else {
+            parts.push(format!("({phrase} OR \"{escaped}\"*)"));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" AND "))
+}
+
+pub(crate) fn push_param(values: &mut Vec<SqlValue>, value: SqlValue) -> String {
+    values.push(value);
+    format!("?{}", values.len())
+}
+
+pub(crate) fn push_clause(
+    clauses: &mut Vec<String>,
+    values: &mut Vec<SqlValue>,
+    expr: &str,
+    value: Option<&str>,
+) {
+    if let Some(text) = value.map(str::trim).filter(|s| !s.is_empty()) {
+        let bind = push_param(values, SqlValue::Text(text.to_string()));
+        clauses.push(format!("{expr} {bind}"));
+    }
+}
+
+pub(crate) fn job_progress(j: &Value) -> f64 {
+    let total = j["total_items"].as_i64().unwrap_or(0);
+    let done = j["processed_items"].as_i64().unwrap_or(0);
+    if j["status"] == "completed" && total == 0 {
+        1.0
+    } else {
+        (done as f64 / total.max(1) as f64).clamp(0.0, 1.0)
+    }
+}
+
+pub(crate) fn collect_json<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
+) -> Result<Vec<Value>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params, map)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn resolve_alias(conn: &Connection, asset_id: &str) -> Result<String> {
+    let sql = "SELECT canonical_asset_id FROM asset_id_aliases WHERE old_asset_id = ?1";
+    Ok(conn
+        .query_row(sql, [asset_id], |r| r.get(0))
+        .optional()?
+        .unwrap_or_else(|| asset_id.to_string()))
+}
+
+fn query_assets_page(
+    conn: &Connection,
+    from_sql: &str,
+    clauses: &[String],
+    order_sql: &str,
+    mut values: Vec<SqlValue>,
+    limit: i64,
+    offset: Option<i64>,
+) -> Result<(Vec<Value>, i64)> {
+    let where_sql = clauses.join(" AND ");
+    let count_sql = format!("SELECT COUNT(*) {from_sql} WHERE {where_sql}");
+    let total: i64 = conn.query_row(&count_sql, params_from_iter(values.iter()), |r| r.get(0))?;
+    if total == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let limit_bind = push_param(&mut values, SqlValue::Integer(limit));
+    let offset_sql = offset.map_or_else(String::new, |o| {
+        format!(" OFFSET {}", push_param(&mut values, SqlValue::Integer(o)))
+    });
+    // 延迟回表优化：先仅在 logical_assets 上完成分页切片（不 JOIN file_instances），再只对当前页 <=limit 行聚合文件在线态
+    let list_sql = format!(
+        "WITH page AS (
+             SELECT a.asset_id {from_sql} WHERE {where_sql} ORDER BY {order_sql} LIMIT {limit_bind}{offset_sql}
+         )
+         SELECT {ASSET_COLS} FROM page
+         JOIN logical_assets a ON a.asset_id = page.asset_id
+         {ASSET_JOIN}
+         GROUP BY a.asset_id ORDER BY {order_sql}"
+    );
+    let items = collect_json(conn, &list_sql, params_from_iter(values.iter()), asset_json_from_row)?;
+    Ok((items, total))
+}
+
+impl Engine {
+    pub fn assets_list(&self, p: AssetsListParams) -> Result<Value> {
+        let db = self.db.lock().unwrap();
+        ensure_library(&db, &p.library_id)?;
+        let limit = p.limit.clamp(1, 1000);
+        let offset = p.cursor.as_deref().unwrap_or("0").parse::<i64>().unwrap_or(0).max(0);
+        let mut values = vec![SqlValue::Text(p.library_id)];
+        let mut clauses = vec![
+            "a.is_deleted = 0".to_string(),
+            "a.vault_state = 'none'".to_string(),
+            LIBRARY_SCOPE.to_string(),
+        ];
+
+        push_clause(
+            &mut clauses,
+            &mut values,
+            "a.ai_provenance_kind =",
+            p.ai_provenance_kind.as_deref(),
+        );
+        if p.online_only == Some(true) {
+            clauses.push(ONLINE_SQL.to_string());
+        }
+        if let Some(album_id) = p.album_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Some((_, _, _, pred)) = SMART_ALBUMS.iter().find(|(id, ..)| *id == album_id) {
+                clauses.push((*pred).to_string());
+            } else {
+                let bind = push_param(&mut values, SqlValue::Text(album_id.to_string()));
+                clauses.push(format!(
+                    "EXISTS (SELECT 1 FROM album_assets aa JOIN albums al ON al.album_id = aa.album_id \
+                     WHERE aa.album_id = {bind} AND aa.asset_id = a.asset_id)"
+                ));
+            }
+        }
+
+        let order_sql = if p.album_id.as_deref() == Some("smart-recent") {
+            "a.imported_at DESC, a.asset_id DESC".to_string()
+        } else {
+            "COALESCE(a.captured_at, a.imported_at) DESC, a.asset_id DESC".to_string()
+        };
+        let (items, total_count) = query_assets_page(
+            &db.conn,
+            "FROM logical_assets a",
+            &clauses,
+            &order_sql,
+            values,
+            limit,
+            Some(offset),
+        )?;
+        let next_cursor = (!items.is_empty() && offset + (items.len() as i64) < total_count)
+            .then(|| (offset + items.len() as i64).to_string());
+        Ok(json!({ "items": items, "next_cursor": next_cursor, "total_count": total_count }))
+    }
+
+    pub fn asset_detail(&self, p: AssetsDetailParams) -> Result<Value> {
+        let db = self.db.lock().unwrap();
+        let asset_id = resolve_alias(&db.conn, &p.asset_id)?;
+        let meta: Option<(String, String)> = db
+            .conn
+            .query_row(
+                "SELECT origin_library_id, vault_state FROM logical_assets WHERE asset_id = ?1 AND is_deleted = 0",
+                [&asset_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (origin_lib, vault_state) = meta.ok_or_else(|| anyhow!("ASSET_NOT_FOUND"))?;
+        if vault_state != "none"
+            && !crate::vault_crypto::is_unlocked(&crate::vault_crypto::session_key(&db.path, &origin_lib))
+        {
+            return Err(anyhow!("VAULT_LOCKED"));
+        }
+        let asset_sql = format!(
+            "SELECT {ASSET_COLS} FROM logical_assets a {ASSET_JOIN}
+             WHERE a.asset_id = ?1 AND a.is_deleted = 0 GROUP BY a.asset_id"
+        );
+        let asset = db.conn.query_row(&asset_sql, [&asset_id], asset_json_from_row)
+            .optional()?.ok_or_else(|| anyhow!("ASSET_NOT_FOUND"))?;
+
+        let files = collect_json(
+            &db.conn,
+            "SELECT f.file_id, f.rel_path, f.role, f.mime_type, f.byte_size, f.hash_state,
+                    f.watch_root_id, r.abs_path, r.is_online
+             FROM file_instances f
+             LEFT JOIN watch_roots r ON r.root_id = f.watch_root_id
+             WHERE f.asset_id = ?1 ORDER BY CASE f.role WHEN 'primary' THEN 0 ELSE 1 END, f.rel_path ASC",
+            [&asset_id],
+            |r| {
+                let rel: String = r.get(1)?;
+                let root_abs: Option<String> = r.get(7)?;
+                let abs_path = root_abs.as_deref().map(|base| std::path::Path::new(base).join(&rel).to_string_lossy().to_string());
+                Ok(json!({
+                    "file_id": r.get::<_, String>(0)?, "rel_path": rel,
+                    "role": r.get::<_, String>(2)?, "mime_type": r.get::<_, String>(3)?,
+                    "byte_size": r.get::<_, i64>(4)?, "hash_state": r.get::<_, String>(5)?,
+                    "root_id": r.get::<_, String>(6)?, "root_abs_path": root_abs,
+                    "abs_path": abs_path, "is_online": r.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0
+                }))
+            },
+        )?;
+        let mut signals = collect_json(
+            &db.conn,
+            "SELECT signal_type, extractor_name, extractor_version, confidence, text_summary, payload_json
+             FROM asset_signals WHERE asset_id = ?1 ORDER BY signal_type ASC, extractor_name ASC",
+            [&asset_id],
+            |r| {
+                let raw: String = r.get(5)?;
+                Ok(json!({
+                    "signal_type": r.get::<_, String>(0)?, "extractor_name": r.get::<_, String>(1)?,
+                    "extractor_version": r.get::<_, String>(2)?, "confidence": r.get::<_, Option<f64>>(3)?,
+                    "text_summary": r.get::<_, Option<String>>(4)?,
+                    "payload_json": serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}))
+                }))
+            },
+        )?;
+        crate::faces::hydrate_face_signal(&db.conn, &asset_id, &mut signals)?;
+        Ok(json!({ "asset": asset, "files": files, "signals": signals }))
+    }
+
+    pub fn search(&self, p: SearchQueryParams) -> Result<Value> {
+        let db = self.db.lock().unwrap();
+        ensure_library(&db, &p.library_id)?;
+        let filters = p.filters.unwrap_or_default();
+
+        if !p.query.trim().is_empty() {
+            let fts_expr = build_fts_query(&p.query);
+            let (items, total_matched) = crate::search_hybrid::hybrid_search(
+                &db.conn,
+                &p.library_id,
+                &p.query,
+                fts_expr.as_deref(),
+                &filters,
+                p.limit,
+            )?;
+            return Ok(json!({ "items": items, "total_matched": total_matched }));
+        }
+
+        let mut values = vec![SqlValue::Text(p.library_id)];
+        let mut clauses = vec![
+            "a.is_deleted = 0".to_string(),
+            "a.vault_state = 'none'".to_string(),
+            LIBRARY_SCOPE.to_string(),
+        ];
+        let from_sql = "FROM logical_assets a";
+
+        push_clause(
+            &mut clauses,
+            &mut values,
+            "a.ai_provenance_kind =",
+            filters.ai_provenance_kind.as_deref(),
+        );
+        push_clause(&mut clauses, &mut values, "a.media_kind =", filters.media_kind.as_deref());
+        if let Some(has_ocr) = filters.has_ocr {
+            clauses.push(if has_ocr { OCR_SQL.to_string() } else { format!("NOT ({OCR_SQL})") });
+        }
+        let date_from_expr = format!("({NORMALIZED_TS_SQL}) >=");
+        let date_to_expr = format!("({NORMALIZED_TS_SQL}) <=");
+        push_clause(&mut clauses, &mut values, &date_from_expr, filters.date_from.as_deref());
+        let date_to = filters
+            .date_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.len() == 10 && !s.contains('T') {
+                    format!("{s}T23:59:59.999999999Z")
+                } else {
+                    s.to_string()
+                }
+            });
+        push_clause(&mut clauses, &mut values, &date_to_expr, date_to.as_deref());
+
+        if clauses.len() == 2 {
+            return Ok(json!({ "items": [], "total_matched": 0 }));
+        }
+        let order_sql = format!("{NORMALIZED_TS_SQL} DESC, a.asset_id DESC");
+        let (items, total_matched) = query_assets_page(
+            &db.conn,
+            from_sql,
+            &clauses,
+            &order_sql,
+            values,
+            p.limit.clamp(1, 500),
+            None,
+        )?;
+        Ok(json!({ "items": items, "total_matched": total_matched }))
+    }
+}

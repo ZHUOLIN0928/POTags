@@ -1,0 +1,183 @@
+import SwiftUI
+import AVKit
+import AVFoundation
+
+/// 隔离的视频播放时钟（原生 `AVPlayer` 周期监听 + KVO，暂停零轮询、播放仅重绘进度条不牵连视频画布）
+@MainActor
+@Observable
+final class VideoPlaybackClock {
+    var currentTime: Double = 0
+    var duration: Double = 0
+    var isPlaying: Bool = false
+    var isScrubbing: Bool = false
+
+    @ObservationIgnored private weak var observedPlayer: AVPlayer?
+    @ObservationIgnored private var timeObserver: Any?
+    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
+
+    func attach(to player: AVPlayer) {
+        detach()
+        observedPlayer = player
+        isPlaying = player.timeControlStatus == .playing
+        let initialSec = CMTimeGetSeconds(player.currentTime())
+        currentTime = (initialSec.isFinite && initialSec >= 0) ? initialSec : 0
+
+        let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            MainActor.assumeIsolated {
+                guard let self, !self.isScrubbing else { return }
+                let sec = CMTimeGetSeconds(time)
+                guard sec.isFinite && sec >= 0 else { return }
+                let clamped = self.duration > 0 ? min(self.duration, sec) : sec
+                if abs(self.currentTime - clamped) >= 0.04 {
+                    self.currentTime = clamped
+                }
+            }
+        }
+
+        statusObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+            let playingNow = p.timeControlStatus == .playing
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.isPlaying != playingNow {
+                    self.isPlaying = playingNow
+                }
+            }
+        }
+    }
+
+    func detach() {
+        if let obs = timeObserver, let player = observedPlayer {
+            player.removeTimeObserver(obs)
+        }
+        timeObserver = nil
+        statusObservation?.invalidate()
+        statusObservation = nil
+        observedPlayer = nil
+    }
+}
+
+/// 隔离的时间轴与时间戳条：仅订阅 `VideoPlaybackClock`，播放期间 0 次重算外层视频画布与手势树
+struct VideoPlaybackTimelineBar: View {
+    let clock: VideoPlaybackClock
+    let onScrub: (Double, Bool) -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(Self.formatSeconds(clock.currentTime))
+                .font(POTagsTheme.fontCaption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 38, alignment: .trailing)
+
+            ThickCapsuleScrubber(
+                value: clock.currentTime,
+                total: max(0.1, clock.duration),
+                onScrub: onScrub
+            )
+
+            Text(Self.formatSeconds(clock.duration))
+                .font(POTagsTheme.fontCaption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 38, alignment: .leading)
+        }
+    }
+
+    static func formatSeconds(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds >= 0 else { return "00:00" }
+        let total = Int(seconds.rounded(.down))
+        return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+}
+
+/// Apple 风格粗圆角胶囊进度轨（常态 8pt，悬停/拖拽平滑增厚至 11pt，零细杆突出圆球）
+struct ThickCapsuleScrubber: View {
+    let value: Double
+    let total: Double
+    let onScrub: (Double, Bool) -> Void
+
+    @ViewState private var isHovered: Bool = false
+    @ViewState private var isDragging: Bool = false
+
+    var body: some View {
+        let ratio = max(0.0, min(1.0, total > 0 ? value / total : 0))
+        let trackHeight: CGFloat = (isHovered || isDragging) ? 11 : 8
+
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(Color.primary.opacity(0.20))
+                    .frame(height: trackHeight)
+
+                Capsule(style: .continuous)
+                    .fill(Color.primary.opacity(isDragging ? 1.0 : 0.88))
+                    .frame(width: max(trackHeight, geo.size.width * ratio), height: trackHeight)
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        isDragging = true
+                        let pct = max(0.0, min(1.0, drag.location.x / max(1, geo.size.width)))
+                        onScrub(pct * total, true)
+                    }
+                    .onEnded { drag in
+                        let pct = max(0.0, min(1.0, drag.location.x / max(1, geo.size.width)))
+                        onScrub(pct * total, false)
+                        isDragging = false
+                    }
+            )
+            .onHover { isHovered = $0 }
+            .animation(POTagsTheme.springHover, value: isHovered)
+            .animation(POTagsTheme.springHover, value: isDragging)
+        }
+        .frame(height: 24)
+    }
+}
+
+/// 纯 AVPlayerLayer 无框视频渲染面（绝不吞噬双击缩放手势、100% 跟随胶片带 120Hz 平滑滑页）
+struct BorderlessVideoSurface: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> VideoLayerHostView {
+        let view = VideoLayerHostView()
+        view.playerLayer.player = player
+        return view
+    }
+
+    func updateNSView(_ nsView: VideoLayerHostView, context: Context) {
+        if nsView.playerLayer.player !== player {
+            nsView.playerLayer.player = player
+        }
+    }
+
+    final class VideoLayerHostView: NSView {
+        let playerLayer = AVPlayerLayer()
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer?.backgroundColor = NSColor.clear.cgColor
+            playerLayer.videoGravity = .resizeAspect
+            playerLayer.backgroundColor = NSColor.clear.cgColor
+            layer?.addSublayer(playerLayer)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            // 鼠标事件全部交还给 SwiftUI 画布层，确保双击放大、双指缩放与单击沉浸 100% 生效
+            nil
+        }
+
+        override func layout() {
+            super.layout()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            playerLayer.frame = bounds
+            CATransaction.commit()
+        }
+    }
+}

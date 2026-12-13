@@ -1,0 +1,48 @@
+[package]
+name = "potags-backend"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "potags_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "potagsd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+argon2 = "0.5"
+blake3 = "1"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+c2pa = { version = "0.92", default-features = false, features = ["rust_native_crypto", "file_io"] }
+chrono = { version = "0.4", features = ["serde"] }
+coreml-native = "0.2"
+flate2 = "1"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "tiff", "rayon"] }
+image_hasher = "3"
+kamadak-exif = "0.6"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+strsim = "0.11"
+tar = "0.4"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "io-std", "signal", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "coreml", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
+objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "VNCalculateImageAestheticsScoresRequest", "VNDetectFaceRectanglesRequest", "VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNTypes"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSObject", "NSString", "NSURL", "std"] }
+objc2 = "0.6.5"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tempfile = "3"

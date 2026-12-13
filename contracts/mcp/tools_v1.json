@@ -1,0 +1,54 @@
+{
+  "contract_name": "potags-mcp-tools",
+  "contract_version": "1.0.0",
+  "security_invariants": [
+    "vault_state == 'encrypted_vault' 的资产对所有 MCP 工具永久不可见",
+    "默认开启 path_redaction=true，绝不向外部 Agent 暴露宿主机完整用户名与磁盘绝对路径，仅返回 asset_id 与脱敏相对标识",
+    "预留 safety_filter_mode 字段，未来启用敏感内容识别后默认对命中资产执行拦截或返回模糊缩略图"
+  ],
+  "tools": [
+    {
+      "name": "potags_search_photos",
+      "description": "按自然语言关键词、图内 OCR 文字、地点、时间范围或 AI 生成来源筛选本地照片记忆库，返回结构化脱敏结果。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "检索关键词（匹配文件名、OCR 文本、地点、语义标签或 AI 生成参数）"
+          },
+          "ai_provenance_kind": {
+            "type": "string",
+            "enum": ["any", "camera_original", "ai_generated", "ai_assisted", "c2pa_verified"],
+            "default": "any"
+          },
+          "date_from": { "type": "string", "description": "ISO-8601 起始日期（可选）" },
+          "date_to": { "type": "string", "description": "ISO-8601 截止日期（可选）" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 12 }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "potags_get_asset_signals",
+      "description": "读取指定 asset_id 的全部多维识别信号（EXIF 拍摄参数、OCR 全文、C2PA/AI 生成来源凭证、画质评分等）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "asset_id": { "type": "string" }
+        },
+        "required": ["asset_id"]
+      }
+    },
+    {
+      "name": "potags_list_albums",
+      "description": "列出当前资源库内的系统智能分类相簿与用户相簿概览。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "include_smart": { "type": "boolean", "default": true }
+        }
+      }
+    }
+  ]
+}

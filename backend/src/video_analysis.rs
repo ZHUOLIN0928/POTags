@@ -1,0 +1,322 @@
+use crate::{
+    db::Database,
+    onnx_analysis,
+    scheduler::{advance_job, pending_asset_paths, upsert_signal},
+    siglip2,
+    speech_asr::{self, VideoTranscript},
+    text_index::tokenize,
+    video_io::{self, VideoProbe},
+    video_pipeline, vision_ocr, Engine,
+};
+use anyhow::Result;
+use rusqlite::{params, Connection, Transaction};
+use serde_json::{json, Value};
+use std::{collections::BTreeSet, path::Path};
+
+pub const CAP_VIDEO_TIMELINE: (&str, &str) = ("video_timeline", "v1");
+
+#[derive(Debug)]
+pub struct AnalyzedSegment {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub keyframe_ms: u64,
+    pub sharpness_score: f32,
+    pub has_audio: bool,
+    pub ocr_text: String,
+    pub objects: Vec<String>,
+    pub embedding: Option<Vec<f32>>,
+}
+
+#[derive(Debug)]
+pub struct AnalyzedVideo {
+    pub probe: VideoProbe,
+    pub sampled_frames: usize,
+    pub dropped_blurry: usize,
+    pub merged_redundant: usize,
+    pub audio_ranges: Vec<(u64, u64)>,
+    pub segments: Vec<AnalyzedSegment>,
+    pub mean_embedding: Option<Vec<f32>>,
+    pub summary_ocr: String,
+    pub obj_summary: String,
+    pub transcript: VideoTranscript,
+    pub run_siglip: bool,
+}
+
+/// 无锁计算阶段：AVFoundation 硬件抽帧 + 去冗余 + 100% 复用照片管线（OCR / YOLOX / SigLIP2），绝不阻塞 DB 锁。
+pub fn extract_and_analyze_video(path: &Path) -> Result<AnalyzedVideo> {
+    let probe = video_io::probe(path)?;
+    let extraction = video_pipeline::extract_keyframe_segments(path, &probe)?;
+    let audio_ranges = if probe.has_audio {
+        video_io::extract_audio_activity(path, 128)
+    } else {
+        Vec::new()
+    };
+    let transcript = speech_asr::transcribe_video_offline(
+        path,
+        probe.duration_ms,
+        probe.has_audio && !audio_ranges.is_empty(),
+    );
+    let run_yolo = onnx_analysis::yolo_available();
+    let run_siglip = siglip2::vision_available();
+
+    let mut segments = Vec::with_capacity(extraction.segments.len());
+    let mut all_ocr: Vec<String> = Vec::new();
+    let mut all_objects: BTreeSet<String> = BTreeSet::new();
+    let mut vec_sum: Vec<f32> = Vec::new();
+    let mut vec_count = 0usize;
+
+    for seg in &extraction.segments {
+        let ocr_text = vision_ocr::recognize_rgb(&seg.frame)
+            .map(|ls| ls.into_iter().map(|l| l.text).collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        if !ocr_text.is_empty() && !all_ocr.contains(&ocr_text) {
+            all_ocr.push(ocr_text.clone());
+        }
+        let objects: Vec<String> = if run_yolo {
+            onnx_analysis::detect_objects(&seg.frame)
+                .map(|ds| ds.into_iter().map(|d| d.label).collect::<BTreeSet<_>>().into_iter().collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        objects.iter().for_each(|o| { all_objects.insert(o.clone()); });
+
+        let embedding = if run_siglip { siglip2::embed_image(&seg.frame).ok() } else { None };
+        if let Some(ref v) = embedding {
+            if vec_sum.is_empty() {
+                vec_sum = vec![0.0; v.len()];
+            }
+            if vec_sum.len() == v.len() {
+                for (acc, &val) in vec_sum.iter_mut().zip(v.iter()) {
+                    *acc += val;
+                }
+                vec_count += 1;
+            }
+        }
+        let has_audio = audio_ranges.iter().any(|&(a0, a1)| a1 >= seg.start_ms && a0 <= seg.end_ms);
+        segments.push(AnalyzedSegment {
+            start_ms: seg.start_ms,
+            end_ms: seg.end_ms,
+            keyframe_ms: seg.keyframe_ms,
+            sharpness_score: seg.sharpness_score,
+            has_audio,
+            ocr_text,
+            objects,
+            embedding,
+        });
+    }
+
+    let mean_embedding = if vec_count > 0 && !vec_sum.is_empty() {
+        let norm = vec_sum.iter().map(|v| v * v).sum::<f32>().sqrt();
+        (norm > f32::EPSILON).then(|| {
+            vec_sum.iter_mut().for_each(|v| *v /= norm);
+            vec_sum
+        })
+    } else {
+        None
+    };
+
+    let obj_labels: Vec<&str> = all_objects.iter().map(String::as_str).collect();
+    let obj_summary = crate::semantic_tags::bilingual_summary_from_labels(&obj_labels);
+    Ok(AnalyzedVideo {
+        probe,
+        sampled_frames: extraction.sampled_frames,
+        dropped_blurry: extraction.dropped_blurry,
+        merged_redundant: extraction.merged_redundant,
+        audio_ranges,
+        segments,
+        mean_embedding,
+        summary_ocr: all_ocr.join(" "),
+        obj_summary,
+        transcript,
+        run_siglip,
+    })
+}
+
+/// 毫秒级事务落盘：写入时间轴分段、视频级 SigLIP2 向量、OCR/画质/时间轴信号与 FTS5 索引。
+pub fn persist_analyzed_video(
+    tx: &Transaction<'_>,
+    library_id: &str,
+    asset_id: &str,
+    data: &AnalyzedVideo,
+    now: &str,
+) -> Result<Value> {
+    tx.execute(
+        "UPDATE logical_assets
+         SET duration_ms = ?1, width = COALESCE(width, ?2), height = COALESCE(height, ?3), updated_at = ?4
+         WHERE asset_id = ?5",
+        params![data.probe.duration_ms as i64, data.probe.width as i64, data.probe.height as i64, now, asset_id],
+    )?;
+    tx.execute("DELETE FROM analysis_video_segments WHERE asset_id = ?1", [asset_id])?;
+
+    let mut timeline_json = Vec::with_capacity(data.segments.len());
+    for (idx, seg) in data.segments.iter().enumerate() {
+        let obj_json = serde_json::to_string(&seg.objects)?;
+        let blob = seg.embedding.as_deref().map(siglip2::encode_f32_blob);
+        tx.execute(
+            "INSERT INTO analysis_video_segments(
+                asset_id, segment_idx, library_id, start_ms, end_ms, keyframe_ms,
+                sharpness_score, has_audio_activity, ocr_text, objects_json, vector_blob, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                asset_id, idx as i64, library_id, seg.start_ms as i64, seg.end_ms as i64,
+                seg.keyframe_ms as i64, seg.sharpness_score as f64, i64::from(seg.has_audio),
+                seg.ocr_text, obj_json, blob, now
+            ],
+        )?;
+        timeline_json.push(json!({
+            "segment_idx": idx, "start_ms": seg.start_ms, "end_ms": seg.end_ms,
+            "keyframe_ms": seg.keyframe_ms, "sharpness_score": (seg.sharpness_score * 10.0).round() / 10.0,
+            "has_audio_activity": seg.has_audio, "ocr_text": seg.ocr_text, "objects": seg.objects,
+        }));
+    }
+
+    if let Some(ref vec) = data.mean_embedding {
+        siglip2::persist_semantic_vector(tx, library_id, asset_id, vec, now)?;
+        if let Ok(lexicon) = crate::semantic_tags::load_lexicon_rows(tx) {
+            if !lexicon.is_empty() {
+                let _ = crate::semantic_tags::infer_and_persist_auto_tags(
+                    tx, library_id, asset_id, vec, &lexicon, now,
+                );
+            }
+        }
+    }
+    tx.execute(
+        "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
+         SELECT asset_id, primary_filename, coalesce(location_label, ''), '', '', '' FROM logical_assets a
+         WHERE asset_id = ?1 AND NOT EXISTS (SELECT 1 FROM fts_asset_search f WHERE f.asset_id = a.asset_id)",
+        [asset_id],
+    )?;
+    if !data.summary_ocr.is_empty() {
+        upsert_signal(
+            tx, &format!("signal-{asset_id}-video-ocr"), asset_id, "ocr_text", "apple_vision_video",
+            "1", Some(0.9), Some(&data.summary_ocr),
+            &json!({"extractor": "apple_vision_video", "segments": timeline_json}).to_string(), now,
+        )?;
+        tx.execute("UPDATE fts_asset_search SET ocr_text = ?1 WHERE asset_id = ?2", params![tokenize(&data.summary_ocr), asset_id])?;
+    }
+
+    let avg_sharp = if data.segments.is_empty() {
+        0.0
+    } else {
+        data.segments.iter().map(|s| s.sharpness_score).sum::<f32>() / data.segments.len() as f32
+    };
+    let timeline_payload = json!({
+        "pipeline": "avfoundation_photo_reuse_v1",
+        "duration_ms": data.probe.duration_ms,
+        "width": data.probe.width,
+        "height": data.probe.height,
+        "fps": (data.probe.fps * 100.0).round() / 100.0,
+        "has_audio": data.probe.has_audio,
+        "sampled_frames": data.sampled_frames,
+        "kept_segments": data.segments.len(),
+        "dropped_blurry": data.dropped_blurry,
+        "merged_redundant": data.merged_redundant,
+        "audio_activity_segments": data.audio_ranges.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
+        "asr_status": data.transcript.status,
+        "asr_locale": data.transcript.locale,
+        "asr_segment_count": data.transcript.segments.len(),
+        "segments": timeline_json,
+    });
+    let summary = format!(
+        "视频 {:.1}s · {} 关键段 · {}",
+        data.probe.duration_ms as f64 / 1000.0,
+        data.segments.len(),
+        if data.obj_summary.is_empty() { "已索引" } else { &data.obj_summary }
+    );
+    upsert_signal(
+        tx, &format!("signal-{asset_id}-video-timeline"), asset_id, "exif_extended",
+        "potags_video_timeline", "1", Some(1.0), Some(&summary), &timeline_payload.to_string(), now,
+    )?;
+    speech_asr::persist_video_transcript(tx, library_id, asset_id, &data.transcript, now)?;
+    let is_blurry = avg_sharp > 0.0 && avg_sharp < 38.0;
+    upsert_signal(
+        tx, &format!("signal-{asset_id}-quality"), asset_id, "quality_score",
+        "potags_video_quality", "1", Some((avg_sharp / 250.0).clamp(0.0, 1.0)),
+        Some(&format!("视频代表帧均锐度 {:.1}", avg_sharp)),
+        &json!({
+            "sharpness_score": (avg_sharp * 10.0).round() / 10.0,
+            "is_blurry": is_blurry,
+            "blur_reason": if is_blurry { "motion_or_defocus" } else { "none" },
+        }).to_string(),
+        now,
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at)
+         VALUES(?1, ?2, ?3, 'done', ?4)",
+        params![asset_id, CAP_VIDEO_TIMELINE.0, CAP_VIDEO_TIMELINE.1, now],
+    )?;
+    advance_job(tx, library_id, "ocr_extract", false, now)?;
+    advance_job(tx, library_id, "ai_provenance", false, now)?;
+    if data.run_siglip {
+        advance_job(tx, library_id, "semantic_embed", data.mean_embedding.is_none(), now)?;
+    }
+    Ok(timeline_payload)
+}
+
+/// 根据自然语言语义向量在已索引视频的时间轴分段中定位最匹配的秒级区间 `[start_ms, end_ms]`。
+pub fn best_matching_segment(
+    conn: &Connection,
+    asset_id: &str,
+    query_vec: &[f32],
+) -> Result<Option<(u64, u64, f32)>> {
+    let mut stmt = conn.prepare(
+        "SELECT start_ms, end_ms, vector_blob FROM analysis_video_segments
+         WHERE asset_id = ?1 AND vector_blob IS NOT NULL",
+    )?;
+    let mut best: Option<(u64, u64, f32)> = None;
+    let mut rows = stmt.query([asset_id])?;
+    while let Some(row) = rows.next()? {
+        let (s, e, blob): (i64, i64, Vec<u8>) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        let score = siglip2::dot_product(query_vec, &siglip2::decode_f32_blob(&blob));
+        if best.as_ref().is_none_or(|b| score > b.2) {
+            best = Some((s.max(0) as u64, e.max(0) as u64, score));
+        }
+    }
+    Ok(best)
+}
+
+impl Engine {
+    pub(crate) fn run_video_analysis_batch(&self, library_id: &str, max: usize) -> Result<usize> {
+        let (vcap, vver) = CAP_VIDEO_TIMELINE;
+        let sql = format!(
+            "SELECT f.asset_id, r.abs_path, f.rel_path FROM file_instances f
+             JOIN watch_roots r ON r.root_id = f.watch_root_id
+             JOIN logical_assets a ON a.asset_id = f.asset_id
+             WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
+               AND f.hash_state = 'verified' AND a.media_kind = 'video'
+               AND a.vault_state = 'none' AND a.is_deleted = 0
+               AND NOT EXISTS (
+                   SELECT 1 FROM analysis_capability_state c
+                   WHERE c.asset_id = f.asset_id AND c.capability = '{vcap}' AND c.model_version = '{vver}'
+               )
+             ORDER BY f.created_at LIMIT ?2"
+        );
+        let pending = pending_asset_paths(&self.db.lock().unwrap().conn, &sql, library_id, max)?;
+        if !pending.is_empty() && siglip2::text_available() {
+            let _ = self.load_or_build_lexicon();
+        }
+        let mut processed = 0;
+        for (asset_id, path) in pending {
+            let analyzed = extract_and_analyze_video(&path);
+            let mut db = self.db.lock().unwrap();
+            let tx = db.tx()?;
+            let now = Database::now();
+            match analyzed {
+                Ok(data) => { persist_analyzed_video(&tx, library_id, &asset_id, &data, &now)?; }
+                Err(_) => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at)
+                         VALUES(?1, ?2, ?3, 'failed', ?4)",
+                        params![asset_id, vcap, vver, now],
+                    )?;
+                    advance_job(&tx, library_id, "ocr_extract", true, &now)?;
+                    advance_job(&tx, library_id, "ai_provenance", true, &now)?;
+                }
+            }
+            tx.commit()?;
+            processed += 1;
+        }
+        Ok(processed)
+    }
+}

@@ -1,0 +1,372 @@
+import SwiftUI
+import AppKit
+import AVFoundation
+import VisionKit
+import POTagsCore
+
+/// 沉浸式全出血单图大图浏览：
+/// - 连续胶片带（Continuous Filmstrip）并排平推切图：左图左移、右图同步紧跟左移，绝不叠层、快速连点绝不卡死；
+/// - 普通大图与沉浸全屏共享同一实例，同步隐藏控件与窗口工具栏，沉浸态悬停显示右上角极简缩小键与左右翻页箭头。
+public struct LightboxDetailView: View {
+    @Environment(\.colorScheme) var colorScheme
+    @Environment(\.accessibilityReduceMotion) var reduceMotion
+    @Bindable var store: AppStore
+    let asset: AssetSummary
+    let leadingSafeInset: CGFloat
+    let fixedSlideWidth: CGFloat
+    let isImmersiveOverlay: Bool
+    let isSystemFullScreen: Bool
+
+    @ViewState var loadedAssetId: String = ""
+    @ViewState var previewImage: CGImage?
+    @ViewState var highResImage: CGImage?
+    @ViewState var animatedPageIndex: CGFloat = 0
+    @ViewState var hasInitializedPageIndex: Bool = false
+    @ViewState var currentZoomScale: CGFloat = 1.0
+    @ViewState var isActivelyZooming: Bool = false
+
+    @ViewState var livePlayer: AVPlayer?
+    @ViewState var videoPlayer: AVPlayer?
+    @ViewState var isPlayingLivePhoto: Bool = false
+    @ViewState var hasLiveVideo: Bool = false
+    @ViewState var endObserver: NSObjectProtocol?
+    @ViewState var isHoveringCanvas: Bool = false
+    @ViewState var liveTextAnalysis: ImageAnalysis?
+    @ViewState var liveTextCache: [String: ImageAnalysis] = [:]
+    @ViewState var liveTextCacheOrder: [String] = []
+    @ViewState var isLiveTextHighlighted: Bool = false
+    @ViewState var activeLUT: DiscoveredLUTItem?
+    @ViewState var detectedColorProfile: DetectedMediaColorProfile?
+    @ViewState var isLUTEnabled: Bool = false
+    @ViewState var hasManualLUTOverride: Bool = false
+    @ViewState var lutRestoredImage: CGImage?
+    @ViewState var activeVideoLUTComposition: AVVideoComposition?
+
+    public init(
+        store: AppStore,
+        asset: AssetSummary,
+        leadingSafeInset: CGFloat = 0,
+        fixedSlideWidth: CGFloat = 1000,
+        isImmersiveOverlay: Bool = false,
+        isSystemFullScreen: Bool = false
+    ) {
+        self.store = store
+        self.asset = asset
+        self.leadingSafeInset = leadingSafeInset
+        self.fixedSlideWidth = fixedSlideWidth
+        self.isImmersiveOverlay = isImmersiveOverlay
+        self.isSystemFullScreen = isSystemFullScreen
+    }
+
+    var currentIndex: Int {
+        store.assetIndexById[asset.assetId] ?? 0
+    }
+
+    var targetDetailPixels: Int {
+        store.preferences.lightboxQuality.maxPixelSize
+    }
+
+    private var resolvedDisplayedImage: CGImage? {
+        if loadedAssetId == asset.assetId {
+            if isLUTEnabled, activeLUT != nil, let restored = lutRestoredImage {
+                return restored
+            }
+            if let img = highResImage ?? previewImage {
+                return img
+            }
+        }
+        if let path = store.localFilePathMap[asset.assetId] ?? store.allFilePathMap[asset.assetId] {
+            return ThumbnailCache.shared.cachedMemoryImage(
+                for: path,
+                maxPixelSize: targetDetailPixels,
+                fallbackPixelSize: 360
+            )
+        }
+        return nil
+    }
+
+    private var shouldHideChromeForZoom: Bool {
+        isActivelyZooming || (store.preferences.hideChromeOnZoom && currentZoomScale > 1.05)
+    }
+
+    private var showChrome: Bool {
+        !isImmersiveOverlay && !shouldHideChromeForZoom
+    }
+
+    private var visibleFilmstripIndices: [Int] {
+        guard !store.assets.isEmpty else { return [] }
+        let lo = max(0, currentIndex - 1)
+        let hi = min(store.assets.count - 1, currentIndex + 1)
+        return Array(lo...hi)
+    }
+
+    private func cachedImageForFilmstrip(asset item: AssetSummary) -> CGImage? {
+        if item.assetId == asset.assetId {
+            return resolvedDisplayedImage
+        }
+        if let path = store.localFilePathMap[item.assetId] ?? store.allFilePathMap[item.assetId] {
+            let primarySize = item.mediaKind == .video ? 512 : targetDetailPixels
+            return ThumbnailCache.shared.cachedMemoryImage(
+                for: path,
+                maxPixelSize: primarySize,
+                fallbackPixelSize: 360
+            )
+        }
+        return nil
+    }
+
+    public var body: some View {
+        let slideStride = max(600, fixedSlideWidth) + 24
+        let effectivePage = hasInitializedPageIndex ? animatedPageIndex : CGFloat(currentIndex)
+        let activeDetail = store.selectionState.validDetail(for: asset.assetId)
+        let privacyGuard = PrivacyGuardPresentation.parse(asset: asset, detail: activeDetail)
+        let isSensitiveAsset = PrivacyGuardPresentation.requiresSensitiveBlur(for: asset, detail: activeDetail)
+        let isSensitiveProtected = store.isSensitiveContentProtected(for: asset, detail: activeDetail)
+        ZStack {
+            (isImmersiveOverlay ? Color(hex: 0x0C0C0E) : POTagsTheme.canvas(for: colorScheme))
+                .ignoresSafeArea()
+
+            // Continuous Filmstrip Carousel: 整条胶片带统一刚性平推，内部槽位禁用叠放淡化，与外层 Chrome 动画 100% 隔离
+            ZStack {
+                ForEach(visibleFilmstripIndices, id: \.self) { idx in
+                    let item = store.assets[idx]
+                    Group {
+                        if idx == currentIndex {
+                            LightboxMediaStage(
+                                asset: item,
+                                displayedImage: resolvedDisplayedImage,
+                                videoPlayer: loadedAssetId == item.assetId ? videoPlayer : nil,
+                                livePlayer: loadedAssetId == item.assetId ? livePlayer : nil,
+                                isPlayingLivePhoto: isPlayingLivePhoto,
+                                isImmersive: isImmersiveOverlay,
+                                liveTextAnalysis: liveTextAnalysis,
+                                isLiveTextHighlighted: $isLiveTextHighlighted,
+                                searchMatch: store.searchHighlightState.match(for: item.assetId),
+                                isSearchHighlightVisible: store.searchHighlightState.isOverlayVisible,
+                                onToggleSearchHighlight: {
+                                    withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                                        store.searchHighlightState.isOverlayVisible.toggle()
+                                    }
+                                },
+                                zoomCommand: store.lightboxZoomCommand,
+                                videoSeekCommand: store.daemonBridge.videoSeekCommand,
+                                onZoomStateChange: { zoom, pinching in
+                                    if abs(currentZoomScale - zoom) > 0.01 {
+                                        currentZoomScale = zoom
+                                    }
+                                    if isActivelyZooming != pinching {
+                                        isActivelyZooming = pinching
+                                    }
+                                },
+                                onSingleTap: {
+                                    store.toggleImmersivePreview()
+                                }
+                            )
+                            .transition(.identity)
+                        } else if let neighborImg = cachedImageForFilmstrip(asset: item) {
+                            Image(decorative: neighborImg, scale: 1.0)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .allowsHitTesting(false)
+                                .transition(.identity)
+                        } else {
+                            Color.clear
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .allowsHitTesting(false)
+                                .transition(.identity)
+                        }
+                    }
+                    .id(item.assetId)
+                    .transaction { $0.animation = nil }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .offset(x: CGFloat(idx) * slideStride)
+                }
+            }
+            .offset(x: reduceMotion ? (-CGFloat(currentIndex) * slideStride) : (-effectivePage * slideStride))
+            .blur(radius: isSensitiveProtected ? 34 : 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+
+            if isSensitiveProtected {
+                SensitiveLightboxOverlay(
+                    headline: privacyGuard?.protectionHeadline ?? "可能包含私密、裸露或敏感画面",
+                    canMoveToVault: true,
+                    canMarkSafe: privacyGuard?.suggestVault == true || isSensitiveAsset,
+                    onReveal: {
+                        withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                            store.vaultState.toggleSensitiveReveal(asset.assetId)
+                        }
+                    },
+                    onMoveToVault: {
+                        Task { await store.requestMoveAssetsToVault([asset.assetId]) }
+                    },
+                    onMarkSafe: {
+                        Task { await store.markAssetsPrivacySafe([asset.assetId]) }
+                    }
+                )
+                .zIndex(15)
+            }
+
+            // 独立 Chrome 浮层容器：将显隐动画严格局限在控件层，绝不污染底层胶片带平推
+            ZStack {
+                if showChrome {
+                    VStack {
+                        LightboxTopBar(
+                            store: store,
+                            asset: asset,
+                            currentIndex: currentIndex,
+                            totalCount: store.assets.count,
+                            hasLiveVideo: hasLiveVideo,
+                            isPlayingLivePhoto: isPlayingLivePhoto,
+                            isSystemFullScreen: isSystemFullScreen,
+                            zoomScale: currentZoomScale,
+                            canRehideSensitive: isSensitiveAsset && !isSensitiveProtected && store.preferences.enableSensitiveContentBlur,
+                            canMarkPrivacySafe: privacyGuard?.suggestVault == true || isSensitiveAsset,
+                            activeLUT: activeLUT,
+                            isLUTEnabled: isLUTEnabled,
+                            detectedColorProfile: detectedColorProfile,
+                            searchMatch: store.searchHighlightState.isOverlayVisible ? store.searchHighlightState.match(for: asset.assetId) : nil,
+                            onClose: {
+                                stopAllPlayers()
+                                store.closeLightbox()
+                            },
+                            onToggleImmersive: { store.toggleSystemFullscreenPreview() },
+                            onResetZoom: { store.dispatchLightboxZoom(.reset) },
+                            onToggleLivePhoto: { toggleLivePhotoPlayback() },
+                            onToggleLUT: { toggleGlobalLUTRestoreMode() },
+                            onSelectLUT: { selectManualLUT($0) },
+                            onRehideSensitive: {
+                                withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                                    store.vaultState.toggleSensitiveReveal(asset.assetId)
+                                }
+                            },
+                            onSpacePressed: { handleSpaceAction() }
+                        )
+                        .padding(.leading, 18 + leadingSafeInset)
+                        .padding(.trailing, 18)
+                        .padding(.top, 14)
+
+                        Spacer()
+                    }
+                    .transition(.opacity)
+                } else {
+                    LightboxHiddenShortcutBridge(
+                        canGoPrev: currentIndex > 0,
+                        canGoNext: currentIndex < store.assets.count - 1,
+                        onEscape: { handleEscapeAction() },
+                        onPrev: { performSlideNavigation(delta: -1) },
+                        onNext: { performSlideNavigation(delta: 1) },
+                        onSpace: handleSpaceAction
+                    )
+
+                    if isSystemFullScreen && isImmersiveOverlay && isHoveringCanvas && !shouldHideChromeForZoom {
+                        LightboxImmersiveExitBar {
+                            store.toggleSystemFullscreenPreview()
+                        }
+                        .transition(.opacity)
+                    }
+                }
+
+                if currentZoomScale > 1.05 && !isActivelyZooming {
+                    VStack {
+                        Spacer()
+                        Button {
+                            store.dispatchLightboxZoom(.reset)
+                        } label: {
+                            Text(String(format: "%.1f× · 还原", currentZoomScale))
+                                .font(POTagsTheme.fontFootnoteMedium)
+                                .monospacedDigit()
+                                .padding(.horizontal, 14)
+                        }
+                        .buttonStyle(FloatingGlassControlButtonStyle(size: 34))
+                        .padding(.bottom, 22)
+                    }
+                    .transition(.opacity)
+                }
+
+                if showChrome && isHoveringCanvas {
+                    LightboxDirectionalArrows(
+                        canGoPrev: currentIndex > 0,
+                        canGoNext: currentIndex < store.assets.count - 1,
+                        onPrev: { performSlideNavigation(delta: -1) },
+                        onNext: { performSlideNavigation(delta: 1) }
+                    )
+                    .transition(.opacity)
+                }
+
+                if liveTextAnalysis != nil && !isPlayingLivePhoto && showChrome && asset.mediaKind != .video {
+                    let ocrSearchHit = store.searchHighlightState.isOverlayVisible
+                        && (store.searchHighlightState.match(for: asset.assetId)?.matchedBadges.contains(.ocrText) == true)
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            Button {
+                                withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                                    isLiveTextHighlighted.toggle()
+                                }
+                            } label: {
+                                Image(systemName: "text.viewfinder")
+                                    .font(POTagsTheme.iconRegular)
+                                    .foregroundStyle(
+                                        ocrSearchHit
+                                            ? POTagsTheme.searchHighlightInk
+                                            : (isLiveTextHighlighted ? Color.accentColor : Color.primary)
+                                    )
+                                    .frame(width: 38, height: 38)
+                                    .background {
+                                        if ocrSearchHit {
+                                            Circle().fill(POTagsTheme.searchHighlightYellow)
+                                        }
+                                    }
+                            }
+                            .buttonStyle(FloatingGlassControlButtonStyle(isCircle: true, size: 38))
+                            .help(isLiveTextHighlighted ? "取消高亮图中文字" : "实况文本 · 高亮并选取图中文字")
+                            .padding(.trailing, 20)
+                            .padding(.bottom, 18)
+                        }
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: showChrome)
+            .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: isHoveringCanvas)
+            .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: liveTextAnalysis != nil)
+            .animation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion), value: isSensitiveProtected)
+        }
+        .background(
+            LightboxKeyboardMonitor(
+                onSpace: { handleSpaceAction() },
+                onLeft: { performSlideNavigation(delta: -1) },
+                onRight: { performSlideNavigation(delta: 1) },
+                onEscape: { handleEscapeAction() }
+            )
+            .allowsHitTesting(false)
+        )
+        .onAppear {
+            animatedPageIndex = CGFloat(currentIndex)
+            hasInitializedPageIndex = true
+        }
+        .onChange(of: currentIndex) { _, nextIdx in
+            if !hasInitializedPageIndex {
+                animatedPageIndex = CGFloat(nextIdx)
+                hasInitializedPageIndex = true
+            } else {
+                withAnimation(POTagsTheme.motion(POTagsTheme.springPage, reduceMotion: reduceMotion)) {
+                    animatedPageIndex = CGFloat(nextIdx)
+                }
+            }
+        }
+        .onChange(of: store.preferences.enableAutoLUTRestore) { _, enabled in
+            syncGlobalLUTRestoreMode(enabled)
+        }
+        .onHover { isHoveringCanvas = $0 }
+        .task(id: "\(asset.assetId)-\(asset.isOnline)-\(targetDetailPixels)") {
+            await loadMediaForCurrentAsset()
+        }
+        .onDisappear {
+            stopAllPlayers()
+        }
+    }
+}

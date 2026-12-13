@@ -1,0 +1,389 @@
+import SwiftUI
+import AppKit
+import POTagsCore
+
+/// 传统 Apple Photos 无边界沉浸照片墙：
+/// - 柔和深炭灰画布 + 顶部渐进模糊与拖拽保护区 + 隐形悬停滚动条；
+/// - 支持 Ctrl/⌘ + 滚轮与双指捏合实时缩放网格密度；消除初始加载从左下角弹出的布局动画。
+public struct PhotoGridView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Bindable var store: AppStore
+    let onBackFromPerson: (() -> Void)?
+    let leadingSafeInset: CGFloat
+
+    @ViewState private var estimatedColumns: Int = 5
+    @ViewState private var containerWidth: CGFloat = 1040
+    @ViewState private var pinchStartSize: Double?
+    @ViewState private var filterFadeOpacity: Double = 1.0
+    @ViewState private var layoutMetrics = PhotoGridLayoutMetrics()
+    @ViewState private var marqueeOverlay = MarqueeOverlayState()
+    @ViewState private var marqueeStart: CGPoint?
+    @ViewState private var marqueeSuppressed: Bool = false
+    @ViewState private var isNativeDragLocked: Bool = false
+    @ViewState private var marqueeBaseSelection: Set<String> = []
+    @ViewState private var isSearchOrbExpanded: Bool = false
+    @ViewState private var displayedGridLimit: Int = 400
+    @FocusState private var isGridFocused: Bool
+
+    public init(store: AppStore, onBackFromPerson: (() -> Void)? = nil, leadingSafeInset: CGFloat = 0) {
+        self.store = store; self.onBackFromPerson = onBackFromPerson; self.leadingSafeInset = leadingSafeInset
+    }
+
+    private var activePersonId: String? {
+        if case .person(let pid) = store.selection { return pid }
+        return nil
+    }
+
+    private var columns: [GridItem] {
+        let usable = max(240, containerWidth - 20)
+        let count = max(2, Int((usable + 2) / (store.gridItemSize + 2)))
+        return Array(repeating: GridItem(.flexible(), spacing: 2), count: count)
+    }
+
+    public var body: some View {
+        ZStack(alignment: .top) {
+            POTagsTheme.canvas(for: colorScheme)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    store.selectionState.clear()
+                }
+
+            let isFavoritesView = store.selection == .album("smart-favorites")
+                && store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !store.gridFilter.isActive
+            let isDuplicatesGroupedView = store.selection == .album("smart-duplicates")
+                && store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !store.gridFilter.isActive
+                && !store.gridItems.isEmpty
+            let isPrivacyReviewView = store.selection == .album("smart-privacy-review")
+                && store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !store.gridFilter.isActive
+            let hasFavoritePeople = isFavoritesView && !store.favoritePeople.isEmpty
+            let hasTopBanner = hasFavoritePeople || (isPrivacyReviewView && !store.gridItems.isEmpty)
+            let isCompactCell = store.gridItemSize < 110
+
+            if store.gridItems.isEmpty && !hasFavoritePeople && !store.isLoadingAssets {
+                PhotoGridEmptyStateView(store: store, onBackFromPerson: onBackFromPerson)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            if hasFavoritePeople {
+                                FavoritePeopleStripView(store: store)
+                                    .padding(.top, 76)
+                                if !store.gridItems.isEmpty {
+                                    Text("收藏的照片")
+                                        .font(POTagsTheme.fontTitle3)
+                                        .foregroundStyle(.primary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.bottom, 10)
+                                }
+                            } else if isPrivacyReviewView && !store.gridItems.isEmpty {
+                                PrivacyReviewHeaderStrip(
+                                    itemCount: store.gridItems.count,
+                                    vaultState: store.vaultState,
+                                    onSelectAll: { store.selectAllGridAssets() }
+                                )
+                            }
+
+                            if isDuplicatesGroupedView {
+                                DuplicateGroupsGridView(
+                                    store: store,
+                                    columns: columns,
+                                    dragURLsProvider: { dragURLs(for: $0) },
+                                    onPrimaryTap: { handlePrimaryTap(assetId: $0) },
+                                    onToggleSelect: { isGridFocused = true; store.handleGridSelection(assetId: $0, commandPressed: true, shiftPressed: false) },
+                                    onDragInteractionActive: { handleDragInteractionActive($0) },
+                                    onDragWillBegin: { cancelMarquee() }
+                                )
+                            } else if store.preferences.groupByMonth && !store.gridItems.isEmpty {
+                                let activeSearchMatches = store.searchHighlightState.activeQuery.isEmpty ? nil : store.searchHighlightState.matchesByAssetId
+                                PhotoGridMonthGroupedView(
+                                    store: store, columns: columns, hasTopBanner: hasTopBanner,
+                                    isViewingUserAlbum: store.isViewingUserAlbum, isViewingPrivacyReview: isPrivacyReviewView,
+                                    isCompactCell: isCompactCell, currentPersonId: activePersonId,
+                                    activeSearchMatches: activeSearchMatches, dragURLsProvider: { dragURLs(for: $0) },
+                                    onDragInteractionActive: { handleDragInteractionActive($0) },
+                                    onDragWillBegin: { cancelMarquee() }, onPrimaryTap: { handlePrimaryTap(assetId: $0) },
+                                    onToggleSelect: { isGridFocused = true; store.handleGridSelection(assetId: $0, commandPressed: true, shiftPressed: false) }
+                                )
+                                .opacity(filterFadeOpacity)
+                                .transition(.opacity)
+                            } else if !store.gridItems.isEmpty {
+                                let isViewingUserAlbum = store.isViewingUserAlbum
+                                let currentPersonId = activePersonId
+                                let thumbBucket = store.thumbnailBucketPixelSize
+                                let blurEnabled = store.preferences.enableSensitiveContentBlur
+                                let vaultState = store.vaultState
+                                let activeSearchMatches = store.searchHighlightState.activeQuery.isEmpty
+                                    ? nil
+                                    : store.searchHighlightState.matchesByAssetId
+                                let gridCols = columns
+                                let visibleItems = Array(store.gridItems.prefix(displayedGridLimit))
+                                let expandThreshold = max(0, visibleItems.count - 80)
+                                LazyVGrid(columns: gridCols, spacing: 2) {
+                                    ForEach(Array(visibleItems.enumerated()), id: \.element.id) { idx, item in
+                                        PhotoGridCell(
+                                            item: item,
+                                            thumbnailPixelSize: thumbBucket,
+                                            selectionState: store.selectionState,
+                                            preferences: store.preferences,
+                                            isViewingUserAlbum: isViewingUserAlbum,
+                                            isViewingPerson: currentPersonId != nil,
+                                            isViewingPrivacyReview: isPrivacyReviewView,
+                                            isCompactCell: isCompactCell,
+                                            isSensitiveProtected: blurEnabled && item.isSensitiveBlurred && !vaultState.isSensitiveRevealed(item.assetId),
+                                            searchMatch: activeSearchMatches?[item.assetId],
+                                            dragFileURLsProvider: { dragURLs(for: item) },
+                                            onDragInteractionActive: { handleDragInteractionActive($0) },
+                                            onDragWillBegin: { cancelMarquee() },
+                                            onPrimaryTap: { handlePrimaryTap(assetId: item.assetId) },
+                                            onToggleSelect: {
+                                                isGridFocused = true
+                                                store.handleGridSelection(assetId: item.assetId, commandPressed: true, shiftPressed: false)
+                                            },
+                                            onToggleFavorite: { Task { await store.toggleFavorite(assetId: item.assetId) } },
+                                            onOpenLightbox: { store.openLightbox(assetId: item.assetId) },
+                                            onRevealInFinder: { Task { await store.revealInFinder(assetId: item.assetId) } },
+                                            onExport: {
+                                                if !store.selectionState.isSelected(item.assetId) {
+                                                    store.selectionState.selectSingle(item.assetId)
+                                                }
+                                                store.exportInitialTab = 0
+                                                store.showExportSheet = true
+                                            },
+                                            onRemoveFromAlbum: {
+                                                Task { await store.removeAssetsFromCurrentAlbum(contextTargets(for: item.assetId)) }
+                                            },
+                                            onRemoveFromPerson: currentPersonId.map { pid in
+                                                { Task { await store.unassignAssetFromPerson(assetId: item.assetId, personId: pid) } }
+                                            },
+                                            onMoveToVault: {
+                                                Task { await store.requestMoveAssetsToVault(contextTargets(for: item.assetId)) }
+                                            },
+                                            onMarkPrivacySafe: isPrivacyReviewView ? {
+                                                Task { await store.markAssetsPrivacySafe(contextTargets(for: item.assetId)) }
+                                            } : nil,
+                                            addToAlbumMenu: {
+                                                AnyView(LazyAddToAlbumMenu(store: store, fallbackAssetId: item.assetId))
+                                            }
+                                        )
+                                        .equatable()
+                                        .onAppear {
+                                            store.prefetchAround(assetId: item.assetId)
+                                            if idx >= expandThreshold && displayedGridLimit < store.gridItems.count {
+                                                displayedGridLimit = min(store.gridItems.count, displayedGridLimit + 400)
+                                            }
+                                        }
+                                    }
+                                }
+                                .onGeometryChange(for: CGRect.self) { geo in
+                                    geo.frame(in: .named("photoGridSpace"))
+                                } action: { rect in
+                                    if rect.width > 120 {
+                                        layoutMetrics.gridOrigin = rect.origin
+                                        layoutMetrics.gridWidth = rect.width
+                                        layoutMetrics.columnCount = max(2, Int((rect.width + 2) / (store.gridItemSize + 2)))
+                                    }
+                                }
+                                .transaction { $0.animation = nil }
+                                .opacity(filterFadeOpacity)
+                                .padding(.horizontal, 10)
+                                .padding(.top, hasTopBanner ? 0 : 72)
+                                .padding(.bottom, 76)
+                                .transition(.opacity)
+                            }
+                        }
+                        .animation(POTagsTheme.springSelect, value: store.preferences.groupByMonth)
+                        .overlay {
+                            MarqueeSelectionBoxOverlay(state: marqueeOverlay)
+                        }
+                        .coordinateSpace(name: "photoGridSpace")
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(store.selectionState.isMultiSelectMode && !store.preferences.groupByMonth ? marqueeSelectionGesture : nil)
+                    }
+                    .simultaneousGesture(gridPinchGesture)
+                    .background(
+                        GridCtrlScrollZoomMonitor(isActive: !store.isLightboxOpen) { delta in
+                            let next = max(72, min(280, store.gridItemSize + delta))
+                            if abs(next - store.gridItemSize) > 0.5 {
+                                store.gridItemSize = next
+                            }
+                        }
+                        .allowsHitTesting(false)
+                    )
+                    .onGeometryChange(for: CGFloat.self) { geo in
+                        geo.size.width
+                    } action: { width in
+                        guard !store.isLightboxOpen, width > 120 else { return }
+                        if abs(containerWidth - width) > 1 {
+                            containerWidth = width
+                        }
+                        let usable = max(240, width - 20)
+                        let cols = max(2, Int((usable + 2) / (store.gridItemSize + 2)))
+                        if cols != estimatedColumns { estimatedColumns = cols }
+                    }
+                    .onChange(of: store.selectionState.isMultiSelectMode) { _, active in
+                        if !active { cancelMarquee(); isNativeDragLocked = false }
+                    }
+                    .onChange(of: store.filterFadeNonce) { _, _ in
+                        var instant = Transaction(); instant.disablesAnimations = true
+                        withTransaction(instant) { filterFadeOpacity = 0.84 }
+                        withAnimation(POTagsTheme.springHover) { filterFadeOpacity = 1.0 }
+                    }
+                    .onChange(of: store.gridRefreshNonce) { _, _ in displayedGridLimit = 400 }
+                    .onChange(of: store.selectionState.primarySelectedAssetId) { _, newId in
+                        guard let newId, !store.isLightboxOpen else { return }
+                        if let idx = store.assetIndexById[newId], idx >= displayedGridLimit {
+                            displayedGridLimit = min(store.gridItems.count, idx + 200)
+                        }
+                        withAnimation(POTagsTheme.springHover) { proxy.scrollTo(newId) }
+                    }
+                    .nativeSoftTopEdgeBlur()
+                    .forceOverlayScrollbars(topInset: 64)
+                    .focusable()
+                    .focused($isGridFocused)
+                    .focusEffectDisabled()
+                    .onKeyPress(.leftArrow) { store.moveSelection(delta: -1); return .handled }
+                    .onKeyPress(.rightArrow) { store.moveSelection(delta: 1); return .handled }
+                    .onKeyPress(.upArrow) { store.moveSelection(delta: -estimatedColumns); return .handled }
+                    .onKeyPress(.downArrow) { store.moveSelection(delta: estimatedColumns); return .handled }
+                    .onKeyPress(.return) { openPrimarySelectedInLightbox() }
+                    .onKeyPress(.space) { openPrimarySelectedInLightbox() }
+                    .onKeyPress(characters: CharacterSet(charactersIn: "fF")) { _ in
+                        guard let id = store.selectionState.primarySelectedAssetId else { return .ignored }
+                        Task { await store.toggleFavorite(assetId: id) }
+                        return .handled
+                    }
+                    .onKeyPress(.escape) {
+                        guard store.selectionState.isMultiSelectMode else { return .ignored }
+                        withAnimation(POTagsTheme.springRecede) { store.selectionState.exitMultiSelect() }
+                        return .handled
+                    }
+                    .onKeyPress(.delete) {
+                        guard store.isViewingUserAlbum, !store.selectionState.selectedAssetIds.isEmpty else { return .ignored }
+                        let targets = Array(store.selectionState.selectedAssetIds)
+                        Task { await store.removeAssetsFromCurrentAlbum(targets) }
+                        return .handled
+                    }
+                }
+            }
+
+            // Progressive Edge Blur + Window Drag Guard + Floating Header Bar
+            ZStack(alignment: .top) {
+                ProgressiveTopEdgeBlur(height: 92)
+                PhotoGridHeaderBar(store: store, onBackFromPerson: onBackFromPerson, leadingSafeInset: leadingSafeInset)
+            }
+
+            PhotoGridBottomDock(
+                store: store,
+                containerWidth: containerWidth,
+                isSearchOrbExpanded: $isSearchOrbExpanded
+            )
+        }
+    }
+
+    private func contextTargets(for assetId: String) -> [String] {
+        store.selectionState.isSelected(assetId) ? Array(store.selectionState.selectedAssetIds) : [assetId]
+    }
+
+    private func openPrimarySelectedInLightbox() -> KeyPress.Result {
+        guard let id = store.selectionState.primarySelectedAssetId else { return .ignored }
+        store.openLightbox(assetId: id)
+        return .handled
+    }
+
+    private func handleDragInteractionActive(_ active: Bool) {
+        isNativeDragLocked = active
+        if active { cancelMarquee(); marqueeSuppressed = true } else { marqueeSuppressed = false }
+    }
+
+    private func cancelMarquee() {
+        marqueeStart = nil
+        marqueeOverlay.rect = nil
+        marqueeSuppressed = false
+        marqueeBaseSelection.removeAll()
+    }
+
+    private var marqueeSelectionGesture: some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .named("photoGridSpace"))
+            .onChanged { value in
+                if isNativeDragLocked {
+                    marqueeSuppressed = true
+                    marqueeStart = nil
+                    marqueeOverlay.rect = nil
+                    return
+                }
+                let items = store.gridItems
+                if marqueeStart == nil && !marqueeSuppressed {
+                    layoutMetrics.columnCount = max(2, Int((layoutMetrics.gridWidth + 2) / (store.gridItemSize + 2)))
+                    // O(1) 数学命中检测：起手落在已选照片上立即让位给原图多文件拖拽，绝不清空多选态
+                    if let hitIdx = layoutMetrics.index(at: value.startLocation, itemCount: items.count),
+                       store.selectionState.isSelected(items[hitIdx].assetId) {
+                        marqueeSuppressed = true
+                        return
+                    }
+                    marqueeStart = value.startLocation
+                    let shift = NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false
+                    let cmd = NSApp.currentEvent?.modifierFlags.contains(.command) ?? false
+                    marqueeBaseSelection = (shift || cmd) ? store.selectionState.selectedAssetIds : []
+                }
+                guard !marqueeSuppressed, let start = marqueeStart else { return }
+                let cur = value.location
+                let box = CGRect(
+                    x: min(start.x, cur.x),
+                    y: min(start.y, cur.y),
+                    width: abs(cur.x - start.x),
+                    height: abs(cur.y - start.y)
+                )
+                marqueeOverlay.rect = box
+
+                // O(K) 坐标算术框选：仅遍历实际落入选框内的行列，零字典全表扫描
+                var next = marqueeBaseSelection
+                for idx in layoutMetrics.indices(intersecting: box, itemCount: items.count) {
+                    next.insert(items[idx].assetId)
+                }
+                if store.selectionState.selectedAssetIds != next {
+                    store.selectionState.selectedAssetIds = next
+                    if let first = next.first { store.selectionState.primarySelectedAssetId = first }
+                }
+            }
+            .onEnded { _ in
+                cancelMarquee()
+            }
+    }
+
+    private func dragURLs(for item: AssetGridItem) -> [URL] {
+        resolvePhotoGridDragURLs(for: item, store: store)
+    }
+
+    private var gridPinchGesture: some Gesture {
+        MagnifyGesture()
+            .onChanged { value in
+                let start = pinchStartSize ?? store.gridItemSize
+                if pinchStartSize == nil { pinchStartSize = start }
+                store.gridItemSize = max(72, min(280, start * value.magnification))
+            }
+            .onEnded { _ in
+                pinchStartSize = nil
+            }
+    }
+
+    private func handlePrimaryTap(assetId: String) {
+        isGridFocused = true
+        let flags = NSApp.currentEvent?.modifierFlags ?? []
+        let commandPressed = flags.contains(.command)
+        let shiftPressed = flags.contains(.shift)
+
+        if commandPressed || shiftPressed || store.selectionState.isMultiSelectMode {
+            store.handleGridSelection(assetId: assetId, commandPressed: commandPressed || !shiftPressed, shiftPressed: shiftPressed)
+        } else if store.preferences.gridTapBehavior == .selectOnly {
+            store.selectionState.focusSingle(assetId)
+            if store.showInspector {
+                store.triggerSelectedAssetDetailRefresh()
+            }
+        } else {
+            store.openLightbox(assetId: assetId)
+        }
+    }
+}

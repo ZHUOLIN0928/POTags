@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# POTags v2 开发期 0.5 秒 Spotlight 秒搜轻装脚本
+# 用法：bash code/scripts/install-dev-app.sh [可选: 二进制路径] [可选: .icns 图标路径]
+# 效果：在 ~/Applications/POTags.app 创建/更新标准 macOS App 包并刷新 Spotlight 索引，
+#       开发期改完代码只需重新编译后执行本脚本（0.5 秒），无需每次打 .dmg。
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CODE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+source "$SCRIPT_DIR/dev-env.sh"
+
+APP_NAME="POTags"
+BUNDLE_ID="com.potags.app"
+APP_VERSION="2.0.0-dev"
+INSTALL_DIR="${POTAGS_DEV_APP_DIR:-$HOME/Applications}"
+APP_BUNDLE="$INSTALL_DIR/${APP_NAME}.app"
+
+# 1. 自动寻找最新编译的 POTagsApp 二进制（优先显式参数 -> release -> debug）
+BIN_PATH="${1:-}"
+if [[ -z "$BIN_PATH" ]]; then
+  if [[ -x "$POTAGS_SWIFT_BUILD/release/POTagsApp" ]]; then
+    BIN_PATH="$POTAGS_SWIFT_BUILD/release/POTagsApp"
+  elif [[ -x "$POTAGS_SWIFT_BUILD/debug/POTagsApp" ]]; then
+    BIN_PATH="$POTAGS_SWIFT_BUILD/debug/POTagsApp"
+  else
+    echo "[ERROR] 未找到已编译的 POTagsApp，请先执行 swift build。" >&2
+    exit 1
+  fi
+fi
+
+ICON_PATH="${2:-$CODE_ROOT/apple-app/Resources/AppIcon.icns}"
+
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+
+# 2. 写入标准 macOS Info.plist（让 Spotlight、Dock、通知与窗口标题完整识别）
+cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleDisplayName</key>
+    <string>POTags</string>
+    <key>CFBundleExecutable</key>
+    <string>POTagsApp</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>${BUNDLE_ID}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>POTags</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${APP_VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>$(date +%Y%m%d%H%M)</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.photography</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+</dict>
+</plist>
+EOF
+
+# 3. 同步最新可执行文件（拷贝避免跨外置盘卸载失效，且耗时 <0.2s）
+cp -f "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/POTagsApp"
+chmod +x "$APP_BUNDLE/Contents/MacOS/POTagsApp"
+
+# 4. 如有 .icns 与亮/暗色动态 Dock 图标资源则写入 Resources/
+if [[ -f "$ICON_PATH" ]]; then
+  cp -f "$ICON_PATH" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
+ICON_DIR="$(dirname "$ICON_PATH")"
+for extra_icon in AppIcon-Dark.icns AppIcon-Light.png AppIcon-Dark.png; do
+  if [[ -f "$ICON_DIR/$extra_icon" ]]; then
+    cp -f "$ICON_DIR/$extra_icon" "$APP_BUNDLE/Contents/Resources/$extra_icon"
+  fi
+done
+
+# 5. Ad-hoc 本地签名（防止 macOS Gatekeeper 阻拦，同时保持 Dock/权限锚定稳定）
+codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+
+# 6. 主动唤醒 Spotlight 与 LaunchServices 刷新索引
+touch "$APP_BUNDLE"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_BUNDLE" >/dev/null 2>&1 || true
+mdimport "$APP_BUNDLE" >/dev/null 2>&1 || true
+
+echo "[OK] Spotlight 开发壳已同步: $APP_BUNDLE"
+echo "     二进制来源: $BIN_PATH"
