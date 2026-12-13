@@ -16,15 +16,18 @@ const CAP_YOLOX: (&str, &str) = ("yolox", "2022nov");
 const CAP_FACES: (&str, &str) = ("faces_sface", "yunet_sface_v1");
 const CAP_SIGLIP2: (&str, &str) = ("siglip2", siglip2::SIGLIP2_MODEL_NAME);
 
-fn active_capabilities() -> Vec<(&'static str, &'static str)> {
-    let mut caps = vec![CAP_CORE, CAP_QUALITY, crate::privacy_guard::CAP_PRIVACY_GUARD];
-    if crate::onnx_analysis::yolo_available() {
-        caps.push(CAP_YOLOX);
+fn active_capabilities_filtered(pause_core: bool, pause_siglip: bool) -> Vec<(&'static str, &'static str)> {
+    let mut caps = Vec::new();
+    if !pause_core {
+        caps.extend_from_slice(&[CAP_CORE, CAP_QUALITY, crate::privacy_guard::CAP_PRIVACY_GUARD]);
+        if crate::onnx_analysis::yolo_available() {
+            caps.push(CAP_YOLOX);
+        }
+        if crate::onnx_analysis::faces_available() {
+            caps.push(CAP_FACES);
+        }
     }
-    if crate::onnx_analysis::faces_available() {
-        caps.push(CAP_FACES);
-    }
-    if siglip2::vision_available() {
+    if !pause_siglip && siglip2::vision_available() {
         caps.push(CAP_SIGLIP2);
         if siglip2::text_available() {
             caps.push(CAP_AUTO_TAGS);
@@ -45,10 +48,6 @@ fn predicate_for_caps(caps: &[(&str, &str)]) -> String {
         })
         .collect();
     format!("({})", clauses.join(" OR "))
-}
-
-fn missing_cap_predicate() -> String {
-    predicate_for_caps(&active_capabilities())
 }
 
 pub(crate) fn complete_analysis_jobs_if_empty(
@@ -129,10 +128,11 @@ impl Engine {
     ) -> Result<usize> {
         let pause_core = paused_types.contains("ocr_extract") && paused_types.contains("ai_provenance");
         let pause_siglip = paused_types.contains("semantic_embed");
-        if pause_core && pause_siglip {
+        let active_caps = active_capabilities_filtered(pause_core, pause_siglip);
+        if active_caps.is_empty() {
             return Ok(0);
         }
-        let missing = missing_cap_predicate();
+        let missing = predicate_for_caps(&active_caps);
         let sql = format!(
             "SELECT f.asset_id, r.abs_path, f.rel_path FROM file_instances f
              JOIN watch_roots r ON r.root_id = f.watch_root_id

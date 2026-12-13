@@ -215,6 +215,11 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|_| "./.dev/libraries/main/potags.sqlite".into())
     });
     let engine = Engine::open_for_mcp(path)?;
+    // 后台闲时自动释放 SigLIP2 文本会话与向量缓存，避免 MCP 长驻进程永久占用大块内存
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        potags_core::model_lifecycle::unload_idle_models(std::time::Duration::from_secs(120));
+    });
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
     let mut out = tokio::io::BufWriter::new(tokio::io::stdout());
@@ -223,7 +228,9 @@ async fn main() -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = handle_line(&engine, &line) {
+        let eng = engine.clone();
+        let response = tokio::task::spawn_blocking(move || handle_line(&eng, &line)).await?;
+        if let Some(response) = response {
             out.write_all(serde_json::to_string(&response)?.as_bytes())
                 .await?;
             out.write_all(b"\n").await?;

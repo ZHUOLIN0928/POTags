@@ -1,7 +1,7 @@
 use crate::{
     db::Database,
     engine::{uuid, Engine},
-    query_ops::ensure_library,
+    query_ops::{ensure_library, ensure_library_conn},
     scan_cache::{root_key, Snapshot}, scan_index, scanner,
     vault_ops::req_str,
 };
@@ -13,74 +13,76 @@ use std::path::Path;
 impl Engine {
     /// 列出当前 `.sqlite` 数据库文件内包含的全部资源库及默认主库 ID（支撑 Obsidian 式多库切换与打开已有库目录）。
     pub fn library_list(&self) -> Result<Value> {
-        let db = self.db.lock().unwrap();
-        let db_path = db.path.to_string_lossy().to_string();
-        let mut stmt = db.conn.prepare(
-            "SELECT l.library_id, l.name, l.is_primary, l.merge_state, l.created_at, l.updated_at,
-                    (SELECT COUNT(*) FROM logical_assets a
-                     WHERE a.origin_library_id = l.library_id AND a.is_deleted = 0 AND a.vault_state = 'none'),
-                    (SELECT COUNT(*) FROM watch_roots r WHERE r.library_id = l.library_id)
-             FROM libraries l
-             ORDER BY l.is_primary DESC, l.created_at ASC",
-        )?;
-        let libraries: Vec<Value> = stmt
-            .query_map([], |r| {
-                Ok(json!({
-                    "library_id": r.get::<_, String>(0)?,
-                    "name": r.get::<_, String>(1)?,
-                    "is_primary": r.get::<_, i64>(2)? != 0,
-                    "merge_state": r.get::<_, String>(3)?,
-                    "created_at": r.get::<_, String>(4)?,
-                    "updated_at": r.get::<_, String>(5)?,
-                    "asset_count": r.get::<_, i64>(6)?,
-                    "root_count": r.get::<_, i64>(7)?,
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let default_id = libraries
-            .iter()
-            .find(|l| l["merge_state"] == "active")
-            .and_then(|l| l["library_id"].as_str())
-            .map(str::to_string);
-        Ok(json!({
-            "db_path": db_path,
-            "default_library_id": default_id,
-            "libraries": libraries,
-        }))
+        let db_path = self.db_path().to_string_lossy().to_string();
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT l.library_id, l.name, l.is_primary, l.merge_state, l.created_at, l.updated_at,
+                        (SELECT COUNT(*) FROM logical_assets a
+                         WHERE a.origin_library_id = l.library_id AND a.is_deleted = 0 AND a.vault_state = 'none'),
+                        (SELECT COUNT(*) FROM watch_roots r WHERE r.library_id = l.library_id)
+                 FROM libraries l
+                 ORDER BY l.is_primary DESC, l.created_at ASC",
+            )?;
+            let libraries: Vec<Value> = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "library_id": r.get::<_, String>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "is_primary": r.get::<_, i64>(2)? != 0,
+                        "merge_state": r.get::<_, String>(3)?,
+                        "created_at": r.get::<_, String>(4)?,
+                        "updated_at": r.get::<_, String>(5)?,
+                        "asset_count": r.get::<_, i64>(6)?,
+                        "root_count": r.get::<_, i64>(7)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let default_id = libraries
+                .iter()
+                .find(|l| l["merge_state"] == "active")
+                .and_then(|l| l["library_id"].as_str())
+                .map(str::to_string);
+            Ok(json!({
+                "db_path": db_path,
+                "default_library_id": default_id,
+                "libraries": libraries,
+            }))
+        })
     }
 
     /// 列出资源库挂载的全部监听目录及其实时在线状态与资产数量。
     pub fn library_list_roots(&self, p: Value) -> Result<Value> {
         let lib_id = req_str(&p, "library_id")?;
         let _ = self.sync_watch_roots_online_state(Some(lib_id));
-        let db = self.db.lock().unwrap();
-        ensure_library(&db, lib_id)?;
-        let mut stmt = db.conn.prepare(
-            "SELECT r.root_id, r.library_id, r.display_name, r.abs_path, r.is_online,
-                    r.auto_ingest_new, r.last_seen_at,
-                    (SELECT COUNT(DISTINCT f.asset_id)
-                     FROM file_instances f
-                     JOIN logical_assets a ON a.asset_id = f.asset_id
-                     WHERE f.watch_root_id = r.root_id AND a.is_deleted = 0 AND a.vault_state = 'none')
-             FROM watch_roots r
-             WHERE r.library_id = ?1
-             ORDER BY r.created_at ASC",
-        )?;
-        let roots: Vec<Value> = stmt
-            .query_map([lib_id], |r| {
-                Ok(json!({
-                    "root_id": r.get::<_, String>(0)?,
-                    "origin_library_id": r.get::<_, String>(1)?,
-                    "display_name": r.get::<_, String>(2)?,
-                    "abs_path": r.get::<_, String>(3)?,
-                    "is_online": r.get::<_, i64>(4)? != 0,
-                    "auto_ingest_new": r.get::<_, i64>(5)? != 0,
-                    "last_seen_at": r.get::<_, Option<String>>(6)?,
-                    "asset_count": r.get::<_, i64>(7)?,
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(json!({ "roots": roots }))
+        self.with_read_conn(|conn| {
+            ensure_library_conn(conn, lib_id)?;
+            let mut stmt = conn.prepare(
+                "SELECT r.root_id, r.library_id, r.display_name, r.abs_path, r.is_online,
+                        r.auto_ingest_new, r.last_seen_at,
+                        (SELECT COUNT(DISTINCT f.asset_id)
+                         FROM file_instances f
+                         JOIN logical_assets a ON a.asset_id = f.asset_id
+                         WHERE f.watch_root_id = r.root_id AND a.is_deleted = 0 AND a.vault_state = 'none')
+                 FROM watch_roots r
+                 WHERE r.library_id = ?1
+                 ORDER BY r.created_at ASC",
+            )?;
+            let roots: Vec<Value> = stmt
+                .query_map([lib_id], |r| {
+                    Ok(json!({
+                        "root_id": r.get::<_, String>(0)?,
+                        "origin_library_id": r.get::<_, String>(1)?,
+                        "display_name": r.get::<_, String>(2)?,
+                        "abs_path": r.get::<_, String>(3)?,
+                        "is_online": r.get::<_, i64>(4)? != 0,
+                        "auto_ingest_new": r.get::<_, i64>(5)? != 0,
+                        "last_seen_at": r.get::<_, Option<String>>(6)?,
+                        "asset_count": r.get::<_, i64>(7)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(json!({ "roots": roots }))
+        })
     }
 
     /// 移除只读监听目录（绝不删除磁盘物理原图，仅卸载该目录在索引库中的记录）。

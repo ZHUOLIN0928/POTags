@@ -113,7 +113,7 @@ pub fn resume_interrupted_scans(engine: &Engine) -> usize {
             "SELECT c.library_id, c.cursor_json
              FROM job_checkpoints c
              JOIN libraries l ON l.library_id = c.library_id
-             WHERE c.job_type = 'quick_scan' AND l.merge_state = 'active'",
+             WHERE c.job_type = 'quick_scan' AND c.phase = 'scanning' AND l.merge_state = 'active'",
         ) else {
             return 0;
         };

@@ -220,11 +220,11 @@ impl Engine {
         let updated = db.conn.execute(
             "UPDATE background_jobs
              SET total_items = total_items + ?1,
-                 status = CASE WHEN status = 'completed' THEN 'queued' ELSE status END,
+                 status = CASE WHEN status IN ('completed', 'failed') THEN 'queued' ELSE status END,
                  updated_at = ?2
              WHERE job_id = (
                  SELECT job_id FROM background_jobs
-                 WHERE library_id = ?3 AND job_type = ?4 AND status IN ('queued', 'running', 'paused', 'completed')
+                 WHERE library_id = ?3 AND job_type = ?4 AND status IN ('queued', 'running', 'paused', 'completed', 'failed')
                  ORDER BY created_at LIMIT 1
              )",
             params![delta, now, library_id, kind],
@@ -273,6 +273,13 @@ impl Engine {
                 let batch = stream.next_batch(SCAN_COMMIT_BATCH_SIZE, None);
                 if let Err(err) = bg_engine.commit_mount_batch(&bg_lib_id, &bg_root_id, &bg_job_id, &batch, &stream) {
                     eprintln!("[potagsd] checkpoint scan resume failed root={bg_abs}: {err:#}");
+                    if let Ok(db) = bg_engine.db.lock() {
+                        let _ = db.conn.execute(
+                            "UPDATE job_checkpoints SET phase = 'failed', updated_at = ?1
+                             WHERE library_id = ?2 AND job_type = 'quick_scan'",
+                            params![Database::now(), &bg_lib_id],
+                        );
+                    }
                     break;
                 }
             }

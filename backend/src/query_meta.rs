@@ -2,7 +2,7 @@ use crate::{
     db::Database,
     engine::{uuid, Engine},
     models::{AlbumsListParams, JobsParams, SetPolicyParams},
-    query_ops::{collect_json, ensure_library, job_progress, resolve_alias, LIBRARY_SCOPE, SMART_ALBUMS},
+    query_ops::{collect_json, ensure_library, ensure_library_conn, job_progress, resolve_alias, LIBRARY_SCOPE, SMART_ALBUMS},
 };
 use anyhow::{anyhow, Result};
 use rusqlite::{params, OptionalExtension};
@@ -10,82 +10,83 @@ use serde_json::{json, Value};
 
 impl Engine {
     pub fn albums(&self, p: AlbumsListParams) -> Result<Value> {
-        let db = self.db.lock().unwrap();
-        ensure_library(&db, &p.library_id)?;
+        self.with_read_conn(|conn| {
+            ensure_library_conn(conn, &p.library_id)?;
 
-        // 1. 单次聚合扫描完成 6 个核心 logical_assets 智能相簿计数，避免 6 轮重复全表扫描
-        let core_sql = format!(
-            "SELECT
-                COALESCE(SUM(CASE WHEN a.media_kind IN ('photo', 'live_photo') THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN a.media_kind = 'video' THEN 1 ELSE 0 END), 0), COUNT(*),
-                COALESCE(SUM(CASE WHEN a.ai_provenance_kind IN ('camera_original', 'c2pa_verified') THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN a.ai_provenance_kind IN ('ai_generated', 'ai_assisted') THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN a.is_favorite = 1 THEN 1 ELSE 0 END), 0)
-             FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}"
-        );
-        let (c_photos, c_videos, c_recent, c_cam, c_ai, c_fav): (i64, i64, i64, i64, i64, i64) =
-            db.conn.query_row(&core_sql, [&p.library_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+            // 1. 单次聚合扫描完成 6 个核心 logical_assets 智能相簿计数，避免 6 轮重复全表扫描
+            let core_sql = format!(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN a.media_kind IN ('photo', 'live_photo') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN a.media_kind = 'video' THEN 1 ELSE 0 END), 0), COUNT(*),
+                    COALESCE(SUM(CASE WHEN a.ai_provenance_kind IN ('camera_original', 'c2pa_verified') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN a.ai_provenance_kind IN ('ai_generated', 'ai_assisted') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN a.is_favorite = 1 THEN 1 ELSE 0 END), 0)
+                 FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}"
+            );
+            let (c_photos, c_videos, c_recent, c_cam, c_ai, c_fav): (i64, i64, i64, i64, i64, i64) =
+                conn.query_row(&core_sql, [&p.library_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
 
-        // 2. 利用覆盖索引单次聚合完成信号类统计（重复/模糊/票据证件/待检私密/OCR/离线）
-        let has_fp: i64 = db.conn
-            .query_row("SELECT EXISTS(SELECT 1 FROM analysis_media_fingerprints WHERE library_id = ?1 LIMIT 1)", [&p.library_id], |r| r.get(0))
-            .unwrap_or(0);
-        let (c_dup, c_blur): (i64, i64) = if has_fp == 1 {
-            db.conn.query_row(
-                &format!("SELECT COALESCE(SUM(CASE WHEN fp.dup_group_id IS NOT NULL THEN 1 ELSE 0 END), 0),
-                                 COALESCE(SUM(CASE WHEN fp.is_blurry = 1 THEN 1 ELSE 0 END), 0)
-                          FROM analysis_media_fingerprints fp JOIN logical_assets a ON a.asset_id = fp.asset_id
-                          WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}"),
-                [&p.library_id], |r| Ok((r.get(0)?, r.get(1)?)),
-            )?
-        } else {
-            let count_pred = |pred: &str| -> Result<i64> {
-                Ok(db.conn.query_row(
-                    &format!("SELECT COUNT(*) FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND ({pred})"),
-                    [&p.library_id], |r| r.get(0),
-                )?)
+            // 2. 利用覆盖索引单次聚合完成信号类统计（重复/模糊/票据证件/待检私密/OCR/离线）
+            let has_fp: i64 = conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM analysis_media_fingerprints WHERE library_id = ?1 LIMIT 1)", [&p.library_id], |r| r.get(0))
+                .unwrap_or(0);
+            let (c_dup, c_blur): (i64, i64) = if has_fp == 1 {
+                conn.query_row(
+                    &format!("SELECT COALESCE(SUM(CASE WHEN fp.dup_group_id IS NOT NULL THEN 1 ELSE 0 END), 0),
+                                     COALESCE(SUM(CASE WHEN fp.is_blurry = 1 THEN 1 ELSE 0 END), 0)
+                              FROM analysis_media_fingerprints fp JOIN logical_assets a ON a.asset_id = fp.asset_id
+                              WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}"),
+                    [&p.library_id], |r| Ok((r.get(0)?, r.get(1)?)),
+                )?
+            } else {
+                let count_pred = |pred: &str| -> Result<i64> {
+                    Ok(conn.query_row(
+                        &format!("SELECT COUNT(*) FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND ({pred})"),
+                        [&p.library_id], |r| r.get(0),
+                    )?)
+                };
+                (count_pred(SMART_ALBUMS[8].3)?, count_pred(SMART_ALBUMS[9].3)?)
             };
-            (count_pred(SMART_ALBUMS[8].3)?, count_pred(SMART_ALBUMS[9].3)?)
-        };
-        let (c_docs, c_priv): (i64, i64) = db.conn.query_row(
-            &format!("SELECT COALESCE(SUM(CASE WHEN json_extract(s.payload_json, '$.is_document_or_receipt') = 1 THEN 1 ELSE 0 END), 0),
-                             COALESCE(SUM(CASE WHEN json_extract(s.payload_json, '$.suggest_vault') = 1 THEN 1 ELSE 0 END), 0)
-                      FROM asset_signals s JOIN logical_assets a ON a.asset_id = s.asset_id
-                      WHERE s.extractor_name = 'potags_privacy_guard' AND a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}"),
-            [&p.library_id], |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let c_ocr: i64 = db.conn.query_row(
-            &format!("SELECT COUNT(DISTINCT s.asset_id) FROM asset_signals s JOIN logical_assets a ON a.asset_id = s.asset_id
-                      WHERE s.signal_type = 'ocr_text' AND length(trim(coalesce(s.text_summary, ''))) > 0
-                        AND a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}"),
-            [&p.library_id], |r| r.get(0),
-        )?;
-        let c_offline: i64 = db.conn.query_row(
-            &format!("SELECT COUNT(*) FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND ({})", SMART_ALBUMS[6].3),
-            [&p.library_id], |r| r.get(0),
-        )?;
-        let counts = [c_photos, c_videos, c_recent, c_cam, c_ai, c_ocr, c_offline, c_fav, c_dup, c_blur, c_docs, c_priv];
-        let smart_albums: Vec<Value> = SMART_ALBUMS.iter().zip(counts).map(|((album_id, title, symbol, _), count)| {
-            json!({ "album_id": album_id, "title": title, "album_kind": "smart_category", "system_symbol": symbol, "asset_count": count })
-        }).collect();
-        let user_sql = format!(
-            "SELECT a.album_id, a.origin_library_id, a.title, a.album_kind,
-                    (SELECT COUNT(*) FROM album_assets aa
-                     JOIN logical_assets la ON la.asset_id = aa.asset_id
-                     WHERE aa.album_id = a.album_id AND la.is_deleted = 0 AND la.vault_state = 'none')
-             FROM albums a WHERE {LIBRARY_SCOPE} ORDER BY a.sort_order ASC, a.title ASC"
-        );
-        let user_albums = collect_json(&db.conn, &user_sql, [&p.library_id], |r| {
-            Ok(json!({
-                "album_id": r.get::<_, String>(0)?,
-                "origin_library_id": r.get::<_, String>(1)?,
-                "title": r.get::<_, String>(2)?,
-                "album_kind": r.get::<_, String>(3)?,
-                "system_symbol": "photo.stack",
-                "asset_count": r.get::<_, i64>(4)?
-            }))
-        })?;
-        Ok(json!({ "smart_albums": smart_albums, "user_albums": user_albums }))
+            let (c_docs, c_priv): (i64, i64) = conn.query_row(
+                &format!("SELECT COALESCE(SUM(CASE WHEN json_extract(s.payload_json, '$.is_document_or_receipt') = 1 THEN 1 ELSE 0 END), 0),
+                                 COALESCE(SUM(CASE WHEN json_extract(s.payload_json, '$.suggest_vault') = 1 THEN 1 ELSE 0 END), 0)
+                          FROM asset_signals s JOIN logical_assets a ON a.asset_id = s.asset_id
+                          WHERE s.extractor_name = 'potags_privacy_guard' AND a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}"),
+                [&p.library_id], |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let c_ocr: i64 = conn.query_row(
+                &format!("SELECT COUNT(DISTINCT s.asset_id) FROM asset_signals s JOIN logical_assets a ON a.asset_id = s.asset_id
+                          WHERE s.signal_type = 'ocr_text' AND length(trim(coalesce(s.text_summary, ''))) > 0
+                            AND a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}"),
+                [&p.library_id], |r| r.get(0),
+            )?;
+            let c_offline: i64 = conn.query_row(
+                &format!("SELECT COUNT(*) FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND ({})", SMART_ALBUMS[6].3),
+                [&p.library_id], |r| r.get(0),
+            )?;
+            let counts = [c_photos, c_videos, c_recent, c_cam, c_ai, c_ocr, c_offline, c_fav, c_dup, c_blur, c_docs, c_priv];
+            let smart_albums: Vec<Value> = SMART_ALBUMS.iter().zip(counts).map(|((album_id, title, symbol, _), count)| {
+                json!({ "album_id": album_id, "title": title, "album_kind": "smart_category", "system_symbol": symbol, "asset_count": count })
+            }).collect();
+            let user_sql = format!(
+                "SELECT a.album_id, a.origin_library_id, a.title, a.album_kind,
+                        (SELECT COUNT(*) FROM album_assets aa
+                         JOIN logical_assets la ON la.asset_id = aa.asset_id
+                         WHERE aa.album_id = a.album_id AND la.is_deleted = 0 AND la.vault_state = 'none')
+                 FROM albums a WHERE {LIBRARY_SCOPE} ORDER BY a.sort_order ASC, a.title ASC"
+            );
+            let user_albums = collect_json(conn, &user_sql, [&p.library_id], |r| {
+                Ok(json!({
+                    "album_id": r.get::<_, String>(0)?,
+                    "origin_library_id": r.get::<_, String>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "album_kind": r.get::<_, String>(3)?,
+                    "system_symbol": "photo.stack",
+                    "asset_count": r.get::<_, i64>(4)?
+                }))
+            })?;
+            Ok(json!({ "smart_albums": smart_albums, "user_albums": user_albums }))
+        })
     }
 
     pub fn jobs_status(&self, p: JobsParams) -> Result<Value> {
@@ -177,38 +178,45 @@ impl Engine {
     }
 
     pub fn set_policy(&self, p: SetPolicyParams) -> Result<Value> {
-        let db = self.db.lock().unwrap();
-        ensure_library(&db, &p.library_id)?;
-        let now = Database::now();
-        match p.policy.as_str() {
-            "paused" => {
-                db.conn.execute(
-                    "INSERT OR REPLACE INTO analysis_library_policy(library_id, policy, updated_at) VALUES(?1, 'paused', ?2)",
-                    params![p.library_id, now],
-                )?;
-                db.conn.execute(
-                    "UPDATE background_jobs SET status = 'paused', updated_at = ?1
-                     WHERE library_id = ?2 AND status IN ('queued', 'running')",
-                    params![now, p.library_id],
-                )?;
-                crate::model_lifecycle::force_unload_all_models();
+        let should_unload = {
+            let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            ensure_library(&db, &p.library_id)?;
+            let now = Database::now();
+            match p.policy.as_str() {
+                "paused" => {
+                    db.conn.execute(
+                        "INSERT OR REPLACE INTO analysis_library_policy(library_id, policy, updated_at) VALUES(?1, 'paused', ?2)",
+                        params![p.library_id, now],
+                    )?;
+                    db.conn.execute(
+                        "UPDATE background_jobs SET status = 'paused', updated_at = ?1
+                         WHERE library_id = ?2 AND status IN ('queued', 'running')",
+                        params![now, p.library_id],
+                    )?;
+                    true
+                }
+                "idle_only" | "auto" | "immediate" => {
+                    db.conn.execute(
+                        "INSERT OR REPLACE INTO analysis_library_policy(library_id, policy, updated_at) VALUES(?1, ?2, ?3)",
+                        params![p.library_id, p.policy, now],
+                    )?;
+                    // 兼容历史库 background_jobs 旧 CHECK 约束：若表不接受 'auto' 则在行上落 'idle_only'，以 analysis_library_policy 为准
+                    let row_policy = if p.policy == "auto" { "idle_only" } else { p.policy.as_str() };
+                    let _ = db.conn.execute(
+                        "UPDATE background_jobs SET schedule_policy = ?1,
+                             status = CASE WHEN status = 'paused' THEN 'queued' ELSE status END, updated_at = ?2
+                         WHERE library_id = ?3 AND status IN ('queued', 'running', 'paused')",
+                        params![row_policy, now, p.library_id],
+                    )?;
+                    false
+                }
+                _ => return Err(anyhow!("INVALID_PARAMS")),
             }
-            "idle_only" | "auto" | "immediate" => {
-                db.conn.execute(
-                    "INSERT OR REPLACE INTO analysis_library_policy(library_id, policy, updated_at) VALUES(?1, ?2, ?3)",
-                    params![p.library_id, p.policy, now],
-                )?;
-                // 兼容历史库 background_jobs 旧 CHECK 约束：若表不接受 'auto' 则在行上落 'idle_only'，以 analysis_library_policy 为准
-                let row_policy = if p.policy == "auto" { "idle_only" } else { p.policy.as_str() };
-                let _ = db.conn.execute(
-                    "UPDATE background_jobs SET schedule_policy = ?1,
-                         status = CASE WHEN status = 'paused' THEN 'queued' ELSE status END, updated_at = ?2
-                     WHERE library_id = ?3 AND status IN ('queued', 'running', 'paused')",
-                    params![row_policy, now, p.library_id],
-                )?;
-            }
-            _ => return Err(anyhow!("INVALID_PARAMS")),
         };
+        // 释放 DB 写锁后再卸载重型推理会话，避免模型锁阻塞写通道
+        if should_unload {
+            crate::model_lifecycle::force_unload_all_models();
+        }
         Ok(json!({ "applied_policy": p.policy }))
     }
 

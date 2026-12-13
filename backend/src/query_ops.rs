@@ -46,9 +46,9 @@ pub(crate) fn apply_date_bounds(
 
 pub(crate) const ASSET_JOIN: &str = "LEFT JOIN file_instances f ON f.asset_id = a.asset_id \
     LEFT JOIN watch_roots r ON r.root_id = f.watch_root_id";
-pub(crate) const LIBRARY_SCOPE: &str = "(a.origin_library_id = ?1 OR EXISTS (SELECT 1 FROM libraries l \
-    WHERE l.library_id = a.origin_library_id AND l.merge_state = 'merged_attached' \
-    AND EXISTS (SELECT 1 FROM libraries p WHERE p.library_id = ?1 AND p.is_primary = 1)))";
+pub(crate) const LIBRARY_SCOPE: &str = "a.origin_library_id IN (SELECT ?1 UNION ALL \
+    SELECT l.library_id FROM libraries l WHERE l.merge_state = 'merged_attached' \
+    AND EXISTS (SELECT 1 FROM libraries p WHERE p.library_id = ?1 AND p.is_primary = 1))";
 const ONLINE_SQL: &str = "EXISTS (SELECT 1 FROM file_instances fi JOIN watch_roots wr \
     ON wr.root_id = fi.watch_root_id WHERE fi.asset_id = a.asset_id AND wr.is_online = 1)";
 pub(crate) const OCR_SQL: &str = "EXISTS (SELECT 1 FROM asset_signals s WHERE s.asset_id = a.asset_id \
@@ -71,6 +71,17 @@ pub(crate) const SMART_ALBUMS: [(&str, &str, &str, &str); 12] = [
 
 pub(crate) fn ensure_library(db: &Database, library_id: &str) -> Result<()> {
     if !db.library_exists(library_id)? {
+        return Err(anyhow!("LIBRARY_NOT_FOUND"));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_library_conn(conn: &Connection, library_id: &str) -> Result<()> {
+    let exists = conn
+        .query_row("SELECT 1 FROM libraries WHERE library_id = ?1", [library_id], |_| Ok(()))
+        .optional()?
+        .is_some();
+    if !exists {
         return Err(anyhow!("LIBRARY_NOT_FOUND"));
     }
     Ok(())
@@ -163,119 +174,138 @@ fn query_assets_page(
 
 impl Engine {
     pub fn assets_list(&self, p: AssetsListParams) -> Result<Value> {
-        let db = self.db.lock().unwrap();
-        ensure_library(&db, &p.library_id)?;
-        let limit = p.limit.clamp(1, 1000);
-        let offset = p.cursor.as_deref().unwrap_or("0").parse::<i64>().unwrap_or(0).max(0);
-        let mut values = vec![SqlValue::Text(p.library_id)];
-        let mut clauses = vec![
-            "a.is_deleted = 0".to_string(),
-            "a.vault_state = 'none'".to_string(),
-            LIBRARY_SCOPE.to_string(),
-        ];
+        self.with_read_conn(|conn| {
+            ensure_library_conn(conn, &p.library_id)?;
+            let limit = p.limit.clamp(1, 1000);
+            let offset = p.cursor.as_deref().unwrap_or("0").parse::<i64>().unwrap_or(0).max(0);
+            let mut values = vec![SqlValue::Text(p.library_id.clone())];
+            let mut clauses = vec![
+                "a.is_deleted = 0".to_string(),
+                "a.vault_state = 'none'".to_string(),
+                LIBRARY_SCOPE.to_string(),
+            ];
 
-        push_clause(
-            &mut clauses,
-            &mut values,
-            "a.ai_provenance_kind =",
-            p.ai_provenance_kind.as_deref(),
-        );
-        if p.online_only == Some(true) {
-            clauses.push(ONLINE_SQL.to_string());
-        }
-        if let Some(album_id) = p.album_id.as_deref().filter(|s| !s.is_empty()) {
-            if let Some((_, _, _, pred)) = SMART_ALBUMS.iter().find(|(id, ..)| *id == album_id) {
-                clauses.push((*pred).to_string());
-            } else {
-                let bind = push_param(&mut values, SqlValue::Text(album_id.to_string()));
-                clauses.push(format!(
-                    "EXISTS (SELECT 1 FROM album_assets aa JOIN albums al ON al.album_id = aa.album_id \
-                     WHERE aa.album_id = {bind} AND aa.asset_id = a.asset_id)"
-                ));
+            push_clause(
+                &mut clauses,
+                &mut values,
+                "a.ai_provenance_kind =",
+                p.ai_provenance_kind.as_deref(),
+            );
+            if p.online_only == Some(true) {
+                clauses.push(ONLINE_SQL.to_string());
             }
-        }
+            if let Some(album_id) = p.album_id.as_deref().filter(|s| !s.is_empty()) {
+                if album_id == "smart-duplicates" || album_id == "smart-blurry" {
+                    let has_fp: i64 = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM analysis_media_fingerprints WHERE library_id = ?1 LIMIT 1)",
+                            [&p.library_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if has_fp == 1 {
+                        clauses.push(if album_id == "smart-duplicates" {
+                            "EXISTS (SELECT 1 FROM analysis_media_fingerprints fp WHERE fp.asset_id = a.asset_id AND fp.dup_group_id IS NOT NULL)".to_string()
+                        } else {
+                            "EXISTS (SELECT 1 FROM analysis_media_fingerprints fp WHERE fp.asset_id = a.asset_id AND fp.is_blurry = 1)".to_string()
+                        });
+                    } else if let Some((_, _, _, pred)) = SMART_ALBUMS.iter().find(|(id, ..)| *id == album_id) {
+                        clauses.push((*pred).to_string());
+                    }
+                } else if let Some((_, _, _, pred)) = SMART_ALBUMS.iter().find(|(id, ..)| *id == album_id) {
+                    clauses.push((*pred).to_string());
+                } else {
+                    let bind = push_param(&mut values, SqlValue::Text(album_id.to_string()));
+                    clauses.push(format!(
+                        "EXISTS (SELECT 1 FROM album_assets aa JOIN albums al ON al.album_id = aa.album_id \
+                         WHERE aa.album_id = {bind} AND aa.asset_id = a.asset_id)"
+                    ));
+                }
+            }
 
-        let order_sql = if p.album_id.as_deref() == Some("smart-recent") {
-            "a.imported_at DESC, a.asset_id DESC".to_string()
-        } else {
-            format!("{INSTANT_SQL} DESC, a.asset_id DESC")
-        };
-        let (items, total_count) = query_assets_page(
-            &db.conn,
-            "FROM logical_assets a",
-            &clauses,
-            &order_sql,
-            values,
-            limit,
-            Some(offset),
-        )?;
-        let next_cursor = (!items.is_empty() && offset + (items.len() as i64) < total_count)
-            .then(|| (offset + items.len() as i64).to_string());
-        Ok(json!({ "items": items, "next_cursor": next_cursor, "total_count": total_count }))
+            let order_sql = if p.album_id.as_deref() == Some("smart-recent") {
+                "a.imported_at DESC, a.asset_id DESC".to_string()
+            } else {
+                format!("{INSTANT_SQL} DESC, a.asset_id DESC")
+            };
+            let (items, total_count) = query_assets_page(
+                conn,
+                "FROM logical_assets a",
+                &clauses,
+                &order_sql,
+                values,
+                limit,
+                Some(offset),
+            )?;
+            let next_cursor = (!items.is_empty() && offset + (items.len() as i64) < total_count)
+                .then(|| (offset + items.len() as i64).to_string());
+            Ok(json!({ "items": items, "next_cursor": next_cursor, "total_count": total_count }))
+        })
     }
 
     pub fn asset_detail(&self, p: AssetsDetailParams) -> Result<Value> {
-        let db = self.db.lock().unwrap();
-        let asset_id = resolve_alias(&db.conn, &p.asset_id)?;
-        let meta: Option<(String, String)> = db
-            .conn
-            .query_row(
-                "SELECT origin_library_id, vault_state FROM logical_assets WHERE asset_id = ?1 AND is_deleted = 0",
-                [&asset_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let (origin_lib, vault_state) = meta.ok_or_else(|| anyhow!("ASSET_NOT_FOUND"))?;
-        if vault_state != "none"
-            && !crate::vault_crypto::is_unlocked(&crate::vault_crypto::session_key(&db.path, &origin_lib))
-        {
-            return Err(anyhow!("VAULT_LOCKED"));
-        }
-        let asset_sql = format!(
-            "SELECT {ASSET_COLS} FROM logical_assets a {ASSET_JOIN}
-             WHERE a.asset_id = ?1 AND a.is_deleted = 0 GROUP BY a.asset_id"
-        );
-        let asset = db.conn.query_row(&asset_sql, [&asset_id], asset_json_from_row)
-            .optional()?.ok_or_else(|| anyhow!("ASSET_NOT_FOUND"))?;
+        let db_path = self.db_path();
+        self.with_read_conn(|conn| {
+            let asset_id = resolve_alias(conn, &p.asset_id)?;
+            let meta: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT origin_library_id, vault_state FROM logical_assets WHERE asset_id = ?1 AND is_deleted = 0",
+                    [&asset_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (origin_lib, vault_state) = meta.ok_or_else(|| anyhow!("ASSET_NOT_FOUND"))?;
+            if vault_state != "none"
+                && !crate::vault_crypto::is_unlocked(&crate::vault_crypto::session_key(&db_path, &origin_lib))
+            {
+                return Err(anyhow!("VAULT_LOCKED"));
+            }
+            let asset_sql = format!(
+                "SELECT {ASSET_COLS} FROM logical_assets a {ASSET_JOIN}
+                 WHERE a.asset_id = ?1 AND a.is_deleted = 0 GROUP BY a.asset_id"
+            );
+            let asset = conn.query_row(&asset_sql, [&asset_id], asset_json_from_row)
+                .optional()?.ok_or_else(|| anyhow!("ASSET_NOT_FOUND"))?;
 
-        let files = collect_json(
-            &db.conn,
-            "SELECT f.file_id, f.rel_path, f.role, f.mime_type, f.byte_size, f.hash_state,
-                    f.watch_root_id, r.abs_path, r.is_online
-             FROM file_instances f
-             LEFT JOIN watch_roots r ON r.root_id = f.watch_root_id
-             WHERE f.asset_id = ?1 ORDER BY CASE f.role WHEN 'primary' THEN 0 ELSE 1 END, f.rel_path ASC",
-            [&asset_id],
-            |r| {
-                let rel: String = r.get(1)?;
-                let root_abs: Option<String> = r.get(7)?;
-                let abs_path = root_abs.as_deref().map(|base| std::path::Path::new(base).join(&rel).to_string_lossy().to_string());
-                Ok(json!({
-                    "file_id": r.get::<_, String>(0)?, "rel_path": rel,
-                    "role": r.get::<_, String>(2)?, "mime_type": r.get::<_, String>(3)?,
-                    "byte_size": r.get::<_, i64>(4)?, "hash_state": r.get::<_, String>(5)?,
-                    "root_id": r.get::<_, String>(6)?, "root_abs_path": root_abs,
-                    "abs_path": abs_path, "is_online": r.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0
-                }))
-            },
-        )?;
-        let mut signals = collect_json(
-            &db.conn,
-            "SELECT signal_type, extractor_name, extractor_version, confidence, text_summary, payload_json
-             FROM asset_signals WHERE asset_id = ?1 ORDER BY signal_type ASC, extractor_name ASC",
-            [&asset_id],
-            |r| {
-                let raw: String = r.get(5)?;
-                Ok(json!({
-                    "signal_type": r.get::<_, String>(0)?, "extractor_name": r.get::<_, String>(1)?,
-                    "extractor_version": r.get::<_, String>(2)?, "confidence": r.get::<_, Option<f64>>(3)?,
-                    "text_summary": r.get::<_, Option<String>>(4)?,
-                    "payload_json": serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}))
-                }))
-            },
-        )?;
-        crate::faces::hydrate_face_signal(&db.conn, &asset_id, &mut signals)?;
-        Ok(json!({ "asset": asset, "files": files, "signals": signals }))
+            let files = collect_json(
+                conn,
+                "SELECT f.file_id, f.rel_path, f.role, f.mime_type, f.byte_size, f.hash_state,
+                        f.watch_root_id, r.abs_path, r.is_online
+                 FROM file_instances f
+                 LEFT JOIN watch_roots r ON r.root_id = f.watch_root_id
+                 WHERE f.asset_id = ?1 ORDER BY CASE f.role WHEN 'primary' THEN 0 ELSE 1 END, f.rel_path ASC",
+                [&asset_id],
+                |r| {
+                    let rel: String = r.get(1)?;
+                    let root_abs: Option<String> = r.get(7)?;
+                    let abs_path = root_abs.as_deref().map(|base| std::path::Path::new(base).join(&rel).to_string_lossy().to_string());
+                    Ok(json!({
+                        "file_id": r.get::<_, String>(0)?, "rel_path": rel,
+                        "role": r.get::<_, String>(2)?, "mime_type": r.get::<_, String>(3)?,
+                        "byte_size": r.get::<_, i64>(4)?, "hash_state": r.get::<_, String>(5)?,
+                        "root_id": r.get::<_, String>(6)?, "root_abs_path": root_abs,
+                        "abs_path": abs_path, "is_online": r.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0
+                    }))
+                },
+            )?;
+            let mut signals = collect_json(
+                conn,
+                "SELECT signal_type, extractor_name, extractor_version, confidence, text_summary, payload_json
+                 FROM asset_signals WHERE asset_id = ?1 ORDER BY signal_type ASC, extractor_name ASC",
+                [&asset_id],
+                |r| {
+                    let raw: String = r.get(5)?;
+                    Ok(json!({
+                        "signal_type": r.get::<_, String>(0)?, "extractor_name": r.get::<_, String>(1)?,
+                        "extractor_version": r.get::<_, String>(2)?, "confidence": r.get::<_, Option<f64>>(3)?,
+                        "text_summary": r.get::<_, Option<String>>(4)?,
+                        "payload_json": serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}))
+                    }))
+                },
+            )?;
+            crate::faces::hydrate_face_signal(conn, &asset_id, &mut signals)?;
+            Ok(json!({ "asset": asset, "files": files, "signals": signals }))
+        })
     }
 
     pub fn search(&self, p: SearchQueryParams) -> Result<Value> {

@@ -5,13 +5,19 @@ use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
+
+const READ_POOL_SIZE: usize = 4;
 
 #[derive(Clone)]
 pub struct Engine {
     pub(crate) db: Arc<Mutex<Database>>,
-    pub(crate) read_db: Option<Arc<Mutex<rusqlite::Connection>>>,
+    pub(crate) read_pool: Arc<Vec<Mutex<rusqlite::Connection>>>,
+    pub(crate) read_rr: Arc<AtomicUsize>,
     pub(crate) db_path: Arc<PathBuf>,
     pub(crate) active_scans: Arc<Mutex<HashSet<String>>>,
     pub(crate) started: std::time::Instant,
@@ -45,13 +51,19 @@ impl Engine {
             [&now],
         );
         // 若 quick_scan 已没有残留断点且上次中断前全部已落库，允许在 watch_roots 在线时自然收敛
-        let read_db = Database::open_readonly(&db.path)
-            .ok()
-            .map(|c| Arc::new(Mutex::new(c)));
+        let mut readers = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            if let Ok(conn) = Database::open_readonly(&db.path) {
+                readers.push(Mutex::new(conn));
+            } else {
+                break;
+            }
+        }
         let db_path = Arc::new(db.path.clone());
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
-            read_db,
+            read_pool: Arc::new(readers),
+            read_rr: Arc::new(AtomicUsize::new(0)),
             db_path,
             active_scans: Arc::new(Mutex::new(HashSet::new())),
             started: std::time::Instant::now(),
@@ -67,14 +79,18 @@ impl Engine {
         let db_path = Arc::new(path.clone());
         let engine = Self {
             db: Arc::new(Mutex::new(Database { conn, path })),
-            read_db: None,
+            read_pool: Arc::new(Vec::new()),
+            read_rr: Arc::new(AtomicUsize::new(0)),
             db_path,
             active_scans: Arc::new(Mutex::new(HashSet::new())),
             started: std::time::Instant::now(),
         };
-        engine.db.lock().unwrap().conn.execute_batch(
+        engine.db.lock().unwrap_or_else(|e| e.into_inner()).conn.execute_batch(
             "
             PRAGMA busy_timeout = 5000;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -32000;
+            PRAGMA mmap_size = 268435456;
             CREATE TEMP VIEW logical_assets AS
                 SELECT * FROM main.logical_assets
                 WHERE vault_state = 'none' AND is_deleted = 0;
@@ -102,17 +118,28 @@ impl Engine {
         let db_path = Arc::new(db.path.clone());
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
-            read_db: None,
+            read_pool: Arc::new(Vec::new()),
+            read_rr: Arc::new(AtomicUsize::new(0)),
             db_path,
             active_scans: Arc::new(Mutex::new(HashSet::new())),
             started: std::time::Instant::now(),
         })
     }
 
-    /// 优先使用独立的 SQLite WAL 只读连接执行查询/检索，彻底消除后台计算写事务对前台搜索与浏览的锁阻塞。
+    /// 优先使用独立的 SQLite WAL 只读连接池（try_lock 优先扇出），彻底消除后台写事务与慢检索对前台 UI 的锁阻塞。
     pub(crate) fn with_read_conn<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<T> {
-        if let Some(ref ro) = self.read_db {
-            let conn = ro.lock().unwrap_or_else(|e| e.into_inner());
+        let pool_len = self.read_pool.len();
+        if pool_len > 0 {
+            let start = self.read_rr.fetch_add(1, Ordering::Relaxed) % pool_len;
+            for offset in 0..pool_len {
+                let slot = &self.read_pool[(start + offset) % pool_len];
+                match slot.try_lock() {
+                    Ok(conn) => return f(&conn),
+                    Err(std::sync::TryLockError::Poisoned(p)) => return f(&p.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => continue,
+                }
+            }
+            let conn = self.read_pool[start].lock().unwrap_or_else(|e| e.into_inner());
             f(&conn)
         } else {
             let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -147,9 +174,8 @@ impl Engine {
     }
 
     pub fn default_library_id(&self) -> Result<String> {
-        let db = self.db.lock().unwrap();
-        db.conn
-            .query_row(
+        self.with_read_conn(|conn| {
+            conn.query_row(
                 "SELECT library_id FROM libraries
                  WHERE merge_state = 'active'
                  ORDER BY is_primary DESC, created_at ASC
@@ -159,6 +185,7 @@ impl Engine {
             )
             .optional()?
             .ok_or_else(|| anyhow!("LIBRARY_NOT_FOUND"))
+        })
     }
 
     pub(crate) fn insert_job(

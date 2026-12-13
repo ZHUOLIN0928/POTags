@@ -449,7 +449,16 @@ pub(crate) fn complete_job_if_empty(
     pending_subquery: &str,
     now: &str,
 ) -> Result<()> {
-    if !can_complete_library_jobs(conn, library_id)? {
+    let has_active_job: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM background_jobs
+                           WHERE library_id = ?1 AND job_type = ?2 AND status IN ('running', 'queued'))",
+            params![library_id, kind],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        != 0;
+    if !has_active_job || !can_complete_library_jobs(conn, library_id)? {
         return Ok(());
     }
     let sql = format!(
