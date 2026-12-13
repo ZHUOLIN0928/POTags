@@ -1,0 +1,20 @@
+# POTags v2
+
+> Local-first, non-intrusive smart photo & video memory library for Apple Silicon macOS (SwiftUI + Rust + SQLite WAL/FTS5 + ONNX + MCP).
+
+## Summary
+POTags v2 indexes local and external-drive photo/video collections into an external SQLite database without modifying original media files. It combines macOS native frameworks (Apple Vision OCR, CoreLocation, AVFoundation, Speech) with on-demand downloadable ONNX models (SigLIP2, YOLOX, YuNet/SFace, Falconsai NSFW) and exposes a privacy-redacted `stdio` MCP server (`potags-mcp-server`) for AI agents.
+
+## Key Facts
+- **Platform**: macOS 15+ (Apple Silicon)
+- **Frontend**: Swift 6, SwiftUI, AppKit (`apple-app/`)
+- **Backend**: Rust (`potags-core`, `potagsd`, `potags-cli`), SQLite WAL + FTS5, BLAKE3, Argon2id + XChaCha20-Poly1305 (`backend/`)
+- **Contracts**: Frozen SQLite DDL, JSON-RPC 2.0 (16 methods), MCP tool schemas (`contracts/`)
+- **Distribution**: Lightweight app without bundled AI weights; models are downloaded visually inside the app on demand.
+- **License**: MIT
+
+## Primary Links
+- Repository: https://github.com/ZHUOLIN0928/POTags
+- README: https://github.com/ZHUOLIN0928/POTags/blob/main/README.md
+- Contracts: https://github.com/ZHUOLIN0928/POTags/tree/main/contracts
+- Verification Gate: https://github.com/ZHUOLIN0928/POTags/blob/main/scripts/verify.sh
