@@ -68,7 +68,12 @@ pub fn force_unload() -> bool {
 }
 
 pub fn detect_faces_and_embed(path: &Path, preview: &RgbImage) -> Result<Vec<FaceEmbedding>> {
-    run_yunet_sface(path, preview, 0.72)
+    run_yunet_sface(Some(path), preview, 0.72)
+}
+
+/// 供视频代表帧等内存图像直接执行 YuNet 检测 + 抗混叠 5 点对齐 + SFace 128D 嵌入（零磁盘 I/O）。
+pub fn detect_faces_in_image(image: &RgbImage) -> Result<Vec<FaceEmbedding>> {
+    run_yunet_sface(None, image, 0.72)
 }
 
 fn load_face_models() -> Result<FaceModels> {
@@ -108,7 +113,7 @@ fn letterbox_640(image: &RgbImage) -> (RgbImage, LetterboxInfo) {
 }
 
 fn run_yunet_sface(
-    path: &Path,
+    path: Option<&Path>,
     image: &RgbImage,
     min_conf: f32,
 ) -> Result<Vec<FaceEmbedding>> {
@@ -140,7 +145,10 @@ fn run_yunet_sface(
     }
 
     // 锁外完成原图尺寸读取、高分裁图与防混叠降采样对齐，彻底解放多线程 I/O 与 CPU 并行度
-    let (src_w, src_h) = original_dimensions(path)?;
+    let (src_w, src_h) = match path {
+        Some(p) => original_dimensions(p)?,
+        None => (det_w, det_h),
+    };
     let (scale_x, scale_y) = (src_w as f32 / det_w as f32, src_h as f32 / det_h as f32);
 
     struct PendingCrop {
@@ -189,7 +197,13 @@ fn run_yunet_sface(
     }
 
     let rects: Vec<[u32; 4]> = pending.iter().map(|p| p.rect).collect();
-    let crops = read_rgb_crops(path, &rects)?;
+    let crops: Vec<RgbImage> = match path {
+        Some(p) => read_rgb_crops(p, &rects)?,
+        None => rects
+            .iter()
+            .map(|&[x, y, w, h]| image::imageops::crop_imm(image, x, y, w, h).to_image())
+            .collect(),
+    };
 
     struct AlignedFaceInput {
         confidence: f32,

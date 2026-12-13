@@ -2,13 +2,15 @@ use crate::{
     db::Database,
     media_quality,
     scheduler::{advance_job, complete_job_if_empty},
-    scheduler_writers::{ensure_fts_row, mark_cap_status, mark_cap_transient_or_failed, write_faces, write_ocr, write_provenance},
+    scheduler_writers::{
+        ensure_fts_row, load_done_caps, mark_cap_status, mark_cap_transient_or_failed, par_map,
+        write_faces, write_ocr, write_provenance,
+    },
     semantic_tags::{self, CAP_AUTO_TAGS},
     siglip2, Engine,
 };
 use anyhow::Result;
 use rusqlite::Connection;
-use std::collections::HashMap;
 
 const CAP_CORE: (&str, &str) = ("core_vision", "v2");
 const CAP_QUALITY: (&str, &str) = ("quality_dedup", "v2");
@@ -254,20 +256,31 @@ impl Engine {
                     Err(e) => {
                         let msg = format!("{e:#}");
                         if msg.contains("CRImageReaderError") && !unloaded_for_vision.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            // 第 1 级：先仅卸占用 CoreML/ANE 的会话，保留冷加载昂贵的 CPU SigLIP2/NSFW
                             let _ = crate::onnx_yolox::force_unload();
                             let _ = crate::onnx_faces::force_unload();
-                            let _ = crate::onnx_nsfw::force_unload();
-                            let _ = siglip2::force_unload();
                         }
                         match crate::vision_ocr::analyze(&work.path) {
                             Ok(v) => Some(v),
                             Err(e2) => {
-                                core_errors.push(format!("{e2:#}"));
-                                if let Some(ref img) = preview {
-                                    vision_used_fallback = true;
-                                    Some(crate::vision_ocr::analyze_preview_fallback(&work.path, img))
+                                let res = if format!("{e2:#}").contains("CRImageReaderError") {
+                                    let _ = crate::onnx_nsfw::force_unload();
+                                    let _ = siglip2::force_unload();
+                                    crate::vision_ocr::analyze(&work.path)
                                 } else {
-                                    None
+                                    Err(e2)
+                                };
+                                match res {
+                                    Ok(v) => Some(v),
+                                    Err(e3) => {
+                                        core_errors.push(format!("{e3:#}"));
+                                        if let Some(ref img) = preview {
+                                            vision_used_fallback = true;
+                                            Some(crate::vision_ocr::analyze_preview_fallback(&work.path, img))
+                                        } else {
+                                            None
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -499,42 +512,4 @@ impl Engine {
         }
         Ok(processed)
     }
-}
-
-fn par_map<T: Send, R: Send>(
-    items: Vec<T>,
-    workers: usize,
-    f: impl Fn(T) -> R + Sync,
-) -> Vec<R> {
-    if workers <= 1 || items.len() <= 1 {
-        return items.into_iter().map(f).collect();
-    }
-    let chunk_len = items.len().div_ceil(workers);
-    let mut chunks: Vec<Vec<T>> = Vec::with_capacity(workers);
-    let mut iter = items.into_iter();
-    loop {
-        let chunk: Vec<T> = iter.by_ref().take(chunk_len).collect();
-        if chunk.is_empty() {
-            break;
-        }
-        chunks.push(chunk);
-    }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = chunks
-            .into_iter()
-            .map(|chunk| scope.spawn(|| chunk.into_iter().map(&f).collect::<Vec<_>>()))
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-    })
-}
-
-fn load_done_caps(conn: &Connection, asset_id: &str) -> Result<HashMap<String, String>> {
-    let mut stmt = conn.prepare(
-        "SELECT capability, model_version FROM analysis_capability_state
-         WHERE asset_id = ?1 AND status IN ('done', 'failed')",
-    )?;
-    let map = stmt
-        .query_map([asset_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-    Ok(map)
 }

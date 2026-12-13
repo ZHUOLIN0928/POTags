@@ -359,7 +359,7 @@ fn plan_for_config(
                 hash_batch: if power_ok { (conc * 4).clamp(8, 24) } else { 4 },
                 thumb_batch: if power_ok { (conc * 4).clamp(8, 24) } else { 4 },
                 image_batch: if allow_heavy { conc.min(4) } else { 0 },
-                video_batch: if allow_heavy { 1 } else { 0 },
+                video_batch: if allow_heavy { if high_mem_budget { conc.clamp(2, 4) } else { 1 } } else { 0 },
                 sleep_ms: if allow_heavy { 250 } else { 1500 },
                 relieve_memory: false,
             }
@@ -371,7 +371,7 @@ fn plan_for_config(
                     hash_batch: (conc * 6).clamp(12, 32),
                     thumb_batch: (conc * 6).clamp(12, 32),
                     image_batch: conc.clamp(2, 6),
-                    video_batch: 1,
+                    video_batch: if high_mem_budget { conc.clamp(2, 4) } else { 1 },
                     sleep_ms: 120,
                     relieve_memory: false,
                 };
@@ -382,7 +382,7 @@ fn plan_for_config(
                     hash_batch: (conc * 8).clamp(16, 48),
                     thumb_batch: (conc * 8).clamp(16, 40),
                     image_batch: if high_mem_budget { conc.clamp(2, 6) } else { 2 },
-                    video_batch: 1,
+                    video_batch: if high_mem_budget { conc.clamp(2, 4) } else { 1 },
                     sleep_ms: 150,
                     relieve_memory: false,
                 },

@@ -44,7 +44,7 @@ fn load_nsfw() -> Result<NsfwEngine> {
     let mut builder = Session::builder(crate::onnx_analysis::runtime()?)
         .map_err(|e| anyhow!(e.to_string()))?;
     builder = builder
-        .with_intra_threads(2)
+        .with_intra_threads(4)
         .map_err(|e| anyhow!(e.to_string()))?
         .with_inter_threads(1)
         .map_err(|e| anyhow!(e.to_string()))?

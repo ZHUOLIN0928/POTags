@@ -42,6 +42,8 @@ pub struct AnalyzedVideo {
     pub obj_summary: String,
     pub transcript: VideoTranscript,
     pub run_siglip: bool,
+    pub max_nsfw_prob: Option<f32>,
+    pub faces: Vec<onnx_analysis::FaceEmbedding>,
 }
 
 /// 无锁计算阶段：AVFoundation 单解码器批量抽帧 + 去冗余 + Phase 1 高精度 OCR + Phase 2 复用照片模型（SigLIP2 / YOLOX）。
@@ -85,12 +87,19 @@ fn extract_video_phase1(path: &Path, unloaded_for_vision: &mut bool) -> Result<V
             Err(e) => {
                 if !*unloaded_for_vision && format!("{e:#}").contains("CRImageReaderError") {
                     *unloaded_for_vision = true;
+                    // 第 1 级：先仅释放占用 CoreML/ANE 的会话，保留冷加载昂贵的 CPU SigLIP2/NSFW 会话
                     let _ = crate::onnx_yolox::force_unload();
                     let _ = crate::onnx_faces::force_unload();
-                    let _ = crate::onnx_nsfw::force_unload();
-                    let _ = siglip2::force_unload();
-                    vision_ocr::recognize_rgb_accurate(&seg.frame)
-                        .or_else(|_| vision_ocr::recognize_rgb(&seg.frame))
+                    vision_ocr::recognize_rgb_accurate(&seg.frame).or_else(|e2| {
+                        if format!("{e2:#}").contains("CRImageReaderError") {
+                            let _ = crate::onnx_nsfw::force_unload();
+                            let _ = siglip2::force_unload();
+                            vision_ocr::recognize_rgb_accurate(&seg.frame)
+                                .or_else(|_| vision_ocr::recognize_rgb(&seg.frame))
+                        } else {
+                            vision_ocr::recognize_rgb(&seg.frame)
+                        }
+                    })
                 } else {
                     vision_ocr::recognize_rgb(&seg.frame)
                 }
@@ -121,28 +130,38 @@ fn extract_video_phase1(path: &Path, unloaded_for_vision: &mut bool) -> Result<V
 fn analyze_video_phase2(p1: VideoPhase1) -> AnalyzedVideo {
     let run_yolo = onnx_analysis::yolo_available();
     let run_siglip = siglip2::vision_available();
+    let run_nsfw = crate::onnx_nsfw::nsfw_available();
+    let run_faces = onnx_analysis::faces_available();
     let mut segments = Vec::with_capacity(p1.segments.len());
     let mut all_objects: BTreeSet<String> = BTreeSet::new();
     let mut vec_sum: Vec<f32> = Vec::new();
     let mut vec_count = 0usize;
 
-    let seg_vecs: Vec<Option<Vec<f32>>> = if run_siglip && !p1.segments.is_empty() {
-        let vit_tensors: Vec<Vec<f32>> = p1
-            .segments
+    // 共享同一份 224x224 CatmullRom 预处理张量给 SigLIP2 与（含人帧级联触发的）专用 NSFW 分类器
+    let vit_tensors: Vec<Vec<f32>> = if (run_siglip || run_nsfw) && !p1.segments.is_empty() {
+        p1.segments
             .iter()
             .map(|seg| onnx_analysis::preprocess_vit_224(&seg.frame))
-            .collect();
-        let slices: Vec<&[f32]> = vit_tensors.iter().map(Vec::as_slice).collect();
-        siglip2::embed_images_batch(&slices).unwrap_or_else(|_| vec![None; p1.segments.len()])
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let seg_vecs: Vec<Option<Vec<f32>>> = if run_siglip && !vit_tensors.is_empty() {
+        let vit_slices: Vec<&[f32]> = vit_tensors.iter().map(Vec::as_slice).collect();
+        siglip2::embed_images_batch(&vit_slices).unwrap_or_else(|_| vec![None; p1.segments.len()])
     } else {
         vec![None; p1.segments.len()]
     };
 
-    for ((seg, ocr_text), embedding) in p1
+    // YOLOX 前置级联门控：仅对检出 person 的最清晰代表帧（最多 3 帧）触发重型 YuNet/SFace 与 NSFW ViT，
+    // 风景/夜景/航拍视频免冷启动重模型，兼顾召回精度与续航/内存红线。
+    let mut person_candidates: Vec<(usize, f32, image::RgbImage)> = Vec::new();
+    for (idx, ((seg, ocr_text), embedding)) in p1
         .segments
         .into_iter()
         .zip(p1.seg_ocrs.into_iter())
         .zip(seg_vecs.into_iter())
+        .enumerate()
     {
         let objects: Vec<String> = if run_yolo {
             onnx_analysis::detect_objects(&seg.frame)
@@ -152,6 +171,9 @@ fn analyze_video_phase2(p1: VideoPhase1) -> AnalyzedVideo {
             Vec::new()
         };
         objects.iter().for_each(|o| { all_objects.insert(o.clone()); });
+        if (run_faces || run_nsfw) && (!run_yolo || objects.iter().any(|o| o == "person")) {
+            person_candidates.push((idx, seg.sharpness_score, seg.frame));
+        }
 
         if let Some(ref v) = embedding {
             if vec_sum.is_empty() {
@@ -175,6 +197,44 @@ fn analyze_video_phase2(p1: VideoPhase1) -> AnalyzedVideo {
             objects,
             embedding,
         });
+    }
+
+    person_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    person_candidates.truncate(3);
+    let max_nsfw_prob: Option<f32> = if run_nsfw && !person_candidates.is_empty() && !vit_tensors.is_empty() {
+        let nsfw_slices: Vec<&[f32]> = person_candidates
+            .iter()
+            .filter_map(|(idx, _, _)| vit_tensors.get(*idx).map(Vec::as_slice))
+            .collect();
+        crate::onnx_nsfw::classify_nsfw_batch(&nsfw_slices)
+            .ok()
+            .and_then(|probs| probs.into_iter().flatten().reduce(f32::max))
+    } else {
+        None
+    };
+    drop(vit_tensors);
+
+    // 对筛选出的 Top-3 最清晰含人代表帧运行 YuNet+SFace，并在同视频内按余弦 >= 0.55 去重保留最佳代表脸
+    let mut raw_faces: Vec<onnx_analysis::FaceEmbedding> = Vec::new();
+    if run_faces && !person_candidates.is_empty() {
+        for (_, _, frame) in person_candidates {
+            if let Ok(found) = onnx_analysis::detect_faces_in_image(&frame) {
+                raw_faces.extend(found);
+            }
+        }
+    }
+    raw_faces.sort_by(|a, b| b.quality_score.total_cmp(&a.quality_score));
+    let mut faces: Vec<onnx_analysis::FaceEmbedding> = Vec::new();
+    for face in raw_faces {
+        let dup = faces
+            .iter()
+            .any(|kept| crate::face_model::dot_normalized(&kept.embedding, &face.embedding).unwrap_or(0.0) >= 0.55);
+        if !dup {
+            faces.push(face);
+            if faces.len() >= 6 {
+                break;
+            }
+        }
     }
 
     let mean_embedding = if vec_count > 0 && !vec_sum.is_empty() {
@@ -201,15 +261,29 @@ fn analyze_video_phase2(p1: VideoPhase1) -> AnalyzedVideo {
         obj_summary,
         transcript: p1.transcript,
         run_siglip,
+        max_nsfw_prob,
+        faces,
     }
 }
 
-/// 毫秒级事务落盘：写入时间轴分段、视频级 SigLIP2 向量、OCR/画质/时间轴信号与 FTS5 索引。
+/// 毫秒级事务落盘：写入时间轴分段、视频级 SigLIP2 向量、OCR/画质/人脸/隐私分级信号与 FTS5 索引。
 pub fn persist_analyzed_video(
     tx: &Transaction<'_>,
     library_id: &str,
     asset_id: &str,
     data: &AnalyzedVideo,
+    now: &str,
+) -> Result<Value> {
+    let mut face_models = None;
+    persist_analyzed_video_with_faces(tx, library_id, asset_id, data, &mut face_models, now)
+}
+
+fn persist_analyzed_video_with_faces(
+    tx: &Transaction<'_>,
+    library_id: &str,
+    asset_id: &str,
+    data: &AnalyzedVideo,
+    face_models: &mut Option<Vec<crate::face_model::IdentityModel>>,
     now: &str,
 ) -> Result<Value> {
     tx.execute(
@@ -242,13 +316,16 @@ pub fn persist_analyzed_video(
         }));
     }
 
+    let mut auto_tag_names: Vec<String> = Vec::new();
     if let Some(ref vec) = data.mean_embedding {
         siglip2::persist_semantic_vector(tx, library_id, asset_id, vec, now)?;
         if let Ok(lexicon) = crate::semantic_tags::load_lexicon_rows(tx) {
             if !lexicon.is_empty() {
-                let _ = crate::semantic_tags::infer_and_persist_auto_tags(
+                if let Ok(hits) = crate::semantic_tags::infer_and_persist_auto_tags(
                     tx, library_id, asset_id, vec, &lexicon, now,
-                );
+                ) {
+                    auto_tag_names = hits.into_iter().map(|h| h.tag).collect();
+                }
             }
         }
     }
@@ -333,7 +410,17 @@ pub fn persist_analyzed_video(
             params![asset_id, CAP_VIDEO_SIGLIP2.0, CAP_VIDEO_SIGLIP2.1, sem_status, now],
         )?;
     }
-    let _ = crate::semantic_tags::rebuild_asset_tags_fts(tx, asset_id);
+    if !data.faces.is_empty() {
+        crate::scheduler_writers::write_faces(
+            tx, library_id, asset_id, &[], Some(&data.faces), face_models, now,
+        )?;
+    }
+    let privacy = crate::privacy_guard::evaluate_privacy_with_nsfw(
+        &data.summary_ocr,
+        &auto_tag_names,
+        data.max_nsfw_prob,
+    );
+    let _ = crate::privacy_guard::persist_privacy_report(tx, asset_id, &privacy, now);
     advance_job(tx, library_id, "ocr_extract", false, now)?;
     advance_job(tx, library_id, "ai_provenance", false, now)?;
     if data.run_siglip {
@@ -417,12 +504,19 @@ impl Engine {
             .collect();
 
         let mut processed = 0;
+        let mut any_new_faces = false;
         let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = db.tx()?;
         let now = Database::now();
+        let mut face_models = None;
         for (asset_id, analyzed) in analyzed_batch {
             match analyzed {
-                Ok(data) => { persist_analyzed_video(&tx, library_id, &asset_id, &data, &now)?; }
+                Ok(data) => {
+                    if !data.faces.is_empty() {
+                        any_new_faces = true;
+                    }
+                    persist_analyzed_video_with_faces(&tx, library_id, &asset_id, &data, &mut face_models, &now)?;
+                }
                 Err(_) => {
                     tx.execute(
                         "INSERT OR REPLACE INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at)
@@ -442,6 +536,9 @@ impl Engine {
                 }
             }
             processed += 1;
+        }
+        if any_new_faces {
+            let _ = crate::faces::consolidate_fragmented_identities(&tx, library_id);
         }
         tx.commit()?;
         Ok(processed)

@@ -1,7 +1,8 @@
 use crate::scheduler::upsert_signal;
 use anyhow::Result;
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::json;
+use std::collections::HashMap;
 
 pub(crate) fn mark_cap_status(
     tx: &Transaction<'_>,
@@ -164,4 +165,42 @@ pub(crate) fn write_provenance(
         tx.execute("UPDATE fts_asset_search SET ai_provenance_text = trim(coalesce(ai_provenance_text, '') || ' ' || ?1) WHERE asset_id = ?2", params![crate::text_index::tokenize(label), asset_id])?;
     }
     upsert_signal(tx, &format!("analysis-{asset_id}"), asset_id, "ai_provenance", "potags-analysis-v2", "2", None, label, &json!({"generator": label, "errors": errors}).to_string(), now)
+}
+
+pub(crate) fn par_map<T: Send, R: Send>(
+    items: Vec<T>,
+    workers: usize,
+    f: impl Fn(T) -> R + Sync,
+) -> Vec<R> {
+    if workers <= 1 || items.len() <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let chunk_len = items.len().div_ceil(workers);
+    let mut chunks: Vec<Vec<T>> = Vec::with_capacity(workers);
+    let mut iter = items.into_iter();
+    loop {
+        let chunk: Vec<T> = iter.by_ref().take(chunk_len).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        chunks.push(chunk);
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| scope.spawn(|| chunk.into_iter().map(&f).collect::<Vec<_>>()))
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    })
+}
+
+pub(crate) fn load_done_caps(conn: &Connection, asset_id: &str) -> Result<HashMap<String, String>> {
+    let mut stmt = conn.prepare(
+        "SELECT capability, model_version FROM analysis_capability_state
+         WHERE asset_id = ?1 AND status IN ('done', 'failed')",
+    )?;
+    let map = stmt
+        .query_map([asset_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    Ok(map)
 }

@@ -9,7 +9,7 @@ use std::{
     sync::OnceLock,
 };
 
-pub use crate::onnx_faces::{detect_faces_and_embed, faces_available, FaceEmbedding};
+pub use crate::onnx_faces::{detect_faces_and_embed, detect_faces_in_image, faces_available, FaceEmbedding};
 pub use crate::onnx_yolox::{detect_objects, yolo_available, ObjectDetection};
 
 static ONNX_RUNTIME: OnceLock<ort::environment::Environment> = OnceLock::new();
