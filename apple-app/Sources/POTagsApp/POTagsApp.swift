@@ -12,7 +12,9 @@ struct POTagsApp: App {
             MainWorkspaceView(store: store)
                 .frame(minWidth: 1080, minHeight: 700)
                 .background(SeamlessTitlebarConfigurator())
+                .background(MainWindowResidencyBinder())
                 .task {
+                    BackgroundResidencyController.shared.bind(store: store)
                     let daemonProc = store.daemonProcess
                     AppDelegate.onTerminateHandler = { [weak daemonProc] in
                         daemonProc?.terminateManagedDaemon()
@@ -138,6 +140,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated {
+            BackgroundResidencyController.shared.prepareForApplicationTermination()
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
             Self.onTerminateHandler?()
@@ -145,7 +153,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            MainActor.assumeIsolated {
+                BackgroundResidencyController.shared.reopenMainWindow()
+            }
+        }
+        return true
     }
 
     @MainActor

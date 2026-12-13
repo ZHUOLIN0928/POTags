@@ -80,6 +80,36 @@ public final class DaemonProcessController {
         }
     }
 
+    /// 异步优雅终止托管的 `potagsd`（脱离 `@MainActor` 等待退出，绝不卡死主线程）
+    public func terminateManagedDaemonAsync() async {
+        let proc = managedProcess
+        let oldSocket = boundSocketPath
+        managedProcess = nil
+        boundDbDir = nil
+        boundSocketPath = nil
+        if let handle = logFileHandle {
+            try? handle.close()
+            logFileHandle = nil
+        }
+
+        if let proc, proc.isRunning {
+            proc.terminate()
+            let pid = proc.processIdentifier
+            await Task.detached(priority: .utility) {
+                let deadline = Date().addingTimeInterval(1.2)
+                while proc.isRunning && Date() < deadline {
+                    try? await Task.sleep(for: .milliseconds(40))
+                }
+                if proc.isRunning {
+                    kill(pid, SIGKILL)
+                }
+            }.value
+        }
+        if let oldSocket, FileManager.default.fileExists(atPath: oldSocket) {
+            try? FileManager.default.removeItem(atPath: oldSocket)
+        }
+    }
+
     /// 为指定资源库目录拉起独立 `potagsd` 实例并重定向 stderr/stdout 到 `<dbDir>/potagsd.log`
     public func launchDaemon(
         dbDir rawDbDir: String,

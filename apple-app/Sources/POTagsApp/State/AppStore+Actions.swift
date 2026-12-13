@@ -166,15 +166,19 @@ public extension AppStore {
 
     func scheduleSearchRefresh() {
         searchDebounceTask?.cancel()
+        refreshAssetsTask?.cancel()
+        deepSearchTask?.cancel()
         searchDebounceTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(150))
+            try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled else { return }
             await self?.refreshAssets()
         }
     }
 
     func triggerAssetsRefresh() {
+        searchDebounceTask?.cancel()
         refreshAssetsTask?.cancel()
+        deepSearchTask?.cancel()
         refreshAssetsTask = Task { [weak self] in
             await self?.refreshAssets()
         }

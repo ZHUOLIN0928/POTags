@@ -64,10 +64,12 @@ pub fn search_personal_feedback(
     while let Some(row) = crows.next()? {
         let tag: String = row.get(0)?;
         let tag_low = tag.to_lowercase();
+        let tag_len = tag_low.chars().count();
+        let q_len = q.chars().count();
         let matches = tag_low == q
-            || q.contains(&tag_low)
-            || tag_low.contains(&q)
-            || terms.iter().any(|t| t.chars().count() >= 2 && tag_low.contains(t));
+            || (tag_len >= 2 && q.contains(&tag_low))
+            || (q_len >= 2 && tag_low.contains(&q))
+            || terms.iter().any(|t| t.chars().count() >= 2 && (tag_low == *t || tag_low.contains(t)));
         if matches {
             let pos = decode_vec(&row.get::<_, Vec<u8>>(1)?);
             let neg = row.get::<_, Option<Vec<u8>>>(2)?.map(|b| decode_vec(&b));
@@ -79,14 +81,27 @@ pub fn search_personal_feedback(
     let mut positive_ids = HashSet::new();
     let mut rejected_ids = HashSet::new();
     let mut ustmt = conn.prepare(
-        "SELECT asset_id, tag, polarity FROM analysis_user_tags WHERE tag != '__note__'",
+        "SELECT u.asset_id, u.tag, u.polarity
+         FROM analysis_user_tags u
+         JOIN logical_assets a ON a.asset_id = u.asset_id
+         WHERE u.tag != '__note__'
+           AND a.is_deleted = 0 AND a.vault_state = 'none'
+           AND (a.origin_library_id = ?1 OR EXISTS (
+               SELECT 1 FROM libraries l
+               WHERE l.library_id = a.origin_library_id AND l.merge_state = 'merged_attached'
+           ))",
     )?;
-    let mut urows = ustmt.query([])?;
+    let mut urows = ustmt.query([library_id])?;
     while let Some(row) = urows.next()? {
         let aid: String = row.get(0)?;
         let tag_low = row.get::<_, String>(1)?.to_lowercase();
         let pol: i64 = row.get(2)?;
-        if tag_low == q || q.contains(&tag_low) || tag_low.contains(&q) {
+        let tag_len = tag_low.chars().count();
+        let q_len = q.chars().count();
+        let matched = tag_low == q
+            || (tag_len >= 2 && q.contains(&tag_low))
+            || (q_len >= 2 && tag_low.contains(&q));
+        if matched {
             if pol > 0 {
                 positive_ids.insert(aid);
             } else if pol < 0 {

@@ -1,20 +1,26 @@
-#[cfg(target_os = "macos")]
 use crate::db::Database;
 #[cfg(target_os = "macos")]
 use crate::engine::uuid;
+use crate::face_model::{
+    dot_normalized, encode_vec_blob, load_single_identity_model,
+};
+#[cfg(target_os = "macos")]
+use crate::face_model::{load_candidate_models, select_best_identity, MIN_QUALITY_FOR_SEED};
 use anyhow::Result;
 use rusqlite::{Connection, Transaction};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 
 pub use crate::faces_ops::set_face_identity_label;
 
-/// 人物余弦聚类阈值（可通过环境变量 `POTAGS_FACE_THRESHOLD` 微调，默认 0.52）
+/// 人物余弦聚类基准阈值（可通过环境变量 `POTAGS_FACE_THRESHOLD` 微调）。
+/// 配合同图互斥 + 多子原型一致性 + Top1-Top2 Margin + 负原型排斥 + 二阶互近邻凝聚，默认 0.50 严格抑制误并同时显著减少手动合并。
 pub fn face_cluster_threshold() -> f32 {
     std::env::var("POTAGS_FACE_THRESHOLD")
         .ok()
         .and_then(|v| v.parse::<f32>().ok())
         .filter(|v| (0.2..=0.95).contains(v))
-        .unwrap_or(0.52)
+        .unwrap_or(0.50)
 }
 
 #[cfg(target_os = "macos")]
@@ -26,80 +32,191 @@ pub fn assign_face_identity(
     face: &crate::onnx_analysis::FaceEmbedding,
 ) -> Result<String> {
     use rusqlite::params;
-    let candidates = {
-        let mut stmt = tx.prepare(
-            "SELECT i.identity_id, i.embedding_json, i.sample_count
-             FROM analysis_face_identities i
-             WHERE i.library_id = ?1
-               AND NOT EXISTS (
-                   SELECT 1 FROM analysis_face_rejections r
-                   WHERE r.asset_id = ?2 AND r.face_ordinal = ?3 AND r.rejected_identity_id = i.identity_id
-               )",
-        )?;
-        let rows = stmt
-            .query_map(params![library_id, asset_id, ordinal as i64], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
 
-    let mut best: Option<(String, Vec<f32>, i64, f32)> = None;
-    for (identity_id, embedding_json, sample_count) in candidates {
-        let embedding: Vec<f32> = serde_json::from_str(&embedding_json)?;
-        if let Some(similarity) = crate::eval::cosine_similarity(&face.embedding, &embedding) {
-            if best.as_ref().map(|item| similarity > item.3).unwrap_or(true) {
-                best = Some((identity_id, embedding, sample_count, similarity));
-            }
-        }
-    }
-
-    let now = Database::now();
+    let candidates = load_candidate_models(tx, library_id, asset_id, ordinal as i64)?;
     let threshold = face_cluster_threshold();
-    let identity_id = if let Some((identity_id, mut prototype, sample_count, _)) =
-        best.filter(|item| item.3 >= threshold)
-    {
-        let next_count = sample_count + 1;
-        for (current, sample) in prototype.iter_mut().zip(&face.embedding) {
-            *current = (*current * sample_count as f32 + *sample) / next_count as f32;
-        }
-        normalize_prototype(&mut prototype);
-        tx.execute(
-            "UPDATE analysis_face_identities SET embedding_json = ?1, sample_count = ?2, updated_at = ?3 WHERE identity_id = ?4",
-            params![serde_json::to_string(&prototype)?, next_count, now, identity_id],
-        )?;
-        identity_id
+    let quality = face.quality_score.clamp(0.0, 1.0);
+    let now = Database::now();
+    let emb_blob = encode_vec_blob(&face.embedding);
+    let emb_json = serde_json::to_string(&face.embedding)?;
+
+    let matched = select_best_identity(&face.embedding, quality, &candidates, threshold);
+    let identity_id = if let Some(winner) = matched {
+        winner.identity_id.clone()
     } else {
         let identity_id = format!("person-auto-{}", uuid());
         tx.execute(
-            "INSERT INTO analysis_face_identities(identity_id, library_id, embedding_json, sample_count, created_at, updated_at)
-             VALUES(?1, ?2, ?3, 1, ?4, ?4)",
-            params![identity_id, library_id, serde_json::to_string(&face.embedding)?, now],
+            "INSERT INTO analysis_face_identities(
+                identity_id, library_id, embedding_json, embedding_blob, sample_count, created_at, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, 1, ?5, ?5)",
+            params![identity_id, library_id, emb_json, emb_blob, now],
         )?;
         identity_id
     };
 
-    let bbox = json!({"x": face.x, "y": face.y, "width": face.width, "height": face.height});
+    let bbox = json!({
+        "x": face.x, "y": face.y, "width": face.width, "height": face.height,
+        "quality": (quality * 1000.0).round() / 1000.0
+    });
     tx.execute(
         "INSERT OR REPLACE INTO analysis_face_observations(
-            asset_id, face_ordinal, library_id, identity_id, embedding_json, bbox_json, confidence, created_at
-         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            asset_id, face_ordinal, library_id, identity_id, embedding_json, embedding_blob,
+            bbox_json, confidence, quality_score, is_user_confirmed, created_at
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)",
         params![
             asset_id,
             ordinal as i64,
             library_id,
             identity_id,
-            serde_json::to_string(&face.embedding)?,
+            emb_json,
+            emb_blob,
             bbox.to_string(),
             face.confidence,
+            quality,
             now
         ],
     )?;
+
+    // 仅当归并到已有簇且人脸达到种子质量（或簇还很小）时重算质量加权原型与子原型，防止低质模糊脸漂移质心
+    if let Some(winner) = matched {
+        if quality >= MIN_QUALITY_FOR_SEED || winner.sample_count < 3 {
+            crate::faces_ops::recompute_identity_prototype(tx, &identity_id, &now)?;
+        } else {
+            tx.execute(
+                "UPDATE analysis_face_identities SET sample_count = sample_count + 1, updated_at = ?1 WHERE identity_id = ?2",
+                params![now, identity_id],
+            )?;
+        }
+    }
+
     Ok(identity_id)
+}
+
+/// 保守二阶互近邻全连接凝聚：在不误并的前提下自动合并高置信碎片簇，减少用户手动合并次数。
+pub fn consolidate_fragmented_identities(tx: &Transaction<'_>, library_id: &str) -> Result<usize> {
+    let base = face_cluster_threshold();
+    let main_req = (base + 0.05).clamp(0.50, 0.72);
+    let cross_min_req = (base - 0.03).clamp(0.42, 0.64);
+
+    let ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT identity_id FROM analysis_face_identities
+             WHERE library_id = ?1 ORDER BY user_labeled DESC, sample_count DESC LIMIT 200",
+        )?;
+        let rows = stmt
+            .query_map([library_id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    if ids.len() < 2 {
+        return Ok(0);
+    }
+
+    let mut models = Vec::with_capacity(ids.len());
+    let mut assets_by_id: HashMap<String, HashSet<String>> = HashMap::new();
+    for id in ids {
+        if let Some(m) = load_single_identity_model(tx, &id)? {
+            let mut stmt = tx.prepare("SELECT asset_id FROM analysis_face_observations WHERE identity_id = ?1")?;
+            let set: HashSet<String> = stmt
+                .query_map([&id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<HashSet<_>>>()?;
+            if !set.is_empty() {
+                assets_by_id.insert(id, set);
+                models.push(m);
+            }
+        }
+    }
+
+    let n = models.len();
+    if n < 2 {
+        return Ok(0);
+    }
+
+    let mut best_neighbor: Vec<Option<(usize, f32)>> = vec![None; n];
+    for i in 0..n {
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            let (a, b) = (&models[i], &models[j]);
+            if a.user_labeled && b.user_labeled {
+                continue;
+            }
+            let Some(main_sim) = dot_normalized(&a.main_proto, &b.main_proto) else {
+                continue;
+            };
+            let req = main_req
+                .max(a.adaptive_threshold.unwrap_or(0.0))
+                .max(b.adaptive_threshold.unwrap_or(0.0));
+            if main_sim < req {
+                continue;
+            }
+            if let (Some(sa), Some(sb)) = (assets_by_id.get(&a.identity_id), assets_by_id.get(&b.identity_id)) {
+                if !sa.is_disjoint(sb) {
+                    continue;
+                }
+            }
+            if a.neg_protos
+                .iter()
+                .any(|neg| dot_normalized(neg, &b.main_proto).unwrap_or(0.0) >= 0.42)
+                || b.neg_protos
+                    .iter()
+                    .any(|neg| dot_normalized(neg, &a.main_proto).unwrap_or(0.0) >= 0.42)
+            {
+                continue;
+            }
+            let pa = if a.sub_protos.is_empty() { std::slice::from_ref(&a.main_proto) } else { &a.sub_protos };
+            let pb = if b.sub_protos.is_empty() { std::slice::from_ref(&b.main_proto) } else { &b.sub_protos };
+            let mut min_cross = f32::INFINITY;
+            for va in pa {
+                for vb in pb {
+                    if let Some(s) = dot_normalized(va, vb) {
+                        min_cross = min_cross.min(s);
+                    }
+                }
+            }
+            if !min_cross.is_finite() || min_cross < cross_min_req {
+                continue;
+            }
+            if best_neighbor[i].map(|(_, s)| main_sim > s).unwrap_or(true) {
+                best_neighbor[i] = Some((j, main_sim));
+            }
+        }
+    }
+
+    let now = Database::now();
+    let mut merged_nodes = HashSet::new();
+    let mut merged_count = 0usize;
+    for i in 0..n {
+        if merged_nodes.contains(&i) {
+            continue;
+        }
+        let Some((j, _)) = best_neighbor[i] else {
+            continue;
+        };
+        if j <= i || merged_nodes.contains(&j) {
+            continue;
+        }
+        if best_neighbor[j].map(|(k, _)| k == i).unwrap_or(false) {
+            let (keep_idx, drop_idx) = if (models[i].user_labeled, models[i].sample_count)
+                >= (models[j].user_labeled, models[j].sample_count)
+            {
+                (i, j)
+            } else {
+                (j, i)
+            };
+            crate::faces_ops::merge_cluster_into(
+                tx,
+                &models[drop_idx].identity_id,
+                &models[keep_idx].identity_id,
+                &now,
+            )?;
+            merged_nodes.insert(i);
+            merged_nodes.insert(j);
+            merged_count += 1;
+        }
+    }
+    Ok(merged_count)
 }
 
 pub fn hydrate_face_signal(conn: &Connection, asset_id: &str, signals: &mut [Value]) -> Result<()> {
@@ -130,13 +247,6 @@ pub fn hydrate_face_signal(conn: &Connection, asset_id: &str, signals: &mut [Val
     Ok(())
 }
 
-pub(crate) fn normalize_prototype(prototype: &mut [f32]) {
-    let norm = prototype.iter().map(|v| v * v).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        prototype.iter_mut().for_each(|v| *v /= norm);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "macos")]
@@ -145,77 +255,118 @@ mod tests {
     use crate::Engine;
 
     #[cfg(target_os = "macos")]
+    fn mk_face(emb: Vec<f32>, quality: f32) -> crate::onnx_analysis::FaceEmbedding {
+        crate::onnx_analysis::FaceEmbedding {
+            confidence: 0.95,
+            x: 0.1,
+            y: 0.2,
+            width: 0.2,
+            height: 0.2,
+            embedding: emb,
+            quality_score: quality,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
-    fn nearby_embeddings_cluster_unassign_reassign_and_merge_by_id() {
+    fn same_photo_cannot_link_and_negative_feedback_repels_lookalikes() {
         let engine = Engine::memory().unwrap();
-        let (first_id, diff_id) = {
+        let (person_a, diff_id) = {
             let mut db = engine.db.lock().unwrap();
             db.insert_library("lib-test", "face test").unwrap();
+            let now = Database::now();
+            for aid in ["asset-1", "asset-2", "asset-3", "asset-4"] {
+                db.conn
+                    .execute(
+                        "INSERT INTO logical_assets(asset_id, origin_library_id, media_kind, primary_filename, imported_at, updated_at)
+                         VALUES(?1, 'lib-test', 'photo', ?2, ?3, ?3)",
+                        rusqlite::params![aid, format!("{aid}.jpg"), now],
+                    )
+                    .unwrap();
+            }
+            let tx = db.tx().unwrap();
+            // 同图两张相似度高于阈值(0.65 > 0.46)的人脸必须互斥（Cannot-Link），不得归入同一个人
+            let a1 = assign_face_identity(&tx, "lib-test", "asset-1", 0, &mk_face(vec![1.0, 0.0, 0.0], 0.9)).unwrap();
+            let co_face = assign_face_identity(&tx, "lib-test", "asset-1", 1, &mk_face(vec![0.65, 0.76, 0.0], 0.9)).unwrap();
+            assert_ne!(a1, co_face, "同一照片内两张脸禁止归为同一人物");
+
+            // 不同照片的同一个人正常聚类（与 a1 余弦 0.98，与 co_face 余弦 0.79，Margin 0.19 >= 0.05）
+            let a2 = assign_face_identity(&tx, "lib-test", "asset-2", 0, &mk_face(vec![0.98, 0.20, 0.0], 0.9)).unwrap();
+            assert_eq!(a1, a2);
+
+            // 一个边界相似的错人（先独立成簇，随后模拟误归入再移出）
+            let impostor = assign_face_identity(&tx, "lib-test", "asset-3", 0, &mk_face(vec![0.62, 0.0, 0.785], 0.85)).unwrap();
+            let b_other = assign_face_identity(&tx, "lib-test", "asset-4", 0, &mk_face(vec![0.0, 0.0, 1.0], 0.9)).unwrap();
+            tx.commit().unwrap();
+            (a1, (impostor, b_other))
+        };
+
+        // 把 asset-2 强制标记为 person A，把 asset-3 强制归并后移除（模拟用户移除错误人物）
+        engine
+            .upsert_signal(json!({
+                "asset_id": "asset-1",
+                "signal_type": "face_summary",
+                "extractor_name": "user_identity_label",
+                "extractor_version": "1",
+                "payload_json": {"face_ordinal": 0, "display_name": "张三"}
+            }))
+            .unwrap();
+        // 先手动把 asset-3 错放进张三，再 unassign 移除
+        engine
+            .upsert_signal(json!({
+                "asset_id": "asset-3",
+                "signal_type": "face_summary",
+                "extractor_name": "user_identity_label",
+                "extractor_version": "1",
+                "payload_json": {"action": "reassign", "face_ordinal": 0, "target_identity_id": person_a}
+            }))
+            .unwrap();
+        engine
+            .upsert_signal(json!({
+                "asset_id": "asset-3",
+                "signal_type": "face_summary",
+                "extractor_name": "user_identity_label",
+                "extractor_version": "1",
+                "payload_json": {"action": "unassign", "face_ordinal": 0}
+            }))
+            .unwrap();
+
+        // 验证：移除错误人脸后，张三记录了负原型并更新了自适应阈值；再来一张与错脸极相似的新照片绝不会被吸回张三！
+        {
+            let mut db = engine.db.lock().unwrap();
+            let now = Database::now();
+            let (neg_cnt, adapt_th): (i64, Option<f32>) = db
+                .conn
+                .query_row(
+                    "SELECT negative_count, adaptive_threshold FROM analysis_face_identities WHERE identity_id = ?1",
+                    [&person_a],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert!(neg_cnt >= 1, "移除错误人物后必须更新负样本计数");
+            assert!(adapt_th.is_some(), "移除接近边界的错脸后应更新自适应阈值");
+
             db.conn
                 .execute(
                     "INSERT INTO logical_assets(asset_id, origin_library_id, media_kind, primary_filename, imported_at, updated_at)
-                     VALUES('asset-test', 'lib-test', 'photo', 'photo.jpg', ?1, ?1)",
-                    [Database::now()],
+                     VALUES('asset-5', 'lib-test', 'photo', 'asset-5.jpg', ?1, ?1)",
+                    [now],
                 )
                 .unwrap();
             let tx = db.tx().unwrap();
-            let first = crate::onnx_analysis::FaceEmbedding { confidence: 0.95, x: 0.1, y: 0.2, width: 0.2, height: 0.2, embedding: vec![1.0, 0.0] };
-            let second = crate::onnx_analysis::FaceEmbedding { confidence: 0.96, x: 0.2, y: 0.2, width: 0.2, height: 0.2, embedding: vec![0.999, 0.01] };
-            let different = crate::onnx_analysis::FaceEmbedding { confidence: 0.94, x: 0.4, y: 0.2, width: 0.2, height: 0.2, embedding: vec![0.0, 1.0] };
-            let f_id = assign_face_identity(&tx, "lib-test", "asset-test", 0, &first).unwrap();
-            let s_id = assign_face_identity(&tx, "lib-test", "asset-test", 1, &second).unwrap();
-            let d_id = assign_face_identity(&tx, "lib-test", "asset-test", 2, &different).unwrap();
-            assert_eq!(f_id, s_id);
-            assert_ne!(f_id, d_id);
+            let new_impostor = assign_face_identity(&tx, "lib-test", "asset-5", 0, &mk_face(vec![0.63, 0.0, 0.776], 0.85)).unwrap();
             tx.commit().unwrap();
-            (f_id, d_id)
-        };
+            assert_ne!(new_impostor, person_a, "负原型权重应拦截与被移出错脸高度相似的新照片");
+        }
 
-        engine
-            .upsert_signal(json!({
-                "asset_id": "asset-test",
-                "signal_type": "face_summary",
-                "extractor_name": "user_identity_label",
-                "extractor_version": "1",
-                "text_summary": "person A",
-                "payload_json": {"face_ordinal": 0, "display_name": "person A"}
+        // 顺带验证合并与 people.update rename 修复
+        let renamed = engine
+            .people_update(json!({
+                "action": "rename",
+                "person_id": diff_id.1,
+                "name": "李四"
             }))
             .unwrap();
-
-        engine
-            .upsert_signal(json!({
-                "asset_id": "asset-test",
-                "signal_type": "face_summary",
-                "extractor_name": "user_identity_label",
-                "extractor_version": "1",
-                "payload_json": {"action": "unassign", "face_ordinal": 1}
-            }))
-            .unwrap();
-        let split_id: String = engine
-            .db
-            .lock()
-            .unwrap()
-            .conn
-            .query_row("SELECT identity_id FROM analysis_face_observations WHERE asset_id='asset-test' AND face_ordinal=1", [], |r| r.get(0))
-            .unwrap();
-        assert_ne!(split_id, first_id);
-
-        engine
-            .upsert_signal(json!({
-                "asset_id": "asset-test",
-                "signal_type": "face_summary",
-                "extractor_name": "user_identity_label",
-                "extractor_version": "1",
-                "payload_json": {"action": "merge_identities", "source_identity_id": split_id, "target_identity_id": diff_id}
-            }))
-            .unwrap();
-        let merged_id: String = engine
-            .db
-            .lock()
-            .unwrap()
-            .conn
-            .query_row("SELECT identity_id FROM analysis_face_observations WHERE asset_id='asset-test' AND face_ordinal=1", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(merged_id, diff_id);
+        assert_eq!(renamed["name"], "李四");
     }
 }

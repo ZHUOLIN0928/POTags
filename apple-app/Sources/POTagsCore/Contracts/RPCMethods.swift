@@ -477,6 +477,24 @@ public struct AssetsUpsertSignalResult: Codable, Sendable, Equatable {
     }
 }
 
+public struct SearchMatchMeta: Codable, Sendable, Hashable {
+    public let score: Double
+    public let primaryChannel: String
+    public let channels: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case score
+        case primaryChannel = "primary_channel"
+        case channels
+    }
+
+    public init(score: Double, primaryChannel: String, channels: [String]) {
+        self.score = score
+        self.primaryChannel = primaryChannel
+        self.channels = channels
+    }
+}
+
 // MARK: - 11. search.query
 
 public struct SearchFilters: Codable, Sendable, Equatable {
@@ -513,39 +531,58 @@ public struct SearchQueryParams: Codable, Sendable, Equatable {
     public let query: String
     public let filters: SearchFilters?
     public let limit: Int
+    public let phase: String?
 
     enum CodingKeys: String, CodingKey {
         case libraryId = "library_id"
         case query
         case filters
         case limit
+        case phase
     }
 
     public init(
         libraryId: String,
         query: String,
         filters: SearchFilters? = nil,
-        limit: Int = 200
+        limit: Int = 200,
+        phase: String? = nil
     ) {
         self.libraryId = libraryId
         self.query = query
         self.filters = filters
         self.limit = limit
+        self.phase = phase
     }
 }
 
 public struct SearchQueryResult: Codable, Sendable, Equatable {
     public let items: [AssetSummary]
     public let totalMatched: Int
+    public let searchStage: String?
+    public let hasMorePhases: Bool?
+    public let queryIntent: String?
 
     enum CodingKeys: String, CodingKey {
         case items
         case totalMatched = "total_matched"
+        case searchStage = "search_stage"
+        case hasMorePhases = "has_more_phases"
+        case queryIntent = "query_intent"
     }
 
-    public init(items: [AssetSummary], totalMatched: Int) {
+    public init(
+        items: [AssetSummary],
+        totalMatched: Int,
+        searchStage: String? = nil,
+        hasMorePhases: Bool? = nil,
+        queryIntent: String? = nil
+    ) {
         self.items = items
         self.totalMatched = totalMatched
+        self.searchStage = searchStage
+        self.hasMorePhases = hasMorePhases
+        self.queryIntent = queryIntent
     }
 }
 

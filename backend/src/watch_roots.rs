@@ -142,6 +142,31 @@ impl Engine {
                 removed_assets += 1;
             }
         }
+        // 清理已无任何照片引用的孤儿人物记录与偏好/负样本
+        tx.execute(
+            "DELETE FROM analysis_face_prefs
+             WHERE identity_id IN (
+                 SELECT i.identity_id FROM analysis_face_identities i
+                 WHERE i.library_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM analysis_face_observations o WHERE o.identity_id = i.identity_id)
+             )",
+            [lib_id],
+        )?;
+        tx.execute(
+            "DELETE FROM analysis_face_rejections
+             WHERE rejected_identity_id IN (
+                 SELECT i.identity_id FROM analysis_face_identities i
+                 WHERE i.library_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM analysis_face_observations o WHERE o.identity_id = i.identity_id)
+             )",
+            [lib_id],
+        )?;
+        tx.execute(
+            "DELETE FROM analysis_face_identities
+             WHERE library_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM analysis_face_observations o WHERE o.identity_id = analysis_face_identities.identity_id)",
+            [lib_id],
+        )?;
         tx.execute("DELETE FROM watch_roots WHERE root_id = ?1", [root_id])?;
         tx.commit()?;
         Ok(json!({ "removed_root_id": root_id, "removed_assets": removed_assets }))

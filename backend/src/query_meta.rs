@@ -89,76 +89,90 @@ impl Engine {
     }
 
     pub fn jobs_status(&self, p: JobsParams) -> Result<Value> {
-        let db = self.db.lock().unwrap();
-        ensure_library(&db, &p.library_id)?;
-        let mut jobs = collect_json(
-            &db.conn,
-            "SELECT job_id, job_type, title, status, schedule_policy, total_items,
-                    processed_items, failed_items, current_item_label, updated_at
-             FROM background_jobs WHERE library_id = ?1 ORDER BY created_at DESC",
-            [&p.library_id],
-            |r| {
-                Ok(json!({
-                    "job_id": r.get::<_, String>(0)?,
-                    "job_type": r.get::<_, String>(1)?,
-                    "title": r.get::<_, String>(2)?,
-                    "status": r.get::<_, String>(3)?,
-                    "schedule_policy": r.get::<_, String>(4)?,
-                    "total_items": r.get::<_, i64>(5)?,
-                    "processed_items": r.get::<_, i64>(6)?,
-                    "failed_items": r.get::<_, i64>(7)?,
-                    "current_item_label": r.get::<_, Option<String>>(8)?,
-                    "updated_at": r.get::<_, String>(9)?
-                }))
-            },
-        )?;
-        let stored_policy: Option<String> = db
-            .conn
-            .query_row(
-                "SELECT policy FROM analysis_library_policy WHERE library_id = ?1",
+        self.with_read_conn(|conn| {
+            let exists = conn
+                .query_row("SELECT 1 FROM libraries WHERE library_id = ?1", [&p.library_id], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if !exists {
+                return Err(anyhow!("LIBRARY_NOT_FOUND"));
+            }
+            let mut jobs = collect_json(
+                conn,
+                "SELECT job_id, job_type, title, status, schedule_policy, total_items,
+                        processed_items, failed_items, current_item_label, updated_at
+                 FROM background_jobs WHERE library_id = ?1 ORDER BY created_at DESC",
                 [&p.library_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let global_policy = if jobs.iter().any(|j| j["status"] == "paused") {
-            "paused".to_string()
-        } else if let Some(pol) = stored_policy {
-            pol
-        } else if jobs.iter().any(|j| {
-            matches!(j["status"].as_str(), Some("queued" | "running"))
-                && j["schedule_policy"] == "immediate"
-        }) {
-            "immediate".to_string()
-        } else {
-            "idle_only".to_string()
-        };
-        reconcile_jobs_with_db_truth(&db.conn, &p.library_id, &global_policy, &mut jobs);
-        let progress = if jobs.is_empty() {
-            0.0
-        } else {
-            jobs.iter().map(job_progress).sum::<f64>() / jobs.len() as f64
-        };
-        let metrics = crate::model_lifecycle::sample_system_metrics();
-        let auto_tier = crate::model_lifecycle::classify_auto_tier(metrics);
-        let prefix = match global_policy.as_str() {
-            "paused" => "后台已暂停",
-            "auto" => auto_tier.label(),
-            "immediate" => "全力处理中",
-            _ => "后台处理",
-        };
-        Ok(json!({
-            "global_policy": global_policy,
-            "overall_progress": progress,
-            "active_summary": format!("{prefix} · {}%", (progress * 100.0).round() as i64),
-            "resource_budget": {
-                "memory_footprint_mb": metrics.process_rss_mb,
-                "on_ac_power": metrics.on_ac_power != 0,
-                "cpu_usage_pct": (metrics.cpu_usage_pct * 10.0).round() / 10.0,
-                "available_memory_pct": (metrics.available_mem_pct * 10.0).round() / 10.0,
-                "auto_tier_label": auto_tier.label()
-            },
-            "jobs": jobs
-        }))
+                |r| {
+                    Ok(json!({
+                        "job_id": r.get::<_, String>(0)?,
+                        "job_type": r.get::<_, String>(1)?,
+                        "title": r.get::<_, String>(2)?,
+                        "status": r.get::<_, String>(3)?,
+                        "schedule_policy": r.get::<_, String>(4)?,
+                        "total_items": r.get::<_, i64>(5)?,
+                        "processed_items": r.get::<_, i64>(6)?,
+                        "failed_items": r.get::<_, i64>(7)?,
+                        "current_item_label": r.get::<_, Option<String>>(8)?,
+                        "updated_at": r.get::<_, String>(9)?
+                    }))
+                },
+            )?;
+            let stored_policy: Option<String> = conn
+                .query_row(
+                    "SELECT policy FROM analysis_library_policy WHERE library_id = ?1",
+                    [&p.library_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let incomplete_jobs: Vec<&Value> = jobs
+                .iter()
+                .filter(|j| matches!(j["status"].as_str(), Some("queued" | "running" | "paused")))
+                .collect();
+            let all_incomplete_paused = !incomplete_jobs.is_empty()
+                && incomplete_jobs.iter().all(|j| j["status"] == "paused");
+            let global_policy = if stored_policy.as_deref() == Some("paused") || all_incomplete_paused {
+                "paused".to_string()
+            } else if let Some(pol) = stored_policy {
+                pol
+            } else if jobs.iter().any(|j| {
+                matches!(j["status"].as_str(), Some("queued" | "running"))
+                    && j["schedule_policy"] == "immediate"
+            }) {
+                "immediate".to_string()
+            } else {
+                "idle_only".to_string()
+            };
+            crate::job_checkpoints::reconcile_jobs_with_db_truth(conn, &p.library_id, &global_policy, &mut jobs);
+            let checkpoints = crate::job_checkpoints::list_checkpoints_json(conn, &p.library_id);
+            let progress = if jobs.is_empty() {
+                0.0
+            } else {
+                jobs.iter().map(job_progress).sum::<f64>() / jobs.len() as f64
+            };
+            let metrics = crate::model_lifecycle::sample_system_metrics();
+            let auto_tier = crate::model_lifecycle::classify_auto_tier(metrics);
+            let prefix = match global_policy.as_str() {
+                "paused" => "后台已暂停",
+                "auto" => auto_tier.label(),
+                "immediate" => "全力处理中",
+                _ => "后台处理",
+            };
+            Ok(json!({
+                "global_policy": global_policy,
+                "overall_progress": progress,
+                "active_summary": format!("{prefix} · {}%", (progress * 100.0).round() as i64),
+                "checkpoints": checkpoints,
+                "resource_budget": {
+                    "memory_footprint_mb": metrics.process_rss_mb,
+                    "on_ac_power": metrics.on_ac_power != 0,
+                    "cpu_usage_pct": (metrics.cpu_usage_pct * 10.0).round() / 10.0,
+                    "available_memory_pct": (metrics.available_mem_pct * 10.0).round() / 10.0,
+                    "auto_tier_label": auto_tier.label()
+                },
+                "jobs": jobs
+            }))
+        })
     }
 
     pub fn set_policy(&self, p: SetPolicyParams) -> Result<Value> {
@@ -359,171 +373,44 @@ impl Engine {
                 now
             ],
         )?;
-        let fts_col = match signal_type {
-            "ocr_text" => "ocr_text",
-            "ai_provenance" | "c2pa_manifest" => "ai_provenance_text",
-            _ => "tags_text",
-        };
-        let indexed = crate::text_index::tokenize(text_summary);
-        let update_sql = format!("UPDATE fts_asset_search SET {fts_col} = ?1 WHERE asset_id = ?2");
-        if db.conn.execute(&update_sql, params![indexed, asset_id])? == 0 {
-            let (fname, loc): (String, String) = db.conn.query_row(
-                "SELECT primary_filename, coalesce(location_label, '') FROM logical_assets WHERE asset_id = ?1",
-                [&asset_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            db.conn.execute(
-                "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
-                 VALUES(?1, ?2, ?3, '', '', '')",
-                params![
-                    asset_id,
-                    crate::text_index::tokenize(&fname),
-                    crate::text_index::tokenize(&loc)
-                ],
-            )?;
-            db.conn.execute(&update_sql, params![indexed, asset_id])?;
-        }
-        Ok(json!({ "signal_id": id }))
-    }
-}
-
-/// 用数据库真实资产与向量状态校准 `background_jobs` 展示值，彻底杜绝“未识别却显示已完成”的假绿勾。
-fn reconcile_jobs_with_db_truth(
-    conn: &rusqlite::Connection,
-    library_id: &str,
-    global_policy: &str,
-    jobs: &mut [Value],
-) {
-    let online_total: i64 = conn
-        .query_row(
-            "SELECT COUNT(DISTINCT a.asset_id)
-             FROM logical_assets a
-             JOIN file_instances f ON f.asset_id = a.asset_id
-             JOIN watch_roots r ON r.root_id = f.watch_root_id
-             WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
-               AND a.vault_state = 'none' AND a.is_deleted = 0",
-            [library_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-
-    let active_scope = "SELECT DISTINCT a.asset_id
-         FROM logical_assets a
-         JOIN file_instances f ON f.asset_id = a.asset_id
-         JOIN watch_roots r ON r.root_id = f.watch_root_id
-         WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
-           AND a.vault_state = 'none' AND a.is_deleted = 0";
-
-    if online_total == 0 {
-        let has_online_roots: i64 = conn
+        let vault_state: String = db
+            .conn
             .query_row(
-                "SELECT COUNT(*) FROM watch_roots WHERE library_id = ?1 AND is_online = 1",
-                [library_id],
+                "SELECT vault_state FROM logical_assets WHERE asset_id = ?1",
+                [&asset_id],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
-        if has_online_roots == 0 {
-            for job in jobs.iter_mut() {
-                let kind = job["job_type"].as_str().unwrap_or("");
-                if matches!(kind, "semantic_embed" | "ocr_extract" | "ai_provenance" | "blake3_hash" | "thumbnail_gen")
-                    && job["status"].as_str() == Some("completed")
-                {
-                    if let Some(obj) = job.as_object_mut() {
-                        obj.insert("status".into(), json!("paused"));
-                        obj.insert("total_items".into(), json!(0));
-                        obj.insert("processed_items".into(), json!(0));
-                        obj.insert("current_item_label".into(), json!("暂无在线媒体目录"));
-                    }
+            .unwrap_or_else(|_| "none".to_string());
+        if vault_state == "none" {
+            let fts_col = match signal_type {
+                "ocr_text" => "ocr_text",
+                "ai_provenance" | "c2pa_manifest" => "ai_provenance_text",
+                _ => "tags_text",
+            };
+            if fts_col == "tags_text" {
+                let _ = crate::semantic_tags::rebuild_asset_tags_fts(&db.conn, &asset_id);
+            } else {
+                let indexed = crate::text_index::tokenize(text_summary);
+                let update_sql = format!("UPDATE fts_asset_search SET {fts_col} = ?1 WHERE asset_id = ?2");
+                if db.conn.execute(&update_sql, params![indexed, asset_id])? == 0 {
+                    let (fname, loc): (String, String) = db.conn.query_row(
+                        "SELECT primary_filename, coalesce(location_label, '') FROM logical_assets WHERE asset_id = ?1",
+                        [&asset_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    db.conn.execute(
+                        "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
+                         VALUES(?1, ?2, ?3, '', '', '')",
+                        params![
+                            asset_id,
+                            crate::text_index::tokenize(&fname),
+                            crate::text_index::tokenize(&loc)
+                        ],
+                    )?;
+                    db.conn.execute(&update_sql, params![indexed, asset_id])?;
                 }
             }
         }
-        return;
-    }
-
-    let sem_done: i64 = conn
-        .query_row(
-            &format!(
-                "SELECT COUNT(DISTINCT v.asset_id) FROM analysis_semantic_vectors v
-                 WHERE v.model_name = ?2 AND v.asset_id IN ({active_scope})"
-            ),
-            params![library_id, crate::siglip2::SIGLIP2_MODEL_NAME],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let sem_failed: i64 = conn
-        .query_row(
-            &format!(
-                "SELECT COUNT(DISTINCT c.asset_id) FROM analysis_capability_state c
-                 WHERE c.capability IN ('siglip2', 'video_timeline') AND c.status = 'failed'
-                   AND c.asset_id IN ({active_scope})"
-            ),
-            [library_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let hash_done: i64 = conn
-        .query_row(
-            "SELECT COUNT(DISTINCT f.asset_id)
-             FROM file_instances f
-             JOIN watch_roots r ON r.root_id = f.watch_root_id
-             JOIN logical_assets a ON a.asset_id = f.asset_id
-             WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
-               AND f.hash_state = 'verified' AND a.vault_state = 'none' AND a.is_deleted = 0",
-            [library_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let thumb_done: i64 = conn
-        .query_row(
-            &format!(
-                "SELECT COUNT(*) FROM logical_assets a
-                 WHERE a.asset_id IN ({active_scope}) AND a.thumb_rel_path IS NOT NULL"
-            ),
-            [library_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let core_done: i64 = conn
-        .query_row(
-            &format!(
-                "SELECT COUNT(DISTINCT c.asset_id) FROM analysis_capability_state c
-                 WHERE c.capability IN ('core_vision', 'video_timeline') AND c.status = 'done'
-                   AND c.asset_id IN ({active_scope})"
-            ),
-            [library_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let core_failed: i64 = conn
-        .query_row(
-            &format!(
-                "SELECT COUNT(DISTINCT c.asset_id) FROM analysis_capability_state c
-                 WHERE c.capability IN ('core_vision', 'video_timeline') AND c.status = 'failed'
-                   AND c.asset_id IN ({active_scope})"
-            ),
-            [library_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-
-    let fallback_active = if global_policy == "paused" { "paused" } else { "queued" };
-    for job in jobs.iter_mut() {
-        let kind = job["job_type"].as_str().unwrap_or("").to_string();
-        let (done, failed) = match kind.as_str() {
-            "semantic_embed" => (sem_done, sem_failed),
-            "blake3_hash" => (hash_done, job["failed_items"].as_i64().unwrap_or(0)),
-            "thumbnail_gen" => (thumb_done, job["failed_items"].as_i64().unwrap_or(0)),
-            "ocr_extract" | "ai_provenance" => (core_done, core_failed),
-            _ => continue,
-        };
-        if let Some(obj) = job.as_object_mut() {
-            obj.insert("total_items".into(), json!(online_total));
-            obj.insert("processed_items".into(), json!(done.min(online_total)));
-            obj.insert("failed_items".into(), json!(failed));
-            let cur_status = obj.get("status").and_then(Value::as_str).unwrap_or("");
-            if cur_status == "completed" && done + failed < online_total {
-                obj.insert("status".into(), json!(fallback_active));
-            }
-        }
+        Ok(json!({ "signal_id": id }))
     }
 }

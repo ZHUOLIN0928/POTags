@@ -37,8 +37,11 @@ public extension AppStore {
             applyAllAssetsSnapshot(snapshot)
             if watchRoots != newRoots { watchRoots = newRoots }
             if attachedLibraries != newAttached { attachedLibraries = newAttached }
-            if people != newPeople { people = newPeople }
-            if hiddenPeopleCount != newHiddenPeople { hiddenPeopleCount = newHiddenPeople }
+            let usedDaemonPeople = shouldUseDaemonPeopleAuthority ? await syncDaemonPeopleToWorkspace() : false
+            if !usedDaemonPeople {
+                if people != newPeople { people = newPeople }
+                if hiddenPeopleCount != newHiddenPeople { hiddenPeopleCount = newHiddenPeople }
+            }
             let totalFromRoots = newRoots.reduce(0) { $0 + $1.assetCount }
             if totalFromRoots > 0 || totalLibraryAssetCount != snapshot.assets.count {
                 totalLibraryAssetCount = max(totalFromRoots, snapshot.assets.count)

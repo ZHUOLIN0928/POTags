@@ -14,8 +14,8 @@ use std::{
 use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 
 pub use crate::siglip2_vectors::{
-    decode_f32_blob, dot_product, dot_product_le_bytes, encode_f32_blob, search_vectors,
-    SIGLIP2_MODEL_NAME,
+    decode_f32_blob, dot_product, dot_product_le_bytes, encode_f32_blob, invalidate_vector_cache,
+    search_vectors, search_vectors_with_stats, SIGLIP2_MODEL_NAME,
 };
 const IMAGE_SIZE: u32 = 224;
 const MAX_SEQ_LEN: usize = 64;
@@ -32,7 +32,7 @@ struct TextEngine {
 static VISION_SLOT: ModelSlot<VisionEngine> = ModelSlot::new();
 static TEXT_SLOT: ModelSlot<TextEngine> = ModelSlot::new();
 static TEXT_QUERY_CACHE: OnceLock<Mutex<VecDeque<(String, Vec<f32>)>>> = OnceLock::new();
-const TEXT_CACHE_CAP: usize = 64;
+const TEXT_CACHE_CAP: usize = 256;
 
 fn siglip2_file(filename: &str) -> PathBuf {
     model_path(&format!("siglip2/{filename}"))
@@ -81,7 +81,13 @@ pub fn embed_text(query: &str) -> Result<Vec<f32>> {
         return Err(anyhow!("语义查询文本不能为空"));
     }
     let cache = TEXT_QUERY_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(TEXT_CACHE_CAP)));
-    if let Some(hit) = cache.lock().unwrap().iter().find(|(k, _)| k == &cleaned).map(|(_, v)| v.clone()) {
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| k == &cleaned)
+        .map(|(_, v)| v.clone())
+    {
         return Ok(hit);
     }
     let vec = TEXT_SLOT.with_model(load_text, |engine| {
@@ -99,7 +105,7 @@ pub fn embed_text(query: &str) -> Result<Vec<f32>> {
         let (_, raw) = pooler.try_extract_tensor::<f32>()?;
         normalize_l2(raw.to_vec())
     })?;
-    let mut guard = cache.lock().unwrap();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= TEXT_CACHE_CAP {
         guard.pop_front();
     }

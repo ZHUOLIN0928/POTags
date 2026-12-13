@@ -77,35 +77,7 @@ pub(crate) fn ensure_library(db: &Database, library_id: &str) -> Result<()> {
 }
 
 fn build_fts_query(query: &str) -> Option<String> {
-    let mut cleaned = query.trim().to_string();
-    for filler in ["拍摄的照片", "拍的照片", "拍的图片", "拍的视频", "拍摄的", "拍的", "的照片", "的图片", "的视频"] {
-        if cleaned.len() > filler.len() {
-            cleaned = cleaned.replace(filler, " ");
-        }
-    }
-    let mut parts = Vec::new();
-    for raw in cleaned.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、' | '+' | '/' | ';' | '；' | '|')) {
-        let raw = raw.trim_matches(|c: char| matches!(c, '在' | '去' | '到' | '的' | '里'));
-        if raw.is_empty() {
-            continue;
-        }
-        let tokenized = crate::text_index::tokenize(raw);
-        let words: Vec<&str> = tokenized
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .collect();
-        if words.is_empty() {
-            continue;
-        }
-        let phrase = format!("\"{}\"*", words.join(" "));
-        let escaped = raw.replace('\0', "").replace('"', "\"\"");
-        if words.len() == 1 && words[0] == escaped {
-            parts.push(phrase);
-        } else {
-            parts.push(format!("({phrase} OR \"{escaped}\"*)"));
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join(" AND "))
+    crate::search_ranking::build_safe_fts_query(query)
 }
 
 pub(crate) fn push_param(values: &mut Vec<SqlValue>, value: SqlValue) -> String {
@@ -307,56 +279,125 @@ impl Engine {
     }
 
     pub fn search(&self, p: SearchQueryParams) -> Result<Value> {
-        let db = self.db.lock().unwrap();
-        ensure_library(&db, &p.library_id)?;
+        self.search_with_phase(p, "all")
+    }
+
+    /// 支持分阶段异步搜索（`phase = "fast" | "deep" | "all"`），并将 SigLIP2 文本编码移出 DB 锁、查询走只读 WAL 连接。
+    pub fn search_with_phase(&self, p: SearchQueryParams, phase_str: &str) -> Result<Value> {
+        let phase = crate::search_hybrid::SearchPhase::parse(phase_str);
+        let trimmed = p.query.trim().to_string();
         let filters = p.filters.unwrap_or_default();
 
-        if !p.query.trim().is_empty() {
-            let fts_expr = build_fts_query(&p.query);
-            let (items, total_matched) = crate::search_hybrid::hybrid_search(
-                &db.conn,
-                &p.library_id,
-                &p.query,
-                fts_expr.as_deref(),
-                &filters,
-                p.limit,
+        if !trimmed.is_empty() {
+            // 第一步：在 DB 锁外检查并执行 SigLIP2 文本编码，彻底避免冷启动/推理阻塞后台写事务或其他 RPC
+            #[cfg(target_os = "macos")]
+            let precomputed_qvec: Option<Vec<f32>> = if matches!(
+                phase,
+                crate::search_hybrid::SearchPhase::Deep | crate::search_hybrid::SearchPhase::All
+            ) && crate::siglip2::text_available()
+            {
+                let has_vec = self.with_read_conn(|conn| {
+                    let exists: i64 = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM analysis_semantic_vectors LIMIT 1)",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    Ok(exists == 1)
+                })?;
+                if has_vec {
+                    crate::siglip2::embed_text(&trimmed).ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "macos"))]
+            let precomputed_qvec: Option<Vec<f32>> = None;
+
+            let fts_expr = build_fts_query(&trimmed);
+            return self.with_read_conn(|conn| {
+                let exists = conn
+                    .query_row("SELECT 1 FROM libraries WHERE library_id = ?1", [&p.library_id], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if !exists {
+                    return Err(anyhow!("LIBRARY_NOT_FOUND"));
+                }
+                let out = crate::search_hybrid::hybrid_search_phased(
+                    conn,
+                    &p.library_id,
+                    &trimmed,
+                    fts_expr.as_deref(),
+                    &filters,
+                    p.limit,
+                    phase,
+                    precomputed_qvec.as_deref(),
+                )?;
+                Ok(json!({
+                    "items": out.items,
+                    "total_matched": out.total_matched,
+                    "search_stage": out.search_stage,
+                    "has_more_phases": out.has_more_phases,
+                    "query_intent": out.query_intent
+                }))
+            });
+        }
+
+        self.with_read_conn(|conn| {
+            let exists = conn
+                .query_row("SELECT 1 FROM libraries WHERE library_id = ?1", [&p.library_id], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if !exists {
+                return Err(anyhow!("LIBRARY_NOT_FOUND"));
+            }
+            let mut values = vec![SqlValue::Text(p.library_id)];
+            let mut clauses = vec![
+                "a.is_deleted = 0".to_string(),
+                "a.vault_state = 'none'".to_string(),
+                LIBRARY_SCOPE.to_string(),
+            ];
+            let from_sql = "FROM logical_assets a";
+
+            push_clause(
+                &mut clauses,
+                &mut values,
+                "a.ai_provenance_kind =",
+                filters.ai_provenance_kind.as_deref(),
+            );
+            push_clause(&mut clauses, &mut values, "a.media_kind =", filters.media_kind.as_deref());
+            if let Some(has_ocr) = filters.has_ocr {
+                clauses.push(if has_ocr { OCR_SQL.to_string() } else { format!("NOT ({OCR_SQL})") });
+            }
+            apply_date_bounds(&mut clauses, &mut values, &filters);
+
+            if clauses.len() == 3 {
+                return Ok(json!({
+                    "items": [],
+                    "total_matched": 0,
+                    "search_stage": "fast",
+                    "has_more_phases": false
+                }));
+            }
+            let order_sql = format!("{INSTANT_SQL} DESC, a.asset_id DESC");
+            let (items, total_matched) = query_assets_page(
+                conn,
+                from_sql,
+                &clauses,
+                &order_sql,
+                values,
+                p.limit.clamp(1, 500),
+                None,
             )?;
-            return Ok(json!({ "items": items, "total_matched": total_matched }));
-        }
-
-        let mut values = vec![SqlValue::Text(p.library_id)];
-        let mut clauses = vec![
-            "a.is_deleted = 0".to_string(),
-            "a.vault_state = 'none'".to_string(),
-            LIBRARY_SCOPE.to_string(),
-        ];
-        let from_sql = "FROM logical_assets a";
-
-        push_clause(
-            &mut clauses,
-            &mut values,
-            "a.ai_provenance_kind =",
-            filters.ai_provenance_kind.as_deref(),
-        );
-        push_clause(&mut clauses, &mut values, "a.media_kind =", filters.media_kind.as_deref());
-        if let Some(has_ocr) = filters.has_ocr {
-            clauses.push(if has_ocr { OCR_SQL.to_string() } else { format!("NOT ({OCR_SQL})") });
-        }
-        apply_date_bounds(&mut clauses, &mut values, &filters);
-
-        if clauses.len() == 2 {
-            return Ok(json!({ "items": [], "total_matched": 0 }));
-        }
-        let order_sql = format!("{INSTANT_SQL} DESC, a.asset_id DESC");
-        let (items, total_matched) = query_assets_page(
-            &db.conn,
-            from_sql,
-            &clauses,
-            &order_sql,
-            values,
-            p.limit.clamp(1, 500),
-            None,
-        )?;
-        Ok(json!({ "items": items, "total_matched": total_matched }))
+            Ok(json!({
+                "items": items,
+                "total_matched": total_matched,
+                "search_stage": "fast",
+                "has_more_phases": false
+            }))
+        })
     }
 }

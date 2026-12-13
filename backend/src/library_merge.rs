@@ -154,6 +154,11 @@ impl Engine {
              WHERE library_id = ?1
                 OR asset_id IN (SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1)
                 OR identity_id IN (SELECT identity_id FROM analysis_face_identities WHERE library_id = ?1)",
+            "DELETE FROM analysis_face_prefs
+             WHERE identity_id IN (SELECT identity_id FROM analysis_face_identities WHERE library_id = ?1)",
+            "DELETE FROM analysis_face_rejections
+             WHERE rejected_identity_id IN (SELECT identity_id FROM analysis_face_identities WHERE library_id = ?1)
+                OR asset_id IN (SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1)",
             "DELETE FROM analysis_face_identities WHERE library_id = ?1",
             "DELETE FROM album_assets WHERE origin_library_id = ?1",
             "DELETE FROM albums WHERE origin_library_id = ?1",

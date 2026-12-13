@@ -27,8 +27,8 @@ public struct BackgroundTasksDetailView: View {
     }
 
     private func isReanalyzable(_ job: BackgroundJob) -> Bool {
-        let ids: Set<String> = ["job-semantic", "job-video-timeline", "job-ocr", "job-quality-dedup", "job-face-detect", "job-thumbnail-gen"]
-        let types: Set<String> = ["semantic_embed", "ocr_extract", "ai_provenance", "thumbnail_gen", "video_timeline"]
+        let ids: Set<String> = ["job-semantic", "job-video-timeline", "job-ocr", "job-quality-dedup", "job-faces", "job-face-detect", "job-thumbnail-gen"]
+        let types: Set<String> = ["semantic_embed", "ocr_extract", "ai_provenance", "thumbnail_gen", "video_timeline", "face_cluster", "faces_sface"]
         return ids.contains(job.jobId) || types.contains(job.jobType)
     }
 

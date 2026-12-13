@@ -399,6 +399,16 @@ public struct RemotePersonSummary: Codable, Sendable, Identifiable, Hashable {
         case coverAssetId = "cover_asset_id"
         case coverBbox = "cover_bbox"
     }
+
+    public var coverFaceRect: FaceNormalizedRect? {
+        guard let obj = coverBbox?.objectValue,
+              case .number(let x) = obj["x"],
+              case .number(let y) = obj["y"],
+              case .number(let w) = obj["width"],
+              case .number(let h) = obj["height"],
+              w > 0, h > 0 else { return nil }
+        return FaceNormalizedRect(x: x, y: y, width: w, height: h)
+    }
 }
 
 public struct PeopleListResult: Codable, Sendable, Equatable {
@@ -438,6 +448,7 @@ public struct PeopleUpdateParams: Codable, Sendable, Equatable {
     public let libraryId: String?
     public let name: String?
     public let coverAssetId: String?
+    public let items: [PeopleBatchUnassignItem]?
 
     enum CodingKeys: String, CodingKey {
         case personId = "person_id"
@@ -445,6 +456,7 @@ public struct PeopleUpdateParams: Codable, Sendable, Equatable {
         case libraryId = "library_id"
         case name
         case coverAssetId = "cover_asset_id"
+        case items
     }
 
     public init(
@@ -452,13 +464,15 @@ public struct PeopleUpdateParams: Codable, Sendable, Equatable {
         action: String,
         libraryId: String? = nil,
         name: String? = nil,
-        coverAssetId: String? = nil
+        coverAssetId: String? = nil,
+        items: [PeopleBatchUnassignItem]? = nil
     ) {
         self.personId = personId
         self.action = action
         self.libraryId = libraryId
         self.name = name
         self.coverAssetId = coverAssetId
+        self.items = items
     }
 }
 

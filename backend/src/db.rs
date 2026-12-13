@@ -253,6 +253,22 @@ impl Database {
         Ok(Self { conn, path })
     }
 
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Connection> {
+        let path = path.as_ref();
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("打开只读数据库连接失败: {}", path.display()))?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -16000)?;
+        conn.pragma_update(None, "mmap_size", 268_435_456i64)?;
+        Ok(conn)
+    }
+
     pub fn memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         init_connection(&conn, false)?;
@@ -334,5 +350,6 @@ pub fn init_connection(conn: &Connection, on_disk: bool) -> Result<()> {
         .context("创建分析与优化索引表失败")?;
     conn.execute_batch(include_str!("batch_edit.sql"))
         .context("创建批量编辑记录失败")?;
+    crate::db_migrations::apply_migrations(conn)?;
     Ok(())
 }

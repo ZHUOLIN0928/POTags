@@ -26,6 +26,22 @@ public enum AppAppearanceMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum WindowCloseBehavior: String, CaseIterable, Identifiable, Sendable {
+    case ask = "ask"
+    case background = "background"
+    case quit = "quit"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .ask: return "每次关闭时询问"
+        case .background: return "转入后台继续运行"
+        case .quit: return "完全退出（保存断点）"
+        }
+    }
+}
+
 public enum PhotoSortOrder: String, CaseIterable, Identifiable, Sendable {
     case newestFirst = "newest"
     case oldestFirst = "oldest"
@@ -244,6 +260,17 @@ public final class AppPreferences {
     public var customLUTSearchDirs: [String] {
         didSet { defaults.set(customLUTSearchDirs, forKey: Key.customLUTSearchDirs) }
     }
+    public var windowCloseBehavior: WindowCloseBehavior {
+        didSet { defaults.set(windowCloseBehavior.rawValue, forKey: Key.windowCloseBehavior) }
+    }
+    public var showMenuBarStatusItem: Bool {
+        didSet {
+            defaults.set(showMenuBarStatusItem, forKey: Key.showMenuBarStatusItem)
+            Task { @MainActor in
+                BackgroundResidencyController.shared.refreshMenuBarVisibility()
+            }
+        }
+    }
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -288,6 +315,8 @@ public final class AppPreferences {
         self.autoFetchUnknownDeviceLUT = defaults.object(forKey: Key.autoFetchUnknownDeviceLUT) as? Bool ?? true
         self.preferredLUTByDevice = defaults.dictionary(forKey: Key.preferredLUTByDevice) as? [String: String] ?? [:]
         self.customLUTSearchDirs = defaults.stringArray(forKey: Key.customLUTSearchDirs) ?? []
+        self.windowCloseBehavior = defaults.string(forKey: Key.windowCloseBehavior).flatMap(WindowCloseBehavior.init(rawValue:)) ?? .ask
+        self.showMenuBarStatusItem = defaults.object(forKey: Key.showMenuBarStatusItem) as? Bool ?? true
     }
 
     private enum Key {
@@ -322,5 +351,7 @@ public final class AppPreferences {
         static let autoFetchUnknownDeviceLUT = "potags.pref.autoFetchUnknownDeviceLUT"
         static let preferredLUTByDevice = "potags.pref.preferredLUTByDevice"
         static let customLUTSearchDirs = "potags.pref.customLUTSearchDirs"
+        static let windowCloseBehavior = "potags.pref.windowCloseBehavior"
+        static let showMenuBarStatusItem = "potags.pref.showMenuBarStatusItem"
     }
 }

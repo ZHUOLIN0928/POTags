@@ -89,9 +89,11 @@ public final class SearchHighlightState {
     public var scope: SearchScope = .all
     public var matchesByAssetId: [String: AssetSearchMatch] = [:]
     public var isOverlayVisible: Bool = true
+    public var isDeepSearching: Bool = false
     public var revision: Int = 0
     @ObservationIgnored public var ocrBlocksByAssetId: [String: [VisionTextBlock]] = [:]
     @ObservationIgnored public var semanticMatchedAssetIds: Set<String> = []
+    @ObservationIgnored public var matchMetaByAssetId: [String: SearchMatchMeta] = [:]
 
     public init() {}
 
@@ -106,7 +108,9 @@ public final class SearchHighlightState {
 
     public func clearMatches() {
         activeQuery = ""
+        isDeepSearching = false
         semanticMatchedAssetIds.removeAll()
+        matchMetaByAssetId.removeAll()
         if !matchesByAssetId.isEmpty {
             matchesByAssetId.removeAll()
             revision &+= 1

@@ -53,7 +53,15 @@ pub fn dispatch(engine: &Engine, request: Request) -> Response {
         "assets.detail" => engine.asset_detail(serde_json::from_value(request.params)?),
         "assets.backup_audit" => engine.backup_audit(serde_json::from_value(request.params)?),
         "assets.upsert_signal" => engine.upsert_signal(request.params),
-        "search.query" => engine.search(serde_json::from_value(request.params)?),
+        "search.query" => {
+            let phase = request
+                .params
+                .get("phase")
+                .and_then(Value::as_str)
+                .unwrap_or("all")
+                .to_string();
+            engine.search_with_phase(serde_json::from_value(request.params)?, &phase)
+        }
         "albums.list" => engine.albums(serde_json::from_value(request.params)?),
         "jobs.status" => engine.jobs_status(serde_json::from_value(request.params)?),
         "jobs.set_policy" => engine.set_policy(serde_json::from_value(request.params)?),

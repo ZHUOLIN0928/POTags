@@ -10,7 +10,7 @@ public extension AppStore {
     }
 
     func fetchPersonReviewCandidates(personId: String) async -> [FaceReviewCandidate] {
-        guard rpcConnected, let libId = daemonBridge.daemonLibraryId else {
+        guard rpcConnected, let libId = effectiveDaemonLibraryId else {
             return []
         }
         let targetId = resolveDaemonPersonId(for: personId)
@@ -29,7 +29,7 @@ public extension AppStore {
         candidate: FaceReviewCandidate,
         confirm: Bool
     ) async -> Bool {
-        guard rpcConnected, let libId = daemonBridge.daemonLibraryId else {
+        guard rpcConnected, let libId = effectiveDaemonLibraryId else {
             return false
         }
         let targetId = resolveDaemonPersonId(for: personId)
@@ -50,6 +50,9 @@ public extension AppStore {
                 if res.prototypeUpdated {
                     showToast("已归入人物并同步更新模型特征（\(res.updatedSampleCount) 样本）")
                 }
+            } else if res.prototypeUpdated {
+                let negCount = res.negativeCount ?? 1
+                showToast("已标记为不同人物并更新负样本排斥权重（\(negCount) 负样本）")
             }
             return true
         } catch {
@@ -59,13 +62,7 @@ public extension AppStore {
     }
 
     func batchRemoveAssetsFromPerson(_ assetIds: [String], personId: String) async {
-        guard !assetIds.isEmpty else { return }
-        let personName = people.first(where: { $0.personId == personId })?.name ?? "该人物"
-        for aid in assetIds {
-            await unassignAssetFromPerson(assetId: aid, personId: personId)
-        }
-        selectionState.exitMultiSelect()
-        showToast("已将 \(assetIds.count) 项移出「\(personName)」并更新人物特征权重")
+        await performBatchUnassignFromPerson(assetIds, personId: personId)
     }
 
     private func resolveDaemonPersonId(for localPersonId: String) -> String {

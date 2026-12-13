@@ -24,6 +24,7 @@ public extension AppStore {
                     personId: p.personId,
                     name: p.name,
                     coverAssetId: p.coverAssetId,
+                    coverFaceRect: p.coverFaceRect,
                     assetIds: [p.coverAssetId],
                     isFavorite: p.isFavorite,
                     reportedAssetCount: p.assetCount

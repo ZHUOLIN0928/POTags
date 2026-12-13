@@ -258,10 +258,24 @@ pub fn insert_scanned(tx: &Transaction<'_>, library_id: &str, root_id: &str, fil
                     crate::text_index::tokenize(file.location_label.as_deref().unwrap_or(""));
                 let fts_signal =
                     crate::text_index::tokenize(file.signal_text.as_deref().unwrap_or(""));
+                let mut meta_tags = Vec::new();
+                if let Some(ref mk) = file.camera_make {
+                    meta_tags.push(mk.as_str());
+                }
+                if let Some(ref md) = file.camera_model {
+                    meta_tags.push(md.as_str());
+                }
+                if let Some(ref cap) = file.captured_at {
+                    if cap.len() >= 7 {
+                        meta_tags.push(&cap[..4]);
+                        meta_tags.push(&cap[..7]);
+                    }
+                }
+                let fts_meta = crate::text_index::tokenize(&meta_tags.join(" "));
                 tx.prepare_cached(
                     "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
-                     VALUES(?1, ?2, ?3, '', ?4, '')"
-                    )?.execute(params![asset_id, fts_filename, fts_location, fts_signal])?;
+                     VALUES(?1, ?2, ?3, '', ?4, ?5)"
+                    )?.execute(params![asset_id, fts_filename, fts_location, fts_signal, fts_meta])?;
             }
         } else if file.role == "live_video" {
             tx.prepare_cached(

@@ -89,3 +89,37 @@ bool potags_crop(const char *path, void *buffer, uint32_t *size, const uint32_t 
         return ctx != NULL;
     }
 }
+
+bool potags_crop_multi(const char *path, uint32_t *size, size_t count, const uint32_t *rects, uint8_t *const *buffers) {
+    @autoreleasepool {
+        CIImage *image = [CIImage imageWithContentsOfURL:fileURL(path)
+            options:@{kCIImageApplyOrientationProperty:@YES}];
+        if (!image) return false;
+        size[0] = image.extent.size.width;
+        size[1] = image.extent.size.height;
+        if (count == 0) return true;
+        static CIContext *context;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}]; });
+        CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+        bool all_ok = true;
+        for (size_t i = 0; i < count; i++) {
+            const uint32_t *r = rects + i * 4;
+            uint8_t *buf = buffers[i];
+            if (!buf || r[2] == 0 || r[3] == 0) { all_ok = false; continue; }
+            CGRect bounds = CGRectMake(r[0], size[1]-r[1]-r[3], r[2], r[3]);
+            CGImageRef crop = [context createCGImage:image fromRect:bounds];
+            if (!crop) { all_ok = false; continue; }
+            CGContextRef ctx = CGBitmapContextCreate(buf, r[2], r[3], 8, r[2]*4, rgb, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+            if (ctx) {
+                CGContextDrawImage(ctx, CGRectMake(0, 0, r[2], r[3]), crop);
+                CGContextRelease(ctx);
+            } else {
+                all_ok = false;
+            }
+            CGImageRelease(crop);
+        }
+        CGColorSpaceRelease(rgb);
+        return all_ok;
+    }
+}

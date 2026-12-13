@@ -100,6 +100,7 @@ public struct PeopleReviewDecisionResult: Codable, Sendable, Hashable {
     public let assetId: String
     public let decision: String
     public let updatedSampleCount: Int
+    public let negativeCount: Int?
     public let prototypeUpdated: Bool
 
     enum CodingKeys: String, CodingKey {
@@ -107,6 +108,22 @@ public struct PeopleReviewDecisionResult: Codable, Sendable, Hashable {
         case assetId = "asset_id"
         case decision
         case updatedSampleCount = "updated_sample_count"
+        case negativeCount = "negative_count"
         case prototypeUpdated = "prototype_updated"
+    }
+}
+
+public struct PeopleBatchUnassignItem: Codable, Sendable, Equatable {
+    public let assetId: String
+    public let faceOrdinal: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case assetId = "asset_id"
+        case faceOrdinal = "face_ordinal"
+    }
+
+    public init(assetId: String, faceOrdinal: Int? = nil) {
+        self.assetId = assetId
+        self.faceOrdinal = faceOrdinal
     }
 }

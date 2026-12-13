@@ -4,15 +4,18 @@ mod clock_preview;
 mod backup_audit;
 mod batch_edit;
 pub mod db;
+pub mod db_migrations;
 pub mod engine;
 pub mod eval;
 pub mod export_crypto;
 pub mod export_ops;
 pub mod export_restore;
 mod resumable_export;
+pub mod face_model;
 pub mod faces;
 pub mod faces_ops;
 pub mod geo_offline;
+pub mod job_checkpoints;
 pub mod library_merge;
 pub mod library_ops;
 pub mod library_remap;
@@ -54,6 +57,7 @@ pub mod scheduler_analysis;
 #[cfg(not(target_os = "macos"))]
 mod scheduler_quality;
 pub mod search_hybrid;
+pub mod search_ranking;
 pub mod semantic_tags;
 #[cfg(target_os = "macos")]
 pub mod siglip2;

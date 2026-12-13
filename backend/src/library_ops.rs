@@ -127,13 +127,14 @@ impl Engine {
             scanner::insert_scanned(&tx, library_id, root_id, batch)? as i64
         };
         if finished {
-            if !stream.incomplete {
+                if !stream.incomplete {
                 stream.snapshot.save(&tx, library_id, root_id)?;
                 tx.execute(
                     "UPDATE watch_roots SET last_scanned_at = ?1 WHERE root_id = ?2",
                     params![now, root_id],
                 )?;
             }
+            let _ = crate::job_checkpoints::clear_checkpoint(&tx, library_id, "quick_scan");
             tx.execute(
                 "UPDATE background_jobs
                  SET total_items = total_items + ?1,
@@ -160,6 +161,33 @@ impl Engine {
                  WHERE job_id = ?4",
                 params![count, label, now, scan_job_id],
             )?;
+            let root_abs: String = tx
+                .query_row("SELECT abs_path FROM watch_roots WHERE root_id = ?1", [root_id], |r| r.get(0))
+                .unwrap_or_default();
+            let cursor = crate::job_checkpoints::ScanCheckpointCursor {
+                root_id: root_id.to_string(),
+                abs_path: root_abs,
+                scan_job_id: scan_job_id.to_string(),
+                remaining_dirs: stream.remaining_dirs(),
+            };
+            if let Ok(cursor_str) = serde_json::to_string(&cursor) {
+                let (proc_now, tot_now): (i64, i64) = tx
+                    .query_row(
+                        "SELECT processed_items, total_items FROM background_jobs WHERE job_id = ?1",
+                        [scan_job_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap_or((count, count));
+                let _ = crate::job_checkpoints::save_checkpoint(
+                    &tx,
+                    library_id,
+                    "quick_scan",
+                    "scanning",
+                    &cursor_str,
+                    proc_now,
+                    tot_now,
+                );
+            }
         }
         tx.commit()?;
         for (kind, title) in [
@@ -205,6 +233,51 @@ impl Engine {
             self.insert_job(db, library_id, kind, title, delta, 0, "queued")?;
         }
         Ok(())
+    }
+
+    /// 从持久化的 `quick_scan` 断点恢复未完成的后台扫描（若目录离线则静默保留断点待重连）。
+    pub(crate) fn resume_scan_from_checkpoint(
+        &self,
+        library_id: &str,
+        cursor: crate::job_checkpoints::ScanCheckpointCursor,
+    ) -> Result<bool> {
+        let root_path = Path::new(&cursor.abs_path);
+        if !root_path.is_dir() {
+            return Ok(false);
+        }
+        let Some(scan_guard) = self.try_begin_root_scan(&cursor.root_id) else {
+            return Ok(false);
+        };
+        let dirs: Vec<std::path::PathBuf> = cursor
+            .remaining_dirs
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect();
+        let mut stream = scanner::StreamingRootScanner::from_dirs(root_path.to_path_buf(), dirs)?;
+        let bg_engine = self.clone();
+        let bg_lib_id = library_id.to_string();
+        let bg_root_id = cursor.root_id;
+        let bg_job_id = cursor.scan_job_id;
+        let bg_abs = cursor.abs_path;
+        std::thread::spawn(move || {
+            let _guard = scan_guard;
+            while !stream.is_done() {
+                let root_alive = {
+                    let db = bg_engine.db.lock().unwrap();
+                    row_exists(&db.conn, "SELECT 1 FROM watch_roots WHERE root_id = ?1", &bg_root_id)
+                        .unwrap_or(false)
+                };
+                if !root_alive {
+                    break;
+                }
+                let batch = stream.next_batch(SCAN_COMMIT_BATCH_SIZE, None);
+                if let Err(err) = bg_engine.commit_mount_batch(&bg_lib_id, &bg_root_id, &bg_job_id, &batch, &stream) {
+                    eprintln!("[potagsd] checkpoint scan resume failed root={bg_abs}: {err:#}");
+                    break;
+                }
+            }
+        });
+        Ok(true)
     }
 }
 

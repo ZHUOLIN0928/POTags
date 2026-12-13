@@ -101,6 +101,28 @@ public extension AppStore {
             }
         }
 
+        if let hashJob = daemonByType["blake3_hash"] {
+            let mapped = BackgroundJob(
+                jobId: "job-blake3",
+                jobType: "blake3_hash",
+                title: "全量 BLAKE3 完整性晋升",
+                status: hashJob.status,
+                schedulePolicy: hashJob.schedulePolicy,
+                totalItems: hashJob.totalItems,
+                processedItems: hashJob.processedItems,
+                failedItems: hashJob.failedItems,
+                currentItemLabel: hashJob.status == .completed
+                    ? "已完成 \(hashJob.processedItems) 项文件指纹校验"
+                    : (!hashJob.currentItemLabel.isEmpty ? hashJob.currentItemLabel : "后台校验 BLAKE3 指纹 (\(hashJob.processedItems)/\(hashJob.totalItems))"),
+                updatedAt: hashJob.updatedAt
+            )
+            if let idx = mergedJobs.firstIndex(where: { $0.jobId == "job-blake3" || $0.jobType == "blake3_hash" }) {
+                mergedJobs[idx] = mapped
+            } else {
+                mergedJobs.insert(mapped, at: min(1, mergedJobs.count))
+            }
+        }
+
         if let thumbJob = daemonByType["thumbnail_gen"] {
             let mapped = BackgroundJob(
                 jobId: "job-thumbnail-gen",
@@ -108,7 +130,7 @@ public extension AppStore {
                 title: "离线缩略图与视频封面",
                 status: thumbJob.status,
                 schedulePolicy: thumbJob.schedulePolicy,
-                totalItems: max(1, thumbJob.totalItems),
+                totalItems: thumbJob.totalItems,
                 processedItems: thumbJob.processedItems,
                 failedItems: thumbJob.failedItems,
                 currentItemLabel: thumbJob.status == .completed
@@ -136,7 +158,7 @@ public extension AppStore {
                 if semOrOcr.status == .completed { return "已完成 \(videoTotal) 段视频抽帧、时间轴与语义索引" }
                 if semOrOcr.status == .paused { return "已暂停 · 恢复或切换「全力」后继续抽帧解析" }
                 if isWaitingIdle {
-                    return "闲时推进中（停手 4 秒自动继续 · 点右上「全力」立即解析）"
+                    return "闲时推进中（空闲 \(performancePrefs.idleThresholdSeconds) 秒自动继续 · 点右上「全力」立即解析）"
                 }
                 return "AVFoundation 关键帧抽帧与时间轴语义索引 (\(estimatedVideoDone)/\(videoTotal))"
             }()
@@ -352,9 +374,18 @@ public extension AppStore {
         case "job-quality-dedup":
             startBackgroundQualityAndDedup(forceAll: forceAll)
             showToast(forceAll ? "已启动全库重新画质与重复检测" : "已继续画质与重复检测")
-        case "job-face-detect":
-            startBackgroundFaceDetection(forceAll: forceAll)
-            showToast(forceAll ? "已启动全库重新人脸识别" : "已继续人脸识别")
+        case "job-faces", "job-face-detect":
+            if shouldUseDaemonPeopleAuthority, let libId = effectiveDaemonLibraryId {
+                _ = try? await rpcBackend.jobsReanalyze(
+                    JobsReanalyzeParams(libraryId: libId, jobType: "faces_sface", forceAll: forceAll)
+                )
+                await refreshJobs()
+                ensureJobTickerRunning()
+                showToast(forceAll ? "已重置人脸模型缓存，开始全库重新识别" : "已继续补做未完成的人脸识别")
+            } else {
+                startBackgroundFaceDetection(forceAll: forceAll)
+                showToast(forceAll ? "已启动全库重新人脸识别" : "已继续人脸识别")
+            }
         case "job-thumbnail-gen":
             if rpcConnected, let libId = daemonBridge.daemonLibraryId {
                 _ = try? await rpcBackend.jobsReanalyze(

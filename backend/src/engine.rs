@@ -11,6 +11,7 @@ use std::{
 #[derive(Clone)]
 pub struct Engine {
     pub(crate) db: Arc<Mutex<Database>>,
+    pub(crate) read_db: Option<Arc<Mutex<rusqlite::Connection>>>,
     pub(crate) db_path: Arc<PathBuf>,
     pub(crate) active_scans: Arc<Mutex<HashSet<String>>>,
     pub(crate) started: std::time::Instant,
@@ -32,19 +33,25 @@ impl Drop for RootScanGuard {
 impl Engine {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let db = Database::open(path)?;
-        // 启动自愈：回收上次进程异常退出残留的卡死 running 态 quick_scan，避免永久阻塞后续任务收敛
+        let now = Database::now();
+        // 启动真断点恢复：将上次退出/崩溃中断的 running 计算任务复位为 queued（严禁假标 completed 丢文件），
+        // 保留真实 processed_items 与 job_checkpoints 断点游标，由调度器自动续跑。
         let _ = db.conn.execute(
             "UPDATE background_jobs
-             SET status = 'completed',
-                 processed_items = total_items,
-                 current_item_label = '快速扫描入库',
+             SET status = 'queued',
+                 current_item_label = '已从断点恢复待续',
                  updated_at = ?1
-             WHERE job_type = 'quick_scan' AND status = 'running'",
-            [Database::now()],
+             WHERE status = 'running'",
+            [&now],
         );
+        // 若 quick_scan 已没有残留断点且上次中断前全部已落库，允许在 watch_roots 在线时自然收敛
+        let read_db = Database::open_readonly(&db.path)
+            .ok()
+            .map(|c| Arc::new(Mutex::new(c)));
         let db_path = Arc::new(db.path.clone());
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
+            read_db,
             db_path,
             active_scans: Arc::new(Mutex::new(HashSet::new())),
             started: std::time::Instant::now(),
@@ -60,6 +67,7 @@ impl Engine {
         let db_path = Arc::new(path.clone());
         let engine = Self {
             db: Arc::new(Mutex::new(Database { conn, path })),
+            read_db: None,
             db_path,
             active_scans: Arc::new(Mutex::new(HashSet::new())),
             started: std::time::Instant::now(),
@@ -94,10 +102,22 @@ impl Engine {
         let db_path = Arc::new(db.path.clone());
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
+            read_db: None,
             db_path,
             active_scans: Arc::new(Mutex::new(HashSet::new())),
             started: std::time::Instant::now(),
         })
+    }
+
+    /// 优先使用独立的 SQLite WAL 只读连接执行查询/检索，彻底消除后台计算写事务对前台搜索与浏览的锁阻塞。
+    pub(crate) fn with_read_conn<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<T> {
+        if let Some(ref ro) = self.read_db {
+            let conn = ro.lock().unwrap_or_else(|e| e.into_inner());
+            f(&conn)
+        } else {
+            let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            f(&db.conn)
+        }
     }
 
     pub fn db_path(&self) -> PathBuf {

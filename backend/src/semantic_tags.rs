@@ -237,19 +237,83 @@ pub fn infer_and_persist_auto_tags(
     Ok(hits)
 }
 
-/// 统一重建单条资产的 `fts_asset_search.tags_text`（聚合双语物体 + 自动场景标签 + 用户正标签/备注）。
+/// 统一重建单条资产的 `fts_asset_search.tags_text`（聚合双语物体 + 自动场景标签 + 人物姓名 + 相机/拍摄年月 + 用户正标签/备注；私密/删除资产自动移出 FTS5）。
 pub fn rebuild_asset_tags_fts(conn: &Connection, asset_id: &str) -> Result<()> {
+    let meta: Option<(String, String, String, String, String, String, i64, String)> = conn
+        .query_row(
+            "SELECT primary_filename, coalesce(location_label, ''), coalesce(camera_make, ''),
+                    coalesce(camera_model, ''), coalesce(lens_model, ''), coalesce(captured_at, ''),
+                    is_deleted, vault_state
+             FROM logical_assets WHERE asset_id = ?1",
+            [asset_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .ok();
+    let Some((fname, loc, make, model, lens, captured_at, is_deleted, vault_state)) = meta else {
+        return Ok(());
+    };
+    if is_deleted != 0 || vault_state != "none" {
+        let _ = conn.execute("DELETE FROM fts_asset_search WHERE asset_id = ?1", [asset_id]);
+        return Ok(());
+    }
+
     let mut parts: Vec<String> = Vec::new();
+    // 剔除噪音模板信号（face_summary 的“检测到 N 张人脸”与隐私检测报告）
     let mut stmt = conn.prepare(
         "SELECT text_summary FROM asset_signals
          WHERE asset_id = ?1
-           AND signal_type NOT IN ('ocr_text', 'ai_provenance', 'c2pa_manifest', 'semantic_embedding', 'quality_score', 'phash')
+           AND signal_type NOT IN ('ocr_text', 'ai_provenance', 'c2pa_manifest', 'semantic_embedding', 'quality_score', 'phash', 'face_summary')
+           AND extractor_name != 'potags_privacy_guard'
            AND text_summary IS NOT NULL AND trim(text_summary) != ''",
     )?;
-    parts.extend(
-        stmt.query_map([asset_id], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
-    );
+    for summary in stmt
+        .query_map([asset_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    {
+        let cleaned = summary
+            .split(" · ")
+            .filter(|seg| !seg.starts_with("视频 ") && !seg.ends_with("关键段"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !cleaned.trim().is_empty() {
+            parts.push(cleaned);
+        }
+    }
+
+    // 纳入已命名人物姓名，支持搜索人名直接毫秒级命中
+    if let Ok(mut pstmt) = conn.prepare(
+        "SELECT DISTINCT i.display_name
+         FROM analysis_face_observations o
+         JOIN analysis_face_identities i ON i.identity_id = o.identity_id
+         WHERE o.asset_id = ?1 AND i.display_name IS NOT NULL AND trim(i.display_name) != ''",
+    ) {
+        if let Ok(rows) = pstmt.query_map([asset_id], |r| r.get::<_, String>(0)) {
+            parts.extend(rows.flatten());
+        }
+    }
+
+    // 纳入相机品牌/型号/镜头与拍摄年份年月
+    for field in [&make, &model, &lens] {
+        if !field.trim().is_empty() {
+            parts.push(field.trim().to_string());
+        }
+    }
+    if captured_at.len() >= 7 {
+        parts.push(captured_at[..4].to_string());
+        parts.push(captured_at[..7].to_string());
+    }
+
     let mut ustmt = conn.prepare(
         "SELECT tag, note FROM analysis_user_tags WHERE asset_id = ?1 AND polarity > 0",
     )?;
@@ -265,17 +329,11 @@ pub fn rebuild_asset_tags_fts(conn: &Connection, asset_id: &str) -> Result<()> {
     }
     let indexed = tokenize(&parts.join(" "));
     if conn.execute("UPDATE fts_asset_search SET tags_text = ?1 WHERE asset_id = ?2", params![indexed, asset_id])? == 0 {
-        if let Ok((fname, loc)) = conn.query_row(
-            "SELECT primary_filename, coalesce(location_label, '') FROM logical_assets WHERE asset_id = ?1",
-            [asset_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        ) {
-            conn.execute(
-                "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
-                 VALUES(?1, ?2, ?3, '', '', ?4)",
-                params![asset_id, tokenize(&fname), tokenize(&loc), indexed],
-            )?;
-        }
+        conn.execute(
+            "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
+             VALUES(?1, ?2, ?3, '', '', ?4)",
+            params![asset_id, tokenize(&fname), tokenize(&loc), indexed],
+        )?;
     }
     Ok(())
 }

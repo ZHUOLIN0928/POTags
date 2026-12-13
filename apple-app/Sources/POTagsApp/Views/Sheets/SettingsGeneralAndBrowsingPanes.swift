@@ -46,6 +46,21 @@ struct SettingsGeneralPane: View {
                 SettingsToggleRow(title: "显示来源标记", isOn: $prefs.showSourceBadge)
             }
 
+            SettingsGroupCard("窗口与后台运行") {
+                SettingsPickerRow(
+                    title: "关闭主窗口时",
+                    infoHint: "选择转入后台后，扫描与 AI 计算任务将在菜单栏常驻继续推进；选择完全退出时会自动保存计算断点。",
+                    selection: $prefs.windowCloseBehavior,
+                    options: WindowCloseBehavior.allCases.map { LiquidGlassMenuOption(title: $0.title, value: $0) }
+                )
+                SettingsRowDivider()
+                SettingsToggleRow(
+                    title: "在顶部菜单栏显示状态图标",
+                    infoHint: "方便随时查看后台计算进度、一键暂停/继续或快速唤回主窗口。",
+                    isOn: $prefs.showMenuBarStatusItem
+                )
+            }
+
             SettingsGroupCard("欢迎引导") {
                 SettingsActionRow(
                     title: "首次使用引导",

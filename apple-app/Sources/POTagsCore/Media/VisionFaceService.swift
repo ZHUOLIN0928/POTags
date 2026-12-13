@@ -177,15 +177,29 @@ public struct VisionFaceService: Sendable {
         }
     }
 
-    /// 按 Apple Vision FeaturePrint 多原型距离将真实人脸聚类为 `PersonCluster`：
-    /// - 默认阈值 `0.66`（支持用户调节），每簇维护最多 6 个多角度/光照原型避免同人碎片化；
-    /// - 支持 `learnedMergeLinks`（用户手动合并后将双方原型融合，自动吸纳匹配碎片实现本地自更新）。
+    /// 离线兜底 Apple Vision FeaturePrint 聚类（当未下载 YuNet+SFace ONNX 人脸包时使用）：
+    /// - 用全簇一致性（限制核心子原型数<=3 + 要求最远原型距离也在安全带内）替代易串人的单链接滚雪球；
+    /// - 强制同图互斥（Cannot-Link）+ 支持负样本排斥表（`rejectedPairs`），移出错误人物后不再被吸回。
     public static func clusterFaces(
         _ samples: [DetectedFaceSample],
-        distanceThreshold: Float = 0.60,
-        learnedMergeLinks: [Set<String>] = []
+        distanceThreshold: Float = 0.56,
+        learnedMergeLinks: [Set<String>] = [],
+        rejectedAssetPairs: Set<String> = []
     ) -> [PersonCluster] {
         guard !samples.isEmpty else { return [] }
+
+        func pairKey(_ a: String, _ b: String) -> String {
+            a < b ? "\(a)|\(b)" : "\(b)|\(a)"
+        }
+        func hasRejectionConflict(_ aAssets: Set<String>, _ bAssets: Set<String>) -> Bool {
+            guard !rejectedAssetPairs.isEmpty else { return false }
+            for a in aAssets {
+                for b in bAssets where rejectedAssetPairs.contains(pairKey(a, b)) {
+                    return true
+                }
+            }
+            return false
+        }
 
         struct MutableCluster {
             var prototypes: [DetectedFaceSample]
@@ -197,25 +211,49 @@ public struct VisionFaceService: Sendable {
 
         let sorted = samples.sorted { $0.faceArea > $1.faceArea }
         var clusters: [MutableCluster] = []
+        // 离线兜底默认收严 6%，并强制全簇一致性检验，防止不同人因相似背景串并
+        let strictThreshold = min(distanceThreshold, 0.58)
+        let maxAllowedWorstDist = strictThreshold * 1.18
 
         for sample in sorted {
             var bestClusterIdx: Int?
-            var bestDistance: Float = distanceThreshold
+            var bestScore: Float = strictThreshold
+            var secondScore: Float = .greatestFiniteMagnitude
 
             for (idx, cluster) in clusters.enumerated() {
-                // 同图互斥约束（Cannot-Link）：同一张合照中的两张不同人脸绝不合并为同一人物
                 if cluster.seenAssets.contains(sample.assetId) { continue }
+                if !rejectedAssetPairs.isEmpty && cluster.seenAssets.contains(where: { rejectedAssetPairs.contains(pairKey(sample.assetId, $0)) }) {
+                    continue
+                }
+                var minDist: Float = .greatestFiniteMagnitude
+                var maxDist: Float = 0
+                var sumDist: Float = 0
+                var validCount = 0
                 for proto in cluster.prototypes {
                     var dist: Float = .greatestFiniteMagnitude
-                    if (try? sample.featurePrint.computeDistance(&dist, to: proto.featurePrint)) != nil,
-                       dist < bestDistance {
-                        bestDistance = dist
-                        bestClusterIdx = idx
+                    if (try? sample.featurePrint.computeDistance(&dist, to: proto.featurePrint)) != nil {
+                        minDist = min(minDist, dist)
+                        maxDist = max(maxDist, dist)
+                        sumDist += dist
+                        validCount += 1
                     }
+                }
+                guard validCount > 0 else { continue }
+                let avgDist = sumDist / Float(validCount)
+                // 核心防串人门控：禁止仅贴近某一个边缘原型而远离其余原型
+                guard maxDist <= maxAllowedWorstDist else { continue }
+                let combined = 0.55 * avgDist + 0.45 * minDist
+                if combined < bestScore {
+                    secondScore = bestScore
+                    bestScore = combined
+                    bestClusterIdx = idx
+                } else if combined < secondScore {
+                    secondScore = combined
                 }
             }
 
-            if let idx = bestClusterIdx {
+            // Margin 保护：若两个候选人物非常接近，不冒险合并
+            if let idx = bestClusterIdx, (secondScore - bestScore) >= 0.035 {
                 if !clusters[idx].seenAssets.contains(sample.assetId) {
                     clusters[idx].seenAssets.insert(sample.assetId)
                     clusters[idx].assetIds.append(sample.assetId)
@@ -223,7 +261,7 @@ public struct VisionFaceService: Sendable {
                 if clusters[idx].faceRects[sample.assetId] == nil {
                     clusters[idx].faceRects[sample.assetId] = sample.faceRect
                 }
-                if clusters[idx].prototypes.count < 6 && bestDistance > distanceThreshold * 0.45 {
+                if clusters[idx].prototypes.count < 3 && sample.faceArea >= 0.004 && bestScore > strictThreshold * 0.50 {
                     clusters[idx].prototypes.append(sample)
                 }
                 if sample.faceArea > clusters[idx].bestCover.faceArea {
@@ -242,11 +280,12 @@ public struct VisionFaceService: Sendable {
             }
         }
 
-        // 应用用户手动合并反馈：合并关联簇并融合其多原型，再做一轮跨簇自吸收
+        // 应用用户显式手动合并反馈（尊重负样本冲突）
         for linkGroup in learnedMergeLinks where !linkGroup.isEmpty {
             let matchingIndices = clusters.indices.filter { !clusters[$0].seenAssets.isDisjoint(with: linkGroup) }
             guard matchingIndices.count >= 2, let anchor = matchingIndices.first else { continue }
             for idx in matchingIndices.dropFirst().reversed() {
+                if hasRejectionConflict(clusters[anchor].seenAssets, clusters[idx].seenAssets) { continue }
                 let merged = clusters.remove(at: idx)
                 for aid in merged.assetIds where !clusters[anchor].seenAssets.contains(aid) {
                     clusters[anchor].seenAssets.insert(aid)
@@ -255,7 +294,7 @@ public struct VisionFaceService: Sendable {
                 for (aid, rect) in merged.faceRects where clusters[anchor].faceRects[aid] == nil {
                     clusters[anchor].faceRects[aid] = rect
                 }
-                for proto in merged.prototypes where clusters[anchor].prototypes.count < 10 {
+                for proto in merged.prototypes where clusters[anchor].prototypes.count < 4 {
                     clusters[anchor].prototypes.append(proto)
                 }
                 if merged.bestCover.faceArea > clusters[anchor].bestCover.faceArea {
@@ -264,24 +303,27 @@ public struct VisionFaceService: Sendable {
             }
         }
 
-        // 二次跨簇凝聚（多原型融合后将原本拆散的同人子簇自动并拢）
+        // 保守全连接二次凝聚（所有原型两两距离均达标且无同图/负样本冲突才合并，杜绝单链接滚雪球）
         var didMerge = true
+        let completeMergeMax = strictThreshold * 0.90
         while didMerge && clusters.count > 1 {
             didMerge = false
             outer: for i in 0..<clusters.count {
                 for j in (i + 1)..<clusters.count {
-                    // 同图互斥约束：若两簇共同出现在同一张合照中，绝不自动合并
                     if !clusters[i].seenAssets.isDisjoint(with: clusters[j].seenAssets) { continue }
-                    var minDist: Float = .greatestFiniteMagnitude
+                    if hasRejectionConflict(clusters[i].seenAssets, clusters[j].seenAssets) { continue }
+                    var worstDist: Float = 0
+                    var validPairs = 0
                     for p1 in clusters[i].prototypes {
                         for p2 in clusters[j].prototypes {
                             var d: Float = .greatestFiniteMagnitude
-                            if (try? p1.featurePrint.computeDistance(&d, to: p2.featurePrint)) != nil, d < minDist {
-                                minDist = d
+                            if (try? p1.featurePrint.computeDistance(&d, to: p2.featurePrint)) != nil {
+                                worstDist = max(worstDist, d)
+                                validPairs += 1
                             }
                         }
                     }
-                    if minDist < distanceThreshold * 0.96 {
+                    if validPairs > 0 && worstDist < completeMergeMax {
                         let merged = clusters.remove(at: j)
                         for aid in merged.assetIds where !clusters[i].seenAssets.contains(aid) {
                             clusters[i].seenAssets.insert(aid)
@@ -290,7 +332,7 @@ public struct VisionFaceService: Sendable {
                         for (aid, rect) in merged.faceRects where clusters[i].faceRects[aid] == nil {
                             clusters[i].faceRects[aid] = rect
                         }
-                        for proto in merged.prototypes where clusters[i].prototypes.count < 10 {
+                        for proto in merged.prototypes where clusters[i].prototypes.count < 4 {
                             clusters[i].prototypes.append(proto)
                         }
                         if merged.bestCover.faceArea > clusters[i].bestCover.faceArea {

@@ -240,11 +240,17 @@ pub fn sample_system_metrics() -> SystemMetrics {
     extern "C" {
         fn potags_sample_system_metrics(out: *mut SystemMetrics);
     }
-    // 原生采样器维护 CPU 差分计数；与 jobs.status 并发调用会竞争同一份状态。
-    static SAMPLE_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = SAMPLE_LOCK.lock().unwrap();
+    // 500ms 采样缓存：防止前端每 1 秒轮询 jobs.status 与调度器竞争同一 CPU 差分计数窗口导致读数失真。
+    static CACHED: Mutex<Option<(Instant, SystemMetrics)>> = Mutex::new(None);
+    let mut guard = CACHED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, prev)) = *guard {
+        if at.elapsed() < Duration::from_millis(500) {
+            return prev;
+        }
+    }
     let mut metrics = SystemMetrics::default();
     unsafe { potags_sample_system_metrics(&mut metrics) };
+    *guard = Some((Instant::now(), metrics));
     metrics
 }
 

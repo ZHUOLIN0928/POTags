@@ -207,16 +207,15 @@ impl Engine {
                         ) AS effective_policy
                  FROM libraries l
                  WHERE l.merge_state = 'active'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM background_jobs j
-                       WHERE j.library_id = l.library_id AND j.status = 'paused'
-                   )
                  ORDER BY CASE effective_policy WHEN 'immediate' THEN 0 WHEN 'auto' THEN 1 ELSE 2 END,
                           l.library_id",
             )?;
             let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
+
+        // 每次调度巡检先尝试续跑因退出/断连中断的扫盘断点
+        let _ = crate::job_checkpoints::resume_interrupted_scans(self);
 
         let metrics = sample_system_metrics();
         let tick_seq = SCHED_TICK_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -228,24 +227,41 @@ impl Engine {
             if policy == "paused" {
                 continue;
             }
+            let paused_types: std::collections::HashSet<String> = {
+                let db = self.db.lock().unwrap();
+                let mut stmt = db.conn.prepare(
+                    "SELECT DISTINCT job_type FROM background_jobs WHERE library_id = ?1 AND status = 'paused'",
+                )?;
+                let rows = stmt
+                    .query_map([&id], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+                rows
+            };
             let plan = plan_for_policy(&policy, metrics, tick_seq, ignore_idle_gate);
             min_sleep_ms = Some(min_sleep_ms.map_or(plan.sleep_ms, |ms| ms.min(plan.sleep_ms)));
             if plan.relieve_memory && !relieved {
                 unload_idle_models(std::time::Duration::from_secs(10));
                 relieved = true;
             }
-            if plan.hash_batch > 0 {
+            if plan.hash_batch > 0 && !paused_types.contains("blake3_hash") {
                 processed += self.run_hash_batch(&id, plan.hash_batch)?;
             }
-            if plan.thumb_batch > 0 {
+            if plan.thumb_batch > 0 && !paused_types.contains("thumbnail_gen") {
                 processed += self.run_thumbnail_batch(&id, plan.thumb_batch)?;
             }
 
             if plan.image_batch > 0 {
-                processed += self.run_image_analysis_batch(&id, plan.image_batch)?;
+                #[cfg(target_os = "macos")]
+                {
+                    processed += self.run_image_analysis_batch_filtered(&id, plan.image_batch, &paused_types)?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    processed += self.run_image_analysis_batch(&id, plan.image_batch)?;
+                }
             }
             #[cfg(target_os = "macos")]
-            if plan.video_batch > 0 {
+            if plan.video_batch > 0 && !(paused_types.contains("ocr_extract") && paused_types.contains("semantic_embed")) {
                 processed += self.run_video_analysis_batch(&id, plan.video_batch)?;
             }
 
@@ -344,7 +360,7 @@ fn promote_asset_id(tx: &Transaction<'_>, old: &str, canonical: &str, now: &str)
         params![canonical, old],
     )?;
         for table in [
-            "asset_signals", "album_assets", "analysis_face_observations",
+            "asset_signals", "album_assets", "analysis_face_observations", "analysis_face_rejections",
             "analysis_semantic_vectors", "analysis_media_fingerprints",
             "analysis_capability_state", "analysis_video_segments", "analysis_video_transcripts", "analysis_user_tags", "analysis_vault_entries",
         ] {
@@ -352,6 +368,7 @@ fn promote_asset_id(tx: &Transaction<'_>, old: &str, canonical: &str, now: &str)
         }
         tx.execute("UPDATE asset_id_aliases SET canonical_asset_id = ?1 WHERE canonical_asset_id = ?2", params![canonical, old])?;
         tx.execute("UPDATE albums SET cover_asset_id = ?1 WHERE cover_asset_id = ?2", params![canonical, old])?;
+        tx.execute("UPDATE analysis_face_prefs SET cover_asset_id = ?1 WHERE cover_asset_id = ?2", params![canonical, old])?;
         if fresh == 1 {
             tx.execute("UPDATE fts_asset_search SET asset_id = ?1 WHERE asset_id = ?2", params![canonical, old])?;
         } else {
@@ -361,7 +378,7 @@ fn promote_asset_id(tx: &Transaction<'_>, old: &str, canonical: &str, now: &str)
                 params![canonical, old],
             )?;
             for table in [
-                "fts_asset_search", "analysis_face_observations", "analysis_semantic_vectors",
+                "fts_asset_search", "analysis_face_observations", "analysis_face_rejections", "analysis_semantic_vectors",
                 "analysis_media_fingerprints", "analysis_capability_state",
                 "analysis_video_segments", "analysis_video_transcripts", "analysis_user_tags", "logical_assets",
             ] {
@@ -382,11 +399,12 @@ pub(crate) fn advance_job(
     failed: bool,
     now: &str,
 ) -> Result<()> {
+    // 绝不在扫盘尚未结束时提前把任务置为 completed，由 complete_job_if_empty 校验真实底表后统一收敛
     tx.execute(
         "UPDATE background_jobs
          SET processed_items = MIN(total_items, processed_items + 1),
              failed_items = failed_items + ?3,
-             status = CASE WHEN processed_items + 1 >= total_items THEN 'completed' ELSE 'running' END,
+             status = 'running',
              updated_at = ?1
          WHERE job_id = (
              SELECT job_id FROM background_jobs

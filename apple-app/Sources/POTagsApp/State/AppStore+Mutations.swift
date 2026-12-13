@@ -83,27 +83,15 @@ public extension AppStore {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        if dataSourceMode == .unixSocketRPC {
-            let person = people.first(where: { $0.personId == personId })
-            guard let anchorAssetId = person?.coverAssetId ?? person?.assetIds.first else {
-                showToast("未找到可标记的人物照片", isError: true)
-                return
-            }
+        if dataSourceMode == .unixSocketRPC || (personId.hasPrefix("person-") && rpcConnected) {
             let willMerge = people.contains(where: { $0.personId != personId && $0.name == trimmed })
-            let faceOrdinal = await resolveFaceOrdinal(for: anchorAssetId, personId: personId)
             do {
-                _ = try await activeClient.assetsUpsertSignal(
-                    AssetsUpsertSignalParams(
-                        assetId: anchorAssetId,
-                        signalType: "face_summary",
-                        extractorName: "user_identity_label",
-                        extractorVersion: "1",
-                        textSummary: trimmed,
-                        payloadJson: .object([
-                            "action": .string("label"),
-                            "face_ordinal": .number(Double(faceOrdinal)),
-                            "display_name": .string(trimmed)
-                        ])
+                _ = try await rpcBackend.peopleUpdate(
+                    PeopleUpdateParams(
+                        personId: personId,
+                        action: "rename",
+                        libraryId: effectiveDaemonLibraryId,
+                        name: trimmed
                     )
                 )
             } catch {
@@ -144,10 +132,10 @@ public extension AppStore {
         guard sourceId != targetId else { return }
         let targetName = people.first(where: { $0.personId == targetId })?.name ?? "人物"
 
-        if dataSourceMode == .unixSocketRPC {
+        if dataSourceMode == .unixSocketRPC || (sourceId.hasPrefix("person-") && targetId.hasPrefix("person-") && rpcConnected) {
             let sourcePerson = people.first(where: { $0.personId == sourceId })
             let targetPerson = people.first(where: { $0.personId == targetId })
-            guard let anchorAssetId = sourcePerson?.coverAssetId
+            guard let rawAnchor = sourcePerson?.coverAssetId
                 ?? sourcePerson?.assetIds.first
                 ?? targetPerson?.coverAssetId
                 ?? targetPerson?.assetIds.first
@@ -155,8 +143,18 @@ public extension AppStore {
                 showToast("未找到可关联的人物照片", isError: true)
                 return
             }
+            let anchorAssetId: String
+            if dataSourceMode == .unixSocketRPC {
+                anchorAssetId = rawAnchor
+            } else if let libId = effectiveDaemonLibraryId,
+                      let idx = cachedAllAssetIndexById[rawAnchor], idx < cachedAllAssets.count,
+                      let remote = await resolveDaemonAssetId(for: cachedAllAssets[idx], libraryId: libId) {
+                anchorAssetId = remote
+            } else {
+                anchorAssetId = rawAnchor
+            }
             do {
-                _ = try await activeClient.assetsUpsertSignal(
+                _ = try await rpcBackend.assetsUpsertSignal(
                     AssetsUpsertSignalParams(
                         assetId: anchorAssetId,
                         signalType: "face_summary",
@@ -207,59 +205,7 @@ public extension AppStore {
     }
 
     func unassignAssetFromPerson(assetId: String, personId: String) async {
-        let personName = people.first(where: { $0.personId == personId })?.name ?? "人物"
-
-        if dataSourceMode == .unixSocketRPC {
-            let faceOrdinal = await resolveFaceOrdinal(for: assetId, personId: personId)
-            do {
-                _ = try await activeClient.assetsUpsertSignal(
-                    AssetsUpsertSignalParams(
-                        assetId: assetId,
-                        signalType: "face_summary",
-                        extractorName: "user_identity_label",
-                        extractorVersion: "1",
-                        payloadJson: .object([
-                            "action": .string("unassign"),
-                            "face_ordinal": .number(Double(faceOrdinal))
-                        ])
-                    )
-                )
-            } catch {
-                showToast("移出人物失败：\(error.localizedDescription)", isError: true)
-                return
-            }
-            await refreshAlbumsAndRoots()
-            let remainingCount = people.first(where: { $0.personId == personId })?.assetIds.count ?? 0
-            if case .person(let activeId) = selection, activeId == personId {
-                if remainingCount == 0 {
-                    selectDestination(.people)
-                } else {
-                    await refreshAssets()
-                }
-            }
-            if showInspector { triggerSelectedAssetDetailRefresh() }
-            showToast("已将该照片移出「\(personName)」")
-            return
-        }
-
-        let removed = await localBackend.removeAssetFromPerson(assetId: assetId, personId: personId)
-        guard removed else { return }
-        learnedFaceMergeGroups = learnedFaceMergeGroups.compactMap { group in
-            var updated = group
-            updated.remove(assetId)
-            return updated.count >= 2 ? updated : nil
-        }
-        await refreshAlbumsAndRoots()
-        let remainingCount = people.first(where: { $0.personId == personId })?.assetIds.count ?? 0
-        if case .person(let activeId) = selection, activeId == personId {
-            if remainingCount == 0 {
-                selectDestination(.people)
-            } else {
-                await refreshAssets()
-            }
-        }
-        if showInspector { triggerSelectedAssetDetailRefresh() }
-        showToast("已将该照片移出「\(personName)」")
+        await performBatchUnassignFromPerson([assetId], personId: personId)
     }
 
     private func resolveFaceOrdinal(for assetId: String, personId: String) async -> Int {

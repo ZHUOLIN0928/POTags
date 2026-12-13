@@ -56,6 +56,10 @@ struct PhotoGridHeaderBar: View {
                                     if store.totalAssetCount > 0 {
                                         Text(" · \(store.mediaCountSubtitle)")
                                     }
+                                    if store.searchHighlightState.isDeepSearching {
+                                        Text(" · 语义补全中…")
+                                            .foregroundStyle(.tertiary)
+                                    }
                                 } else if favPeopleCount > 0 || store.photoCount > 0 || store.videoCount > 0 {
                                     if favPeopleCount > 0 {
                                         Text("\(favPeopleCount)")

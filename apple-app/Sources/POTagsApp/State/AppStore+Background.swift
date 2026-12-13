@@ -125,6 +125,7 @@ public extension AppStore {
                 resourceBudget: status.resourceBudget,
                 jobs: status.jobs
             )
+            BackgroundResidencyController.shared.updateStatusItemDisplay()
             if dataSourceMode == .unixSocketRPC { ensureJobTickerRunning() }
         } catch {
             // Preserve last known status

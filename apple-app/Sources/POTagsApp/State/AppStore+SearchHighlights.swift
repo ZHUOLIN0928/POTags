@@ -21,13 +21,17 @@ public extension AppStore {
             : [:]
 
         return candidates.filter { asset in
+            let channels = searchHighlightState.matchMetaByAssetId[asset.assetId]?.channels ?? asset.matchMeta?.channels ?? []
             switch scope {
             case .all:
                 return true
             case .semantic:
-                return searchHighlightState.semanticMatchedAssetIds.contains(asset.assetId)
+                return channels.contains("semantic")
+                    || channels.contains("personal")
+                    || searchHighlightState.semanticMatchedAssetIds.contains(asset.assetId)
                     || matchesBackendSceneTag(signals: effectiveSignals(for: asset, overrideSignals: nil), lowerQuery: lower)
             case .text:
+                if channels.contains("ocr") || channels.contains("transcript") || channels.contains("fts") { return true }
                 if asset.ocrTextSummary?.lowercased().contains(lower) == true { return true }
                 if let cached = searchHighlightState.ocrBlocksByAssetId[asset.assetId],
                    cached.contains(where: { $0.text.lowercased().contains(lower) }) {
@@ -36,13 +40,14 @@ public extension AppStore {
                 let signals = effectiveSignals(for: asset, overrideSignals: nil)
                 return matchesBackendOCR(signals: signals, asset: asset, lowerQuery: lower)
             case .filename:
-                return asset.primaryFilename.lowercased().contains(lower)
+                return channels.contains("filename") || asset.primaryFilename.lowercased().contains(lower)
             case .people:
-                if matchingPeopleIds.contains(asset.assetId) { return true }
+                if channels.contains("person") || matchingPeopleIds.contains(asset.assetId) { return true }
                 let signals = effectiveSignals(for: asset, overrideSignals: nil)
                 return !extractMatchedBackendFaces(from: signals, asset: asset, lowerQuery: lower, peopleById: peopleById).isEmpty
                     || matchesBackendPersonSignals(signals: signals, lowerQuery: lower)
             case .object:
+                if channels.contains("semantic") || channels.contains("personal") || channels.contains("user_tag") { return true }
                 let signals = effectiveSignals(for: asset, overrideSignals: nil)
                 return !extractMatchedBackendObjects(from: signals, asset: asset, lowerQuery: lower).isEmpty
                     || matchesBackendSceneTag(signals: signals, lowerQuery: lower)
@@ -254,9 +259,16 @@ public extension AppStore {
                 badges.insert(.object)
                 if !pillParts.contains(rawQuery) { pillParts.append(rawQuery) }
             }
-            if searchHighlightState.semanticMatchedAssetIds.contains(asset.assetId) {
+            let meta = searchHighlightState.matchMetaByAssetId[asset.assetId] ?? asset.matchMeta
+            let isTrueSemantic = (meta?.channels.contains("semantic") == true || meta?.channels.contains("personal") == true)
+                || (meta == nil && searchHighlightState.semanticMatchedAssetIds.contains(asset.assetId))
+            if isTrueSemantic {
                 badges.insert(.semantic)
-                if pillParts.isEmpty { pillParts.append("语义 · \(rawQuery)") }
+                if pillParts.isEmpty { pillParts.append("\(meta?.primaryChannel == "personal" ? "偏好" : "语义") · \(rawQuery)") }
+            } else if let primary = meta?.primaryChannel, pillParts.isEmpty {
+                if primary == "person" { badges.insert(.person); pillParts.append("人物 · \(rawQuery)") }
+                else if primary == "camera" || primary == "date" { badges.insert(.metadata); pillParts.append("参数 · \(rawQuery)") }
+                else if primary == "user_tag" { badges.insert(.object); pillParts.append("标签 · \(rawQuery)") }
             }
         }
 

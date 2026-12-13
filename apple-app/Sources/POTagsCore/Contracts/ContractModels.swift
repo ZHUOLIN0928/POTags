@@ -377,6 +377,7 @@ public struct AssetSummary: Codable, Sendable, Identifiable, Hashable {
     public var files: [FileInstance]?
     public var signals: [AssetSignal]?
     public var matchedSegment: VideoSearchMatchedSegment?
+    public var matchMeta: SearchMatchMeta?
 
     public var id: String { assetId }
 
@@ -404,6 +405,7 @@ public struct AssetSummary: Codable, Sendable, Identifiable, Hashable {
         case files
         case signals
         case matchedSegment = "matched_segment"
+        case matchMeta = "match_meta"
     }
 
     public init(
@@ -429,7 +431,8 @@ public struct AssetSummary: Codable, Sendable, Identifiable, Hashable {
         aiProvenanceKind: AIProvenanceKind,
         files: [FileInstance]? = nil,
         signals: [AssetSignal]? = nil,
-        matchedSegment: VideoSearchMatchedSegment? = nil
+        matchedSegment: VideoSearchMatchedSegment? = nil,
+        matchMeta: SearchMatchMeta? = nil
     ) {
         self.assetId = assetId
         self.originLibraryId = originLibraryId
@@ -454,6 +457,7 @@ public struct AssetSummary: Codable, Sendable, Identifiable, Hashable {
         self.files = files
         self.signals = signals
         self.matchedSegment = matchedSegment
+        self.matchMeta = matchMeta
     }
 
     public var ocrTextSummary: String? {

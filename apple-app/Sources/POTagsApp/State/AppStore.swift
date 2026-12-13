@@ -87,6 +87,7 @@ public final class AppStore {
     public var videoCount: Int = 0
     public var mediaCountSubtitle: String = "暂无项目"
     @ObservationIgnored private var assetRequest: UInt64 = 0
+    var currentAssetRequest: UInt64 { assetRequest }
     public var isLoadingAssets: Bool = false
 
     public var smartAlbums: [AlbumSummary] = []
@@ -135,6 +136,8 @@ public final class AppStore {
     @ObservationIgnored var refreshAssetsTask: Task<Void, Never>?
     @ObservationIgnored var detailRefreshTask: Task<Void, Never>?
     @ObservationIgnored var searchDebounceTask: Task<Void, Never>?
+    @ObservationIgnored var deepSearchTask: Task<Void, Never>?
+    @ObservationIgnored var daemonStartTask: Task<Bool, Never>?
     @ObservationIgnored var lastPrefetchRange: Range<Int> = 0..<0
     @ObservationIgnored var cachedAllAssets: [AssetSummary] = []
     @ObservationIgnored var cachedAllAssetIndexById: [String: Int] = [:]
@@ -142,6 +145,7 @@ public final class AppStore {
     @ObservationIgnored var cachedAlbumMembers: [String: Set<String>] = [:]
     @ObservationIgnored var cachedFaceSamples: [DetectedFaceSample] = []
     @ObservationIgnored var learnedFaceMergeGroups: [Set<String>] = []
+    @ObservationIgnored var rejectedFaceAssetPairs: Set<String> = []
 
     public init() {
         self.rpcBackend = UnixSocketRPCBackend(socketPath: UnixSocketRPCBackend.defaultSocketPath)
@@ -373,12 +377,11 @@ public final class AppStore {
         let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         do {
-            var fetched: [AssetSummary]
-
             if case .person(let personId) = selection {
-                fetched = dataSourceMode == .unixSocketRPC
-                    ? await fetchRPCPersonAssets(personId: personId)
-                    : await localBackend.assetsForPerson(personId: personId)
+                deepSearchTask?.cancel()
+                searchHighlightState.isDeepSearching = false
+                var fetched = await fetchUnifiedPersonAssets(personId: personId)
+                guard isCurrent() else { return }
                 if !trimmedQuery.isEmpty {
                     let q = trimmedQuery.lowercased()
                     fetched = fetched.filter { asset in
@@ -389,6 +392,8 @@ public final class AppStore {
                             || asset.aiProvenanceKind.displayName.lowercased().contains(q)
                     }
                 }
+                let filtered = applyGridFiltersAndScope(fetched, allowedAlbumIds: nil, trimmedQuery: trimmedQuery)
+                await commitProjectedAssets(filtered, trimmedQuery: trimmedQuery, isCurrent: isCurrent, bumpGridNonce: true)
             } else {
                 let albumFilterId: String? = {
                     if case .album(let id) = selection { return id }
@@ -396,120 +401,23 @@ public final class AppStore {
                 }()
 
                 if !trimmedQuery.isEmpty {
-                    let res = try await activeClient.searchQuery(
-                        SearchQueryParams(libraryId: activeLibraryId, query: trimmedQuery, filters: nil, limit: 10000)
-                    )
-                    guard isCurrent() else { return }
-                    let hybrid = await queryDaemonHybridSearch(
+                    try await executePhasedSearch(
                         query: trimmedQuery,
                         albumFilterId: albumFilterId,
-                        existingLocalItems: res.items
+                        requestToken: request,
+                        source: source,
+                        isCurrent: isCurrent
                     )
-                    guard isCurrent() else { return }
-                    searchHighlightState.semanticMatchedAssetIds = hybrid.semanticHitIds
-                    fetched = hybrid.merged
-                    if let albumFilterId {
-                        let albumItems = try await fetchAllAssets(libraryId: activeLibraryId, albumId: albumFilterId)
-                        let allowed = Set(albumItems.map(\.assetId))
-                        fetched = fetched.filter { allowed.contains($0.assetId) }
-                    }
                 } else {
+                    deepSearchTask?.cancel()
+                    searchHighlightState.isDeepSearching = false
                     searchHighlightState.semanticMatchedAssetIds.removeAll()
-                    fetched = try await fetchAllAssets(libraryId: activeLibraryId, albumId: albumFilterId)
+                    searchHighlightState.matchMetaByAssetId.removeAll()
+                    let fetched = try await fetchAllAssets(libraryId: activeLibraryId, albumId: albumFilterId)
+                    guard isCurrent() else { return }
+                    let filtered = applyGridFiltersAndScope(fetched, allowedAlbumIds: nil, trimmedQuery: "")
+                    await commitProjectedAssets(filtered, trimmedQuery: "", isCurrent: isCurrent, bumpGridNonce: true)
                 }
-            }
-
-            guard isCurrent() else { return }
-
-            switch gridFilter.source {
-            case .all:
-                break
-            case .cameraOriginal:
-                fetched = fetched.filter { $0.aiProvenanceKind == .cameraOriginal || $0.aiProvenanceKind == .c2paVerified }
-            case .aiGenerated:
-                fetched = fetched.filter { $0.aiProvenanceKind == .aiGenerated || $0.aiProvenanceKind == .aiAssisted }
-            case .offline:
-                fetched = fetched.filter { !$0.isOnline }
-            }
-
-            switch gridFilter.mediaType {
-            case .all:
-                break
-            case .photo:
-                fetched = fetched.filter { $0.mediaKind == .photo }
-            case .video:
-                fetched = fetched.filter { $0.mediaKind == .video }
-            case .livePhoto:
-                fetched = fetched.filter { $0.mediaKind == .livePhoto }
-            case .raw:
-                let rawExts: Set<String> = ["dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw"]
-                fetched = fetched.filter { rawExts.contains(ThumbnailCache.fastLowercasedExtension(of: $0.primaryFilename)) }
-            }
-
-            if gridFilter.favoritesOnly {
-                fetched = fetched.filter { $0.isFavorite }
-            }
-            if gridFilter.hasTextOnly {
-                fetched = fetched.filter { $0.hasOCRText }
-            }
-            if !trimmedQuery.isEmpty {
-                fetched = filterAssetsByActiveSearchScope(fetched, query: trimmedQuery)
-            }
-
-            if preferences.photoSortOrder == .oldestFirst {
-                fetched.reverse()
-            }
-
-            // Resolve paths BEFORE committing to state (eliminates two-phase blank-frame flash!)
-            let resolvedPaths: [String: String]
-            if dataSourceMode != .unixSocketRPC {
-                resolvedPaths = await localBackend.resolveOnlineFilePaths(for: fetched.map(\.assetId))
-            } else {
-                resolvedPaths = [:]
-            }
-            guard isCurrent() else { return }
-
-            var indexMap: [String: Int] = [:]
-            indexMap.reserveCapacity(fetched.count)
-            var pCount = 0
-            var vCount = 0
-            var projected: [AssetGridItem] = []
-            projected.reserveCapacity(fetched.count)
-
-            let previewDirectory = dataSourceMode == .unixSocketRPC ? activeLibraryDbDir : nil
-            for (idx, item) in fetched.enumerated() {
-                indexMap[item.assetId] = idx
-                if item.mediaKind == .video { vCount += 1 } else { pCount += 1 }
-                projected.append(AssetGridItem(asset: item, filePath: resolvedPaths[item.assetId], previewDirectory: previewDirectory))
-            }
-
-            localFilePathMap = resolvedPaths
-            assetIndexById = indexMap
-            assets = fetched
-            gridItems = projected
-            rebuildCachedGridBuckets(assets: fetched, gridItems: projected)
-            gridRefreshNonce &+= 1
-            if !trimmedQuery.isEmpty || gridFilter.isActive {
-                filterFadeNonce &+= 1
-            }
-            totalAssetCount = fetched.count
-            if selection == .allPhotos && trimmedQuery.isEmpty && !gridFilter.isActive {
-                totalLibraryAssetCount = fetched.count
-                if dataSourceMode == .unixSocketRPC {
-                    // A later search or album must not replace the library-wide map index.
-                    applyAllAssetsSnapshot((assets: fetched, paths: [:], albumMembers: [:]))
-                }
-            }
-            photoCount = pCount
-            videoCount = vCount
-            mediaCountSubtitle = Self.formatMediaSubtitle(photos: pCount, videos: vCount)
-            lastPrefetchRange = 0..<0
-            rebuildSearchHighlights(query: trimmedQuery, assets: fetched)
-            if let lbId = lightboxAssetId, indexMap[lbId] == nil { lightboxAssetId = nil }
-
-            selectionState.prune(validIds: Set(indexMap.keys))
-            if showInspector {
-                triggerSelectedAssetDetailRefresh()
             }
         } catch {
             guard isCurrent() else { return }

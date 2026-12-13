@@ -329,7 +329,18 @@ impl Engine {
                     &format!(
                         "DELETE FROM analysis_capability_state
                          WHERE asset_id IN ({asset_scope_sql})
-                           AND capability IN ('core_vision', 'video_timeline'){status_cond}"
+                           AND capability IN ('core_vision', 'quality_dedup', 'yolox', 'faces_sface', 'privacy_guard', 'video_timeline'){status_cond}"
+                    ),
+                    [library_id],
+                )?
+            }
+            "face_cluster" | "faces_sface" => {
+                let status_cond = if force_all { "" } else { " AND status != 'done'" };
+                tx.execute(
+                    &format!(
+                        "DELETE FROM analysis_capability_state
+                         WHERE asset_id IN ({asset_scope_sql})
+                           AND capability = 'faces_sface'{status_cond}"
                     ),
                     [library_id],
                 )?

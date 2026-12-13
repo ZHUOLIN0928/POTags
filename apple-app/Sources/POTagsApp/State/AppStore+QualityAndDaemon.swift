@@ -256,6 +256,20 @@ public extension AppStore {
         faceDetectTask = Task(priority: .background) { [weak self] in
             guard let self else { return }
             defer { self.isFaceDetectionRunning = false }
+            // 当后端 potagsd + YuNet+SFace ONNX 模型就绪时，统一以真·人脸模型为唯一权威源，避免前端通用图像特征乱合并和双重算力消耗
+            if !forceAll && self.shouldUseDaemonPeopleAuthority {
+                let synced = await self.syncDaemonPeopleToWorkspace()
+                if synced {
+                    await self.localBackend.updateFaceDetectionJob(
+                        processed: batch.count,
+                        total: batch.count,
+                        currentLabel: "已由 YuNet+SFace 引擎托管 · \(self.people.count) 位人物",
+                        completed: true
+                    )
+                    await self.refreshJobs()
+                    return
+                }
+            }
             await self.analysisCache.configure(directoryPath: self.activeLibraryDbDir)
             if forceAll { await self.analysisCache.clearFaces() }
 
@@ -293,7 +307,8 @@ public extension AppStore {
                 if Task.isCancelled { break }
                 while self.isLightboxOpen
                     || !self.preferences.enableFaceRecognition
-                    || self.jobsState.status.globalPolicy == .paused {
+                    || self.jobsState.status.globalPolicy == .paused
+                    || self.jobsState.status.jobs.contains(where: { ($0.jobId == "job-faces" || $0.jobType == "face_cluster") && $0.status == .paused }) {
                     if Task.isCancelled { await self.analysisCache.flush(); return }
                     try? await Task.sleep(for: .milliseconds(400))
                 }
@@ -344,7 +359,8 @@ public extension AppStore {
                     let clusters = VisionFaceService.clusterFaces(
                         collected,
                         distanceThreshold: Float(self.preferences.faceClusterThreshold),
-                        learnedMergeLinks: self.learnedFaceMergeGroups
+                        learnedMergeLinks: self.learnedFaceMergeGroups,
+                        rejectedAssetPairs: self.rejectedFaceAssetPairs
                     )
                     await self.localBackend.applyDetectedPeopleClusters(clusters)
                     await self.localBackend.updateFaceDetectionJob(processed: doneNow, total: total, currentLabel: slice.last?.asset.primaryFilename ?? "", completed: false)
@@ -363,7 +379,8 @@ public extension AppStore {
             let clusters = VisionFaceService.clusterFaces(
                 collected,
                 distanceThreshold: Float(self.preferences.faceClusterThreshold),
-                learnedMergeLinks: self.learnedFaceMergeGroups
+                learnedMergeLinks: self.learnedFaceMergeGroups,
+                rejectedAssetPairs: self.rejectedFaceAssetPairs
             )
             await self.localBackend.applyDetectedPeopleClusters(clusters)
             let doneLabel = computedNew == 0
@@ -381,10 +398,15 @@ public extension AppStore {
     /// 调整相似度阈值或手动合并后，基于本地已提取的人脸特征原型即时重聚类（<20ms 无需重扫磁盘）
     func reclusterFacesWithCurrentThreshold() async {
         guard dataSourceMode != .unixSocketRPC, !cachedFaceSamples.isEmpty else { return }
+        if shouldUseDaemonPeopleAuthority {
+            _ = await syncDaemonPeopleToWorkspace()
+            return
+        }
         let clusters = VisionFaceService.clusterFaces(
             cachedFaceSamples,
             distanceThreshold: Float(preferences.faceClusterThreshold),
-            learnedMergeLinks: learnedFaceMergeGroups
+            learnedMergeLinks: learnedFaceMergeGroups,
+            rejectedAssetPairs: rejectedFaceAssetPairs
         )
         await localBackend.applyDetectedPeopleClusters(clusters)
         await refreshSmartAlbumsAndPeopleLight()
@@ -392,10 +414,25 @@ public extension AppStore {
 
     // MARK: - Rust Daemon Lifecycle (Per-Library --db & Deterministic Socket)
 
-    /// 绑定指定资源库目录启动/复用独立 `potagsd`（`--db <dbDir>/potags.sqlite --socket /tmp/potagsd-<8位哈希>.sock`），
-    /// 并将 `stderr/stdout` 落盘至 `<dbDir>/potagsd.log`；切库或 DB 目录失配时优雅重启子进程。
+    /// 绑定指定资源库目录启动/复用独立 `potagsd`（带单飞合并锁，彻底消除并发拉起产生孤儿进程的竞态）。
     @discardableResult
     func ensureBackendDaemonStarted(forDbDir targetDbDir: String? = nil, forceRestart: Bool = false) async -> Bool {
+        if !forceRestart, let inFlight = daemonStartTask {
+            return await inFlight.value
+        }
+        let task = Task<Bool, Never> { @MainActor [weak self] in
+            guard let self else { return false }
+            return await self.performEnsureBackendDaemonStarted(forDbDir: targetDbDir, forceRestart: forceRestart)
+        }
+        daemonStartTask = task
+        let ok = await task.value
+        if daemonStartTask == task {
+            daemonStartTask = nil
+        }
+        return ok
+    }
+
+    private func performEnsureBackendDaemonStarted(forDbDir targetDbDir: String? = nil, forceRestart: Bool = false) async -> Bool {
         let rawDir = targetDbDir ?? activeLibraryDbDir
         let stdDbDir = POTagsDaemonPaths.standardizeDirectory(rawDir)
         guard !stdDbDir.isEmpty else {

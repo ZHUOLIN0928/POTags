@@ -30,6 +30,38 @@ impl StreamingRootScanner {
         Ok(Self { root, dir_queue, pending_groups: VecDeque::new(), snapshot, incomplete:false })
     }
 
+    /// 从持久化断点目录队列恢复流式扫盘器，跳过已完成的目录直接续扫。
+    pub fn from_dirs(root: PathBuf, remaining_dirs: Vec<PathBuf>) -> Result<Self> {
+        if !root.is_dir() {
+            return Err(anyhow!("ROOT_OFFLINE"));
+        }
+        let mut dir_queue = VecDeque::new();
+        for dir in remaining_dirs {
+            if dir.is_dir() {
+                dir_queue.push_back(dir);
+            }
+        }
+        if dir_queue.is_empty() {
+            dir_queue.push_back(root.clone());
+        }
+        let snapshot = crate::scan_cache::Snapshot::new(&root)?;
+        Ok(Self { root, dir_queue, pending_groups: VecDeque::new(), snapshot, incomplete: false })
+    }
+
+    /// 导出尚未完成扫描的目录清单（含当前尚未出队完毕的分组所属目录），用于落库断点续传。
+    pub fn remaining_dirs(&self) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        for group in &self.pending_groups {
+            if let Some(parent) = group.first().and_then(|p| p.parent()) {
+                seen.insert(parent.to_string_lossy().into_owned());
+            }
+        }
+        for dir in &self.dir_queue {
+            seen.insert(dir.to_string_lossy().into_owned());
+        }
+        seen.into_iter().collect()
+    }
+
     pub(crate) fn check_online(&self) -> Result<()> { self.snapshot.check_online(&self.root) }
 
     pub fn is_done(&self) -> bool {

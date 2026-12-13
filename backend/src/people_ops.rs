@@ -123,6 +123,15 @@ impl Engine {
             return Ok(json!({ "unhidden": updated }));
         }
 
+        if action == "consolidate" {
+            let lib_id = req_str(&p, "library_id")?;
+            ensure_library(&db, lib_id)?;
+            let tx = db.tx()?;
+            let merged = crate::faces::consolidate_fragmented_identities(&tx, lib_id)?;
+            tx.commit()?;
+            return Ok(json!({ "merged_clusters": merged }));
+        }
+
         let person_id = req_str(&p, "person_id")?;
         let exists = db
             .conn
@@ -165,20 +174,51 @@ impl Engine {
             }
             "rename" => {
                 let name = req_str(&p, "name")?;
-                let sample_asset: String = db.conn.query_row(
-                    "SELECT asset_id FROM analysis_face_observations WHERE identity_id = ?1 LIMIT 1",
-                    [person_id],
-                    |r| r.get(0),
-                )?;
                 let tx = db.tx()?;
-                crate::faces::set_face_identity_label(
-                    &tx,
-                    &sample_asset,
-                    &json!({ "identity_id": person_id, "name": name }),
-                    &now,
-                )?;
+                let final_id = crate::faces_ops::rename_identity_by_id(&tx, person_id, name, &now)?;
                 tx.commit()?;
-                Ok(json!({ "person_id": person_id, "name": name }))
+                Ok(json!({ "person_id": final_id, "name": name }))
+            }
+            "batch_unassign" => {
+                let lib_id = req_str(&p, "library_id")?;
+                ensure_library(&db, lib_id)?;
+                let raw_items = p
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| anyhow!("INVALID_PARAMS"))?;
+                let mut pairs = Vec::with_capacity(raw_items.len());
+                for item in raw_items {
+                    let raw_aid = item
+                        .get("asset_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("INVALID_PARAMS"))?;
+                    let aid = resolve_alias(&db.conn, raw_aid)?;
+                    let ord = if let Some(o) = item.get("face_ordinal").and_then(Value::as_i64) {
+                        o
+                    } else {
+                        db.conn
+                            .query_row(
+                                "SELECT face_ordinal FROM analysis_face_observations
+                                 WHERE asset_id = ?1 AND identity_id = ?2 LIMIT 1",
+                                params![aid, person_id],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .optional()?
+                            .unwrap_or(0)
+                    };
+                    pairs.push((aid, ord));
+                }
+                let tx = db.tx()?;
+                let (created_ids, suspect_assets) =
+                    crate::faces_ops::batch_unassign_faces(&tx, lib_id, person_id, &pairs, &now)?;
+                tx.commit()?;
+                Ok(json!({
+                    "person_id": person_id,
+                    "removed_count": pairs.len(),
+                    "created_person_ids": created_ids,
+                    "suspect_asset_ids": suspect_assets,
+                    "prototype_updated": true
+                }))
             }
             _ => Err(anyhow!("INVALID_PARAMS")),
         }
