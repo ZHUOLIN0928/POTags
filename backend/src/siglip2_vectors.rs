@@ -25,6 +25,7 @@ pub fn clear_vector_cache() {
     if let Some(cache) = VECTOR_CACHE.get() {
         cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+    crate::video_segment_vectors::clear_cache();
 }
 
 pub fn encode_f32_blob(vec: &[f32]) -> Vec<u8> {
@@ -116,6 +117,7 @@ pub fn invalidate_vector_cache() {
     if let Some(cache) = VECTOR_CACHE.get() {
         cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+    crate::video_segment_vectors::clear_cache();
 }
 
 fn db_cache_key(conn: &Connection, library_id: &str) -> Option<String> {
@@ -354,27 +356,36 @@ pub fn search_vectors_with_stats(
     }
     let dim = query_vec.len();
 
-    // 锁内仅克隆 Arc，实际 SIMD 扫描完全无锁并发执行
-    if let Some(entry) = get_or_load_cached(conn, library_id, dim)? {
-        return Ok(scan_contiguous_matrix(
+    // 锁内仅克隆 Arc，实际 SIMD 扫描完全无锁并发执行；并叠加视频分段 Max-Pool 挽救长视频短时高光片段
+    let (ranked, mean, std_dev) = if let Some(entry) = get_or_load_cached(conn, library_id, dim)? {
+        scan_contiguous_matrix(
             &entry.asset_ids,
             &entry.matrix,
             dim,
             query_vec,
             min_score,
             top_k,
-        ));
-    }
-
-    let (asset_ids, matrix) = load_library_matrix(conn, library_id, dim, 64)?;
-    Ok(scan_contiguous_matrix(
-        &asset_ids,
-        &matrix,
-        dim,
+        )
+    } else {
+        let (asset_ids, matrix) = load_library_matrix(conn, library_id, dim, 64)?;
+        scan_contiguous_matrix(
+            &asset_ids,
+            &matrix,
+            dim,
+            query_vec,
+            min_score,
+            top_k,
+        )
+    };
+    let merged = crate::video_segment_vectors::merge_video_segment_max_pool(
+        conn,
+        library_id,
         query_vec,
         min_score,
         top_k,
-    ))
+        ranked,
+    )?;
+    Ok((merged, mean, std_dev))
 }
 
 fn scan_contiguous_matrix(

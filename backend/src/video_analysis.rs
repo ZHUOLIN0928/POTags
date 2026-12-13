@@ -355,8 +355,9 @@ pub fn best_matching_segment(
     let mut best: Option<(u64, u64, f32)> = None;
     let mut rows = stmt.query([asset_id])?;
     while let Some(row) = rows.next()? {
-        let (s, e, blob): (i64, i64, Vec<u8>) = (row.get(0)?, row.get(1)?, row.get(2)?);
-        let score = siglip2::dot_product(query_vec, &siglip2::decode_f32_blob(&blob));
+        let (s, e) = (row.get::<_, i64>(0)?, row.get::<_, i64>(1)?);
+        let blob = row.get_ref(2)?.as_blob()?;
+        let score = crate::siglip2_vectors::dot_product_le_bytes(query_vec, blob);
         if score >= VIDEO_SEGMENT_MIN_SEMANTIC_SCORE && best.as_ref().is_none_or(|b| score > b.2) {
             best = Some((s.max(0) as u64, e.max(0) as u64, score));
         }

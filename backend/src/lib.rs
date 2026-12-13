@@ -78,6 +78,7 @@ pub mod vault_transfer;
 pub mod video_analysis;
 pub mod video_io;
 pub mod video_pipeline;
+pub mod video_segment_vectors;
 #[cfg(target_os = "macos")]
 pub mod vision_ocr;
 pub mod watch_roots;
