@@ -394,7 +394,7 @@ impl Engine {
                ){sem_clause})
              ORDER BY f.created_at LIMIT ?2"
         );
-        let pending = pending_asset_paths(&self.db.lock().unwrap().conn, &sql, library_id, max)?;
+        let pending = self.with_read_conn(|conn| pending_asset_paths(conn, &sql, library_id, max))?;
         if pending.is_empty() {
             return Ok(0);
         }

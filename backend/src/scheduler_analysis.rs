@@ -143,12 +143,9 @@ impl Engine {
                AND {missing}
              ORDER BY f.created_at LIMIT ?2"
         );
-        let pending = crate::scheduler::pending_asset_paths(
-            &self.db.lock().unwrap().conn,
-            &sql,
-            library_id,
-            max,
-        )?;
+        let pending = self.with_read_conn(|conn| {
+            crate::scheduler::pending_asset_paths(conn, &sql, library_id, max)
+        })?;
         if pending.is_empty() {
             return Ok(0);
         }
@@ -170,11 +167,10 @@ impl Engine {
             need_privacy: bool,
             need_auto_tags: bool,
         }
-        let mut work_items = Vec::with_capacity(pending.len());
-        {
-            let db = self.db.lock().unwrap();
+        let work_items: Vec<WorkItem> = self.with_read_conn(|conn| {
+            let mut items = Vec::with_capacity(pending.len());
             for (asset_id, path) in pending {
-                let done_caps = load_done_caps(&db.conn, &asset_id)?;
+                let done_caps = load_done_caps(conn, &asset_id)?;
                 let need_core = !pause_core && done_caps.get(CAP_CORE.0).map(String::as_str) != Some(CAP_CORE.1);
                 let need_quality = !pause_core && done_caps.get(CAP_QUALITY.0).map(String::as_str) != Some(CAP_QUALITY.1);
                 let need_yolo = !pause_core
@@ -196,7 +192,7 @@ impl Engine {
                 if !(need_core || need_quality || need_yolo || need_faces || need_siglip || need_privacy || need_auto_tags) {
                     continue;
                 }
-                work_items.push(WorkItem {
+                items.push(WorkItem {
                     asset_id,
                     path,
                     need_core,
@@ -208,7 +204,8 @@ impl Engine {
                     need_auto_tags,
                 });
             }
-        }
+            Ok(items)
+        })?;
         if work_items.is_empty() {
             return Ok(0);
         }

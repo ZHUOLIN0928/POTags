@@ -131,27 +131,25 @@ pub fn list_checkpoints_json(conn: &Connection, library_id: &str) -> Vec<Value> 
 
 /// 恢复因应用退出或异常中断而尚未扫完的 `quick_scan` 断点目录队列。
 pub fn resume_interrupted_scans(engine: &Engine) -> usize {
-    let pending: Vec<(String, ScanCheckpointCursor)> = {
-        let Ok(db) = engine.db.lock() else { return 0 };
-        let Ok(mut stmt) = db.conn.prepare(
-            "SELECT c.library_id, c.cursor_json
-             FROM job_checkpoints c
-             JOIN libraries l ON l.library_id = c.library_id
-             WHERE c.job_type = 'quick_scan' AND c.phase = 'scanning' AND l.merge_state = 'active'",
-        ) else {
-            return 0;
-        };
-        let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
-            return 0;
-        };
-        rows.flatten()
-            .filter_map(|(lib_id, raw)| {
-                serde_json::from_str::<ScanCheckpointCursor>(&raw)
-                    .ok()
-                    .map(|cur| (lib_id, cur))
-            })
-            .collect()
-    };
+    let pending: Vec<(String, ScanCheckpointCursor)> = engine
+        .with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT c.library_id, c.cursor_json
+                 FROM job_checkpoints c
+                 JOIN libraries l ON l.library_id = c.library_id
+                 WHERE c.job_type = 'quick_scan' AND c.phase = 'scanning' AND l.merge_state = 'active'",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            Ok(rows
+                .flatten()
+                .filter_map(|(lib_id, raw)| {
+                    serde_json::from_str::<ScanCheckpointCursor>(&raw)
+                        .ok()
+                        .map(|cur| (lib_id, cur))
+                })
+                .collect())
+        })
+        .unwrap_or_default();
 
     let mut resumed = 0usize;
     for (lib_id, cursor) in pending {

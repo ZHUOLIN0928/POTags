@@ -223,20 +223,19 @@ impl Engine {
 
     /// 检测所有监听目录在磁盘上的真实上下线状态（外置盘热插拔感知），返回状态变更的目录数。
     pub fn sync_watch_roots_online_state(&self, library_id: Option<&str>) -> Result<usize> {
-        let roots: Vec<(String, String, i64, Option<String>)> = {
-            let db = self.db.lock().unwrap();
+        let roots: Vec<(String, String, i64, Option<String>)> = self.with_read_conn(|conn| {
             let mut stmt = if library_id.is_some() {
-                db.conn.prepare("SELECT r.root_id, r.abs_path, r.is_online, s.identity FROM watch_roots r LEFT JOIN scan_roots s USING(root_id) WHERE r.library_id = ?1")?
+                conn.prepare("SELECT r.root_id, r.abs_path, r.is_online, s.identity FROM watch_roots r LEFT JOIN scan_roots s USING(root_id) WHERE r.library_id = ?1")?
             } else {
-                db.conn.prepare("SELECT r.root_id, r.abs_path, r.is_online, s.identity FROM watch_roots r LEFT JOIN scan_roots s USING(root_id)")?
+                conn.prepare("SELECT r.root_id, r.abs_path, r.is_online, s.identity FROM watch_roots r LEFT JOIN scan_roots s USING(root_id)")?
             };
             let map_row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<String>>(3)?));
             if let Some(lid) = library_id {
-                stmt.query_map([lid], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?
+                Ok(stmt.query_map([lid], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
             } else {
-                stmt.query_map([], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?
+                Ok(stmt.query_map([], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
             }
-        };
+        })?;
 
         // 磁盘目录探测放在锁外，防止休眠外置盘阻塞全局 SQLite 互斥锁
         let updates: Vec<(String, i64)> = roots
@@ -274,9 +273,8 @@ impl Engine {
     /// 供 `potagsd` 后台低频巡检调用：先感知外置盘热插拔，再对开启 `auto_ingest_new=1` 的在线目录增量扫盘。
     pub fn run_watch_roots_poll(&self) -> Result<usize> {
         let mut events = self.sync_watch_roots_online_state(None)?;
-        let auto_roots: Vec<(String, String, String)> = {
-            let db = self.db.lock().unwrap();
-            let mut stmt = db.conn.prepare(
+        let auto_roots: Vec<(String, String, String)> = self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
                 "SELECT r.library_id, r.root_id, r.abs_path
                  FROM watch_roots r
                  JOIN libraries l ON l.library_id = r.library_id
@@ -285,8 +283,8 @@ impl Engine {
             let rows = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
+            Ok(rows)
+        })?;
         for (lib_id, root_id, abs_path) in auto_roots {
             if let Ok((added, missing, recovered)) = self.rescan_single_root(&lib_id, &root_id, Path::new(&abs_path),true) {
                 events += added + missing + recovered;
@@ -303,7 +301,7 @@ impl Engine {
         if automatic && snapshot.unchanged(self, root_path, root_id)? {
             return Ok((0, 0, 0));
         }
-        let existing = scan_index::existing(&self.db.lock().unwrap().conn, root_id)?;
+        let existing = self.with_read_conn(|conn| scan_index::existing(conn, root_id))?;
         let (mut files, seen) = scanner::scan_selected(root_path, &mut snapshot, |rel,size,time,key| {
             existing.get(rel).is_some_and(|old| old.unchanged(size,time,key))
         })?;

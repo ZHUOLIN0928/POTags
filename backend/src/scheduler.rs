@@ -29,7 +29,7 @@ impl Engine {
                    JOIN watch_roots r ON r.root_id = f.watch_root_id
                    WHERE f.hash_state = 'pending' AND r.is_online = 1 AND r.library_id = ?1
                    ORDER BY f.byte_size ASC, f.created_at ASC LIMIT ?2";
-        let files = pending_asset_paths(&self.db.lock().unwrap().conn, sql, library_id, max)?;
+        let files = self.with_read_conn(|conn| pending_asset_paths(conn, sql, library_id, max))?;
         if files.is_empty() {
             return Ok(0);
         }
@@ -102,8 +102,7 @@ impl Engine {
         if db_path.as_os_str() == ":memory:" {
             return Ok(0);
         }
-        let pending =
-            pending_asset_paths(&self.db.lock().unwrap().conn, THUMB_PENDING_SQL, library_id, max)?;
+        let pending = self.with_read_conn(|conn| pending_asset_paths(conn, THUMB_PENDING_SQL, library_id, max))?;
         if pending.is_empty() {
             return Ok(0);
         }
@@ -192,9 +191,8 @@ impl Engine {
     }
 
     fn run_scheduler_inner(&self, ignore_idle_gate: bool) -> Result<(usize, u64)> {
-        let libs: Vec<(String, String)> = {
-            let db = self.db.lock().unwrap();
-            let mut stmt = db.conn.prepare(
+        let libs: Vec<(String, String)> = self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
                 "SELECT l.library_id,
                         COALESCE(
                             (SELECT p.policy FROM analysis_library_policy p WHERE p.library_id = l.library_id),
@@ -211,8 +209,8 @@ impl Engine {
                           l.library_id",
             )?;
             let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
 
         // 每次调度巡检先尝试续跑因退出/断连中断的扫盘断点
         let _ = crate::job_checkpoints::resume_interrupted_scans(self);
@@ -227,16 +225,15 @@ impl Engine {
             if policy == "paused" {
                 continue;
             }
-            let paused_types: std::collections::HashSet<String> = {
-                let db = self.db.lock().unwrap();
-                let mut stmt = db.conn.prepare(
+            let paused_types: std::collections::HashSet<String> = self.with_read_conn(|conn| {
+                let mut stmt = conn.prepare(
                     "SELECT DISTINCT job_type FROM background_jobs WHERE library_id = ?1 AND status = 'paused'",
                 )?;
                 let rows = stmt
                     .query_map([&id], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
-                rows
-            };
+                Ok(rows)
+            })?;
             let plan = plan_for_policy(&policy, metrics, tick_seq, ignore_idle_gate);
             min_sleep_ms = Some(min_sleep_ms.map_or(plan.sleep_ms, |ms| ms.min(plan.sleep_ms)));
             if plan.relieve_memory && !relieved {
@@ -265,26 +262,41 @@ impl Engine {
                 processed += self.run_video_analysis_batch(&id, plan.video_batch)?;
             }
 
-            let db = self.db.lock().unwrap();
-            let now = Database::now();
-            complete_job_if_empty(
-                &db.conn,
-                &id,
-                "blake3_hash",
-                "SELECT 1 FROM file_instances f JOIN watch_roots r ON r.root_id = f.watch_root_id WHERE r.library_id = ?2 AND f.hash_state = 'pending'",
-                &now,
-            )?;
-            if db.path.as_os_str() != ":memory:" {
+            // 空闲态先通过 WAL 读池确认是否存在待收敛的 queued/running 任务，彻底避免空转时抢占全局写锁
+            let has_active_jobs = self
+                .with_read_conn(|conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM background_jobs WHERE library_id = ?1 AND status IN ('queued', 'running'))",
+                            [&id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        != 0)
+                })
+                .unwrap_or(true);
+            if has_active_jobs {
+                let db = self.db.lock().unwrap();
+                let now = Database::now();
                 complete_job_if_empty(
                     &db.conn,
                     &id,
-                    "thumbnail_gen",
-                    "SELECT 1 FROM logical_assets a JOIN file_instances f ON f.asset_id = a.asset_id JOIN watch_roots r ON r.root_id = f.watch_root_id WHERE r.library_id = ?2 AND r.is_online = 1 AND f.role = 'primary' AND a.vault_state = 'none' AND a.is_deleted = 0 AND a.thumb_rel_path IS NULL",
+                    "blake3_hash",
+                    "SELECT 1 FROM file_instances f JOIN watch_roots r ON r.root_id = f.watch_root_id WHERE r.library_id = ?2 AND f.hash_state = 'pending'",
                     &now,
                 )?;
+                if db.path.as_os_str() != ":memory:" {
+                    complete_job_if_empty(
+                        &db.conn,
+                        &id,
+                        "thumbnail_gen",
+                        "SELECT 1 FROM logical_assets a JOIN file_instances f ON f.asset_id = a.asset_id JOIN watch_roots r ON r.root_id = f.watch_root_id WHERE r.library_id = ?2 AND r.is_online = 1 AND f.role = 'primary' AND a.vault_state = 'none' AND a.is_deleted = 0 AND a.thumb_rel_path IS NULL",
+                        &now,
+                    )?;
+                }
+                #[cfg(target_os = "macos")]
+                crate::scheduler_analysis::complete_analysis_jobs_if_empty(&db.conn, &id, &now)?;
             }
-            #[cfg(target_os = "macos")]
-            crate::scheduler_analysis::complete_analysis_jobs_if_empty(&db.conn, &id, &now)?;
         }
         Ok((processed, min_sleep_ms.unwrap_or(1000)))
     }

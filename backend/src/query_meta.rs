@@ -70,10 +70,14 @@ impl Engine {
             }).collect();
             let user_sql = format!(
                 "SELECT a.album_id, a.origin_library_id, a.title, a.album_kind,
-                        (SELECT COUNT(*) FROM album_assets aa
-                         JOIN logical_assets la ON la.asset_id = aa.asset_id
-                         WHERE aa.album_id = a.album_id AND la.is_deleted = 0 AND la.vault_state = 'none')
-                 FROM albums a WHERE {LIBRARY_SCOPE} ORDER BY a.sort_order ASC, a.title ASC"
+                        COUNT(la.asset_id)
+                 FROM albums a
+                 LEFT JOIN album_assets aa ON aa.album_id = a.album_id
+                 LEFT JOIN logical_assets la
+                   ON la.asset_id = aa.asset_id AND la.is_deleted = 0 AND la.vault_state = 'none'
+                 WHERE {LIBRARY_SCOPE}
+                 GROUP BY a.album_id, a.origin_library_id, a.title, a.album_kind, a.sort_order
+                 ORDER BY a.sort_order ASC, a.title ASC"
             );
             let user_albums = collect_json(conn, &user_sql, [&p.library_id], |r| {
                 Ok(json!({

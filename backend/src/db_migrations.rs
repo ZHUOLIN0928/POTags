@@ -19,6 +19,10 @@ CREATE INDEX IF NOT EXISTS idx_face_obs_asset_identity
     ON analysis_face_observations(asset_id, identity_id);
 CREATE INDEX IF NOT EXISTS idx_face_obs_lib_identity
     ON analysis_face_observations(library_id, identity_id);
+CREATE INDEX IF NOT EXISTS idx_video_segments_lib_updated
+    ON analysis_video_segments(library_id, updated_at) WHERE vector_blob IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_files_root_role_state
+    ON file_instances(watch_root_id, role, hash_state, asset_id);
 ";
 
 pub fn apply_migrations(conn: &Connection) -> Result<()> {
