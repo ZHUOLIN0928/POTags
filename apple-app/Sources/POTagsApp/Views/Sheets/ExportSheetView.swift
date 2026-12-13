@@ -21,6 +21,7 @@ public struct ExportSheetView: View {
         var id: Int { rawValue }
     }
 
+    @ViewState private var showResumableExport = false
     @ViewState private var activeTab: Int = 0
     @ViewState private var selectedMode: ExportMode = .filesOnly
     @ViewState private var writeXMPSidecar: Bool = true
@@ -64,6 +65,11 @@ public struct ExportSheetView: View {
                 Text("导出")
                     .font(POTagsTheme.fontTitle3)
                 Spacer()
+                if store.libraryToolsID != nil {
+                    Button("跨盘续导…") { showResumableExport = true }
+                        .buttonStyle(QuietSecondaryButtonStyle())
+                        .disabled(isSubmitting)
+                }
             }
             .padding(.horizontal, 24)
             .padding(.top, 22)
@@ -130,6 +136,7 @@ public struct ExportSheetView: View {
             .padding(.horizontal, 24)
             .padding(.vertical, 16)
         }
+        .sheet(isPresented: $showResumableExport) { ResumableExportSheet(store: store) }
         .frame(width: 520, height: 550)
         .background(POTagsTheme.canvas(for: colorScheme))
         .onAppear {

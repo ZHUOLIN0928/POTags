@@ -533,6 +533,7 @@ public extension AppStore {
             selectionState.selectedAssetDetail = AssetsDetailResult(asset: updated, files: detail.files, signals: detail.signals)
         }
         if dataSourceMode != .unixSocketRPC {
+            if dataSourceMode == .localFolder { await cacheCurrentRating(assetId: assetId) }
             _ = await localBackend.setRating(assetId: assetId, rating: clamped)
         }
         await syncAssetUpdateToDaemon(localAssetId: assetId, rating: clamped)

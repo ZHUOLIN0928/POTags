@@ -231,3 +231,51 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts_asset_search USING fts5(
     tags_text,
     tokenize = 'unicode61'
 );
+
+-- Optional clock-alignment extension. Rows follow temp -> BLAKE3 promotions.
+-- The body token is derived per library; never keep or return a raw serial.
+CREATE TABLE IF NOT EXISTS clock_camera_bodies (
+    asset_id TEXT PRIMARY KEY REFERENCES logical_assets(asset_id) ON UPDATE CASCADE ON DELETE CASCADE,
+    body_token TEXT NOT NULL
+);
+-- Only active corrections live here. The catalog uses corrected time everywhere;
+-- original timestamp text (including offset/precision) is kept verbatim for undo.
+CREATE TABLE IF NOT EXISTS clock_adjustments (
+    asset_id TEXT PRIMARY KEY REFERENCES logical_assets(asset_id) ON UPDATE CASCADE ON DELETE CASCADE,
+    library_id TEXT NOT NULL REFERENCES libraries(library_id) ON DELETE CASCADE,
+    batch_id TEXT NOT NULL,
+    batch_size INTEGER NOT NULL CHECK(batch_size > 0),
+    original_at TEXT NOT NULL,
+    corrected_at TEXT NOT NULL,
+    offset_ms INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_clock_batch ON clock_adjustments(library_id, batch_id);
+-- UTC instants rather than lexicographic offsets; preserve the page-first query plan.
+CREATE INDEX IF NOT EXISTS idx_clock_instant ON logical_assets(
+    origin_library_id, is_deleted, vault_state,
+    -- Exclude legacy placeholders such as 'now' before calling a date function.
+    CASE WHEN COALESCE(captured_at, imported_at) GLOB '[0-9][0-9][0-9][0-9]*' THEN
+    julianday(replace(substr(COALESCE(captured_at, imported_at), 1, 10), ':', '-')
+        || replace(substr(COALESCE(captured_at, imported_at), 11), ' ', 'T')) END DESC,
+    asset_id DESC
+);
+
+-- 原片续导：不引用可晋升/重映射的资产主键，按快照和别名链重新确认身份。
+CREATE TABLE IF NOT EXISTS resumable_exports (
+    export_id TEXT PRIMARY KEY,
+    library_id TEXT NOT NULL REFERENCES libraries(library_id) ON DELETE CASCADE,
+    target_path TEXT NOT NULL,
+    target_identity TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_resumable_exports_library ON resumable_exports(library_id, created_at);
+
+CREATE TABLE IF NOT EXISTS resumable_export_items (
+    export_id TEXT NOT NULL REFERENCES resumable_exports(export_id) ON DELETE CASCADE,
+    asset_id TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'offline', 'changed', 'conflict', 'failed', 'done')),
+    PRIMARY KEY(export_id, asset_id)
+);

@@ -19,9 +19,30 @@ pub(crate) const ASSET_COLS: &str = "a.asset_id, a.origin_library_id, a.media_ki
         ELSE 'pending'
     END";
 
-pub(crate) const NORMALIZED_TS_SQL: &str =
-    "replace(substr(COALESCE(a.captured_at, a.imported_at), 1, 10), ':', '-') \
-     || replace(substr(COALESCE(a.captured_at, a.imported_at), 11), ' ', 'T')";
+// Compare absolute instants. Plain EXIF timestamps are floating calendar
+// values; preserve their wall fields until the user confirms an offset.
+// Keep in sync with idx_clock_instant in the schema.
+pub(crate) const INSTANT_SQL: &str =
+    "CASE WHEN COALESCE(a.captured_at, a.imported_at) GLOB '[0-9][0-9][0-9][0-9]*' THEN \
+        julianday(replace(substr(COALESCE(a.captured_at, a.imported_at), 1, 10), ':', '-') \
+        || replace(substr(COALESCE(a.captured_at, a.imported_at), 11), ' ', 'T')) END";
+
+pub(crate) fn apply_date_bounds(
+    clauses: &mut Vec<String>, values: &mut Vec<SqlValue>, filters: &SearchFilters,
+) {
+    if let Some(from) = filters.date_from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let bind = push_param(values, SqlValue::Text(from.to_owned()));
+        clauses.push(format!("{INSTANT_SQL} >= julianday({bind})"));
+    }
+    if let Some(to) = filters.date_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let bind = push_param(values, SqlValue::Text(to.to_owned()));
+        clauses.push(if to.len() == 10 {
+            format!("{INSTANT_SQL} < julianday({bind}) + 1")
+        } else {
+            format!("{INSTANT_SQL} <= julianday({bind})")
+        });
+    }
+}
 
 pub(crate) const ASSET_JOIN: &str = "LEFT JOIN file_instances f ON f.asset_id = a.asset_id \
     LEFT JOIN watch_roots r ON r.root_id = f.watch_root_id";
@@ -205,7 +226,7 @@ impl Engine {
         let order_sql = if p.album_id.as_deref() == Some("smart-recent") {
             "a.imported_at DESC, a.asset_id DESC".to_string()
         } else {
-            "COALESCE(a.captured_at, a.imported_at) DESC, a.asset_id DESC".to_string()
+            format!("{INSTANT_SQL} DESC, a.asset_id DESC")
         };
         let (items, total_count) = query_assets_page(
             &db.conn,
@@ -321,27 +342,12 @@ impl Engine {
         if let Some(has_ocr) = filters.has_ocr {
             clauses.push(if has_ocr { OCR_SQL.to_string() } else { format!("NOT ({OCR_SQL})") });
         }
-        let date_from_expr = format!("({NORMALIZED_TS_SQL}) >=");
-        let date_to_expr = format!("({NORMALIZED_TS_SQL}) <=");
-        push_clause(&mut clauses, &mut values, &date_from_expr, filters.date_from.as_deref());
-        let date_to = filters
-            .date_to
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                if s.len() == 10 && !s.contains('T') {
-                    format!("{s}T23:59:59.999999999Z")
-                } else {
-                    s.to_string()
-                }
-            });
-        push_clause(&mut clauses, &mut values, &date_to_expr, date_to.as_deref());
+        apply_date_bounds(&mut clauses, &mut values, &filters);
 
         if clauses.len() == 2 {
             return Ok(json!({ "items": [], "total_matched": 0 }));
         }
-        let order_sql = format!("{NORMALIZED_TS_SQL} DESC, a.asset_id DESC");
+        let order_sql = format!("{INSTANT_SQL} DESC, a.asset_id DESC");
         let (items, total_matched) = query_assets_page(
             &db.conn,
             from_sql,

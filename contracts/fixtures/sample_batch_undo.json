@@ -1,0 +1,18 @@
+{
+  "assets.batch_edit": {
+    "batch_id": "batch-1", "tag": null, "skipped": 0, "prototype": null,
+    "changes": [
+      {"asset_id":"a","paths":["/offline/west/same.jpg"],"before_value":4,"after_value":1},
+      {"asset_id":"b","paths":["/offline/east/same.jpg"],"before_value":2,"after_value":1}
+    ]
+  },
+  "assets.batch_undo_preview": {
+    "items": [
+      {"batch_id":"batch-1","tag":null,"created_at":"2026-12-13T12:00:00.000Z","after_value":1,"total":2,"eligible":1,"sample":"same.jpg","restore_counts":{"4":1}}
+    ]
+  },
+  "assets.batch_undo": {
+    "batch_id": "batch-1", "tag": null, "skipped": 1,
+    "changes": [{"asset_id":"a","paths":["/offline/west/same.jpg"],"before_value":1,"after_value":4}]
+  }
+}

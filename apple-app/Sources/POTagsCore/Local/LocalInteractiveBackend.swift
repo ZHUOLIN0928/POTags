@@ -625,6 +625,7 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
         let q = params.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let terms = LocationGeoService.extractSearchTerms(from: q)
         let filters = params.filters
+        let range = CaptureRange(filters)
         var personAssetsByTerm: [String: Set<String>] = [:]
         for term in terms {
             let hits = Set(
@@ -637,9 +638,9 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
 
         var candidates: [AssetSummary] = []
         candidates.reserveCapacity(min(assetOrder.count, max(16, params.limit)))
-
         for id in assetOrder {
             guard !vaultedAssetIds.contains(id), let asset = assetsById[id] else { continue }
+            if let range, !range.contains(asset.capturedAt ?? asset.importedAt) { continue }
             if let filters {
                 if let prov = filters.aiProvenanceKind, asset.aiProvenanceKind != prov { continue }
                 if let media = filters.mediaKind, asset.mediaKind != media { continue }

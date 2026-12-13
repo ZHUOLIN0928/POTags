@@ -444,7 +444,14 @@ public struct LocalMediaScanner: Sendable {
 
             if let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any],
                let rawDate = (exif[kCGImagePropertyExifDateTimeOriginal] as? String) ?? (exif[kCGImagePropertyExifDateTimeDigitized] as? String) {
-                capturedAt = parseExifDate(rawDate, isoFormatter: isoFormatter)
+                let offsetKey = exif[kCGImagePropertyExifDateTimeOriginal] == nil
+                    ? "OffsetTimeDigitized" : "OffsetTimeOriginal"
+                if let offset = exif[offsetKey as CFString] as? String, offset != "-00:00",
+                   let instant = CatalogTime.exifDate(rawDate, offset: offset) {
+                    capturedAt = isoFormatter.string(from: instant)
+                } else {
+                    capturedAt = parseExifDate(rawDate, isoFormatter: isoFormatter)
+                }
             }
 
             if let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any],

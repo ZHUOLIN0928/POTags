@@ -54,6 +54,24 @@ struct PhotoGridBatchActionBar: View {
                         batchTagPopover(count: count)
                     }
 
+                    Menu {
+                        ForEach((1...5).reversed(), id: \.self) { stars in
+                            Button("\(stars) 星") { rateSelection(stars) }
+                        }
+                        Divider()
+                        Button("清除评分") { rateSelection(0) }
+                    } label: {
+                        Image(systemName: "star")
+                            .font(POTagsTheme.iconRegular)
+                            .frame(width: 22, height: 22)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .accessibilityLabel("批量评分")
+                    .help(store.libraryToolsID == nil ? "连接本地引擎后可批量评分" : "批量评分")
+                    .disabled(store.libraryToolsID == nil || store.selection == .vault)
+
                     Button {
                         let targets = Array(selectionState.selectedAssetIds)
                         Task { await store.batchFavoriteAssets(targets) }
@@ -76,6 +94,19 @@ struct PhotoGridBatchActionBar: View {
                     .help("添加到相簿")
                     .popover(isPresented: $showAlbumPopover, arrowEdge: .top) {
                         batchAlbumPopover
+                    }
+
+                    if count == 2 && store.libraryToolsID != nil {
+                        Button {
+                            store.presentedLibraryTool = .alignment
+                        } label: {
+                            Image(systemName: "clock.arrow.2.circlepath")
+                                .font(POTagsTheme.iconRegular)
+                                .frame(width: 22, height: 22)
+                        }
+                        .buttonStyle(ToolbarIconButtonStyle())
+                        .accessibilityLabel("多机对时")
+                        .help("用同一瞬间的两张照片校准拍摄时间")
                     }
 
                     Button {
@@ -214,6 +245,12 @@ struct PhotoGridBatchActionBar: View {
                 .font(POTagsTheme.fontSubheadlineSemibold)
                 .monospacedDigit()
 
+            if store.libraryToolsID == nil {
+                Label("未连接本地引擎，本次不保留撤销记录", systemImage: "exclamationmark.circle")
+                    .font(POTagsTheme.fontCaption)
+                    .foregroundStyle(.secondary)
+            }
+
             TextField("例如：我的公路车、毕业旅行", text: $draftTag)
                 .textFieldStyle(.plain)
                 .font(POTagsTheme.fontBody)
@@ -244,6 +281,11 @@ struct PhotoGridBatchActionBar: View {
             await Task.yield()
             isTagFocused = true
         }
+    }
+
+    private func rateSelection(_ stars: Int) {
+        let targets = Array(selectionState.selectedAssetIds)
+        Task { await store.editManualBatch(targets, action: .rate(stars)) }
     }
 
     private func commitBatchTag() {

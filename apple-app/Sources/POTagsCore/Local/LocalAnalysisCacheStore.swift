@@ -74,6 +74,7 @@ public struct LocalAnalysisCacheSnapshot: Codable, Sendable {
     public var ocrByFileKey: [String: CachedOCREntry]
     public var qualityByFileKey: [String: LocalMediaQualitySample]
     public var facesByFileKey: [String: [CachedFaceRecord]]
+    public var ratingsByFileKey: [String: Int] = [:]
     public var userTagsByFileKey: [String: CachedUserTagRecord]
     public var qrPayloadsByFileKey: [String: [String]]
 
@@ -100,6 +101,7 @@ public struct LocalAnalysisCacheSnapshot: Codable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
+        case ratingsByFileKey
         case schemaVersion, faceSchemaVersion, qualitySchemaVersion, updatedAt, ocrByFileKey, qualityByFileKey, facesByFileKey, userTagsByFileKey, qrPayloadsByFileKey
     }
 
@@ -123,6 +125,7 @@ public struct LocalAnalysisCacheSnapshot: Codable, Sendable {
         } else {
             self.facesByFileKey = try c.decodeIfPresent([String: [CachedFaceRecord]].self, forKey: .facesByFileKey) ?? [:]
         }
+        self.ratingsByFileKey = try c.decodeIfPresent([String: Int].self, forKey: .ratingsByFileKey) ?? [:]
         self.userTagsByFileKey = try c.decodeIfPresent([String: CachedUserTagRecord].self, forKey: .userTagsByFileKey) ?? [:]
         self.qrPayloadsByFileKey = try c.decodeIfPresent([String: [String]].self, forKey: .qrPayloadsByFileKey) ?? [:]
     }
@@ -423,6 +426,32 @@ public actor LocalAnalysisCacheStore {
             snapshot.userTagsByFileKey[fileKey] = record
         }
         isDirty = true
+    }
+
+    public func batchRatings(for pairs: [(assetId: String, fileKey: String)]) -> [String: Int] {
+        ensureLoaded()
+        var hits: [String: Int] = [:]
+        for pair in pairs {
+            if let rating = snapshot.ratingsByFileKey[pair.fileKey], (0...5).contains(rating) {
+                hits[pair.assetId] = rating
+            }
+        }
+        return hits
+    }
+
+    /// Persist a mirror in one flush, not one rewrite of the full analysis cache per photo.
+    public func storeManualEdits(
+        directory: String, ratings: [String: Int], records: [String: CachedUserTagRecord]
+    ) async {
+        let expected = URL(fileURLWithPath: directory, isDirectory: true).standardizedFileURL
+        guard fileURL.deletingLastPathComponent().standardizedFileURL.path == expected.path else { return }
+        ensureLoaded()
+        for (key, rating) in ratings where (0...5).contains(rating) {
+            snapshot.ratingsByFileKey[key] = rating
+            isDirty = true
+        }
+        for (key, record) in records { setUserTagRecord(record, for: key) }
+        await flush()
     }
 
     // MARK: - Persistence

@@ -142,6 +142,11 @@ public struct SidebarView: View {
                                     renameAlbumText = album.title
                                     renamingAlbum = album
                                 }
+                                Button("核查原片备份…", systemImage: LibraryTool.audit.symbol) {
+                                    store.selectDestination(.album(album.albumId))
+                                    store.presentedLibraryTool = .audit
+                                }
+                                .disabled(!store.canPresentLibraryTool)
                                 Button("导出此相簿...") {
                                     store.selectDestination(.album(album.albumId))
                                     store.exportInitialTab = 0

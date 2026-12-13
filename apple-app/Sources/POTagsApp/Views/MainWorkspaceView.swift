@@ -158,6 +158,7 @@ public struct MainWorkspaceView: View {
             .allowsHitTesting(false)
         )
         .preferredColorScheme(store.preferences.appearanceMode.preferredColorScheme)
+        .modifier(LibraryToolPresentation(store: store))
         .sheet(isPresented: $store.showExportSheet) {
             ExportSheetView(store: store)
         }

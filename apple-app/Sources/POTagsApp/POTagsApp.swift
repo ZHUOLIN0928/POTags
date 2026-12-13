@@ -56,6 +56,15 @@ struct POTagsApp: App {
 
                 Divider()
 
+                ForEach(LibraryTool.allCases) { tool in
+                    Button(tool.title, systemImage: tool.symbol) {
+                        store.presentedLibraryTool = tool
+                    }
+                    .disabled(!store.canPresentLibraryTool)
+                }
+
+                Divider()
+
                 Button("显示 / 隐藏检视器") {
                     if !store.showInspector && store.selectionState.primarySelectedAssetId == nil,
                        let firstId = store.assets.first?.assetId {

@@ -1,0 +1,62 @@
+{
+  "extends": "protocol_v1.json",
+  "methods": {
+    "export.start_resumable": {
+      "description": "仅原片。非空的 asset_ids 或 source_paths 二选一；路径必须在本库内精确对应主文件。按逻辑资产冻结组合，异步执行一轮；离线不自动续传。",
+      "params": {
+        "library_id": "string",
+        "asset_ids": [
+          "string"
+        ],
+        "source_paths": [
+          "string"
+        ],
+        "target_path": "absolute existing directory"
+      },
+      "result": {
+        "export_id": "string"
+      }
+    },
+    "export.list_resumable": {
+      "description": "列出当前库的原片续导任务，数量按整组资产计算。未处理数为 total 减各状态数之和。",
+      "params": {
+        "library_id": "string"
+      },
+      "result": {
+        "items": [
+          {
+            "export_id": "string",
+            "target_path": "string",
+            "running": "boolean",
+            "total": "integer",
+            "done": "integer",
+            "offline": "integer",
+            "changed": "integer",
+            "conflict": "integer",
+            "failed": "integer"
+          }
+        ]
+      }
+    },
+    "export.resume": {
+      "description": "用户显式重试尚未完成的组，复核原件与目标身份，不覆盖冲突文件。",
+      "params": {
+        "library_id": "string",
+        "export_id": "string"
+      },
+      "result": {
+        "export_id": "string"
+      }
+    },
+    "export.dismiss": {
+      "description": "仅从列表移除非运行中任务，不删除任何已导出的文件。",
+      "params": {
+        "library_id": "string",
+        "export_id": "string"
+      },
+      "result": {
+        "export_id": "string"
+      }
+    }
+  }
+}

@@ -1,0 +1,65 @@
+{
+  "extends": "potags-local-rpc/1.0.0",
+  "description": "Optional photo-clock alignment extension. Catalog time only. No paths are statted and no original media is modified.",
+  "types": {
+    "Anchor": "{asset_id:string} | {path:absolute primary path,byte_size:integer}",
+    "Request": {
+      "library_id": "string",
+      "reference": "Anchor",
+      "target": "Anchor",
+      "before_minutes": "0..1440",
+      "after_minutes": "0..1440",
+      "utc_offset_minutes": "-720..840; fallback only for timestamps without an explicit offset"
+    },
+    "Item": {
+      "asset_id": "string",
+      "name": "string",
+      "original_at": "string",
+      "corrected_at": "ISO8601 UTC",
+      "assumed_zone": "boolean"
+    },
+    "Batch": {
+      "batch_id": "string",
+      "created_at": "ISO8601 UTC",
+      "model": "string",
+      "offset_ms": "integer",
+      "count": "integer"
+    },
+    "LocalProjection": {
+      "path": "absolute primary path",
+      "byte_size": "integer",
+      "captured_at": "ISO8601 in reference basis; floating wall time only if reference had no zone",
+      "model": "string"
+    }
+  },
+  "methods": {
+    "clock.preview": {
+      "description": "Inclusive elapsed-time window around target; same body or, when unknown, only same make/model and unambiguous directory. At most 5000 candidates.",
+      "params": "Request",
+      "result": {
+        "target_id": "string", "token": "string", "needs_device_confirmation": "boolean",
+        "needs_zone_confirmation": "boolean", "reference_at": "ISO8601 UTC",
+        "target_at": "ISO8601 UTC", "start_at": "ISO8601 UTC", "end_at": "ISO8601 UTC",
+        "offset_ms": "integer", "items": ["Item"]
+      }
+    },
+    "clock.apply": {
+      "description": "Atomic. Recompute and verify token, selected subset including the target, and any required confirmations.",
+      "params": {
+        "request": "Request", "preview_token": "string", "asset_ids": ["string"],
+        "confirm_device": "boolean", "confirm_timezone": "boolean"
+      },
+      "result": { "batch_id": "string", "count": "integer" }
+    },
+    "clock.history": {
+      "description": "Active undoable batches. Only the Mac's local mirror requests the optional path projection.",
+      "params": { "library_id": "string", "include_projection": "boolean?" },
+      "result": { "batches": ["Batch"], "changes": ["LocalProjection"] }
+    },
+    "clock.undo": {
+      "description": "Atomic, restores exact source text. Refused on any conflict or hidden asset.",
+      "params": { "library_id": "string", "batch_id": "string" },
+      "result": { "batch_id": "string", "count": "integer" }
+    }
+  }
+}
