@@ -12,7 +12,7 @@ source "$SCRIPT_DIR/dev-env.sh"
 
 APP_NAME="POTags"
 BUNDLE_ID="com.potags.app"
-APP_VERSION="2.0.0-dev"
+APP_VERSION="${POTAGS_APP_VERSION:-2.1.0}"
 INSTALL_DIR="${POTAGS_DEV_APP_DIR:-$HOME/Applications}"
 APP_BUNDLE="$INSTALL_DIR/${APP_NAME}.app"
 

@@ -138,7 +138,7 @@ impl Engine {
     pub fn system_ping(&self) -> Value {
         let db_path = self.db_path();
         json!({
-            "engine_version": "potagsd/0.1.0",
+            "engine_version": concat!("potagsd/", env!("CARGO_PKG_VERSION")),
             "contract_version": "1.0.0",
             "uptime_sec": self.started.elapsed().as_secs(),
             "db_path": db_path.to_string_lossy()

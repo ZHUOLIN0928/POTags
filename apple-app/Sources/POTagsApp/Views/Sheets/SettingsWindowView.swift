@@ -63,6 +63,15 @@ public struct SettingsWindowView: View {
             }
             .listStyle(.sidebar)
             .forceOverlayScrollbars()
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Text("POTags \(Self.shortVersionLabel)")
+                    .font(POTagsTheme.fontMicro)
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+            }
             .navigationSplitViewColumnWidth(min: 192, ideal: 204, max: 224)
             .toolbar(removing: .sidebarToggle)
         } detail: {
@@ -120,6 +129,28 @@ public struct SettingsWindowView: View {
         case .advanced:
             SettingsAdvancedPane(store: store)
         }
+    }
+
+    static let fallbackAppVersion = "2.1.0"
+
+    static var shortVersionLabel: String {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let ver = (raw?.isEmpty == false) ? raw! : fallbackAppVersion
+        return ver.hasPrefix("v") ? ver : "v\(ver)"
+    }
+
+    static var buildVersionLabel: String? {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    static var fullAppVersionDisplay: String {
+        if let build = buildVersionLabel, build != shortVersionLabel.dropFirst() {
+            return "\(shortVersionLabel) (\(build))"
+        }
+        return shortVersionLabel
     }
 
     static func bringMainWindowToFront() {

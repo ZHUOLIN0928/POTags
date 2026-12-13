@@ -71,10 +71,47 @@ struct SettingsGeneralPane: View {
                     SettingsWindowView.bringMainWindowToFront()
                 }
             }
+            SettingsGroupCard("关于 POTags") {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("应用版本")
+                            .font(POTagsTheme.fontBody)
+                        Text(engineVersionSummary)
+                            .font(POTagsTheme.fontCaption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text(SettingsWindowView.fullAppVersionDisplay)
+                        .font(POTagsTheme.fontSubheadline)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Button("复制") {
+                        copyVersionDiagnostic()
+                    }
+                    .buttonStyle(QuietSecondaryButtonStyle())
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
         }
         .onChange(of: store.preferences.photoSortOrder) { _, _ in
             store.applySortOrderChange()
         }
+    }
+
+    private var engineVersionSummary: String {
+        if let ping = store.rpcPingStatusMessage, !ping.isEmpty, store.rpcConnected {
+            return "本地引擎：\(ping)"
+        }
+        return "本地引擎：未连接"
+    }
+
+    private func copyVersionDiagnostic() {
+        let os = ProcessInfo.processInfo.operatingSystemVersionString
+        let summary = "POTags \(SettingsWindowView.fullAppVersionDisplay) | \(engineVersionSummary) | macOS \(os)"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(summary, forType: .string)
+        store.showToast("已复制版本信息")
     }
 }
 
