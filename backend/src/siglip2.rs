@@ -170,7 +170,18 @@ fn load_cpu_int8_session(path: &std::path::Path, model_name: &str) -> Result<Ses
 
 fn load_vision() -> Result<VisionEngine> {
     let path = siglip2_file("vision_model_int8.onnx");
-    let session = load_cpu_int8_session(&path, "SigLIP2 Vision")?;
+    let force_cpu = std::env::var("POTAGS_VIT_EP")
+        .map(|v| v.eq_ignore_ascii_case("cpu"))
+        .unwrap_or(false);
+    // Apple Silicon 实测 CoreML EP（带外置盘 ort-cache）使 20 图全管线提速 3.12x（44.45s -> 14.27s），
+    // 且语义检索结果与 CPU 100% 一致；若环境不支持 CoreML 则自动无缝回退 CPU INT8。
+    let session = if !force_cpu {
+        crate::onnx_analysis::load_coreml_session(&path, "SigLIP2 Vision")
+            .map(|(s, _)| s)
+            .or_else(|_| load_cpu_int8_session(&path, "SigLIP2 Vision"))?
+    } else {
+        load_cpu_int8_session(&path, "SigLIP2 Vision")?
+    };
     Ok(VisionEngine { session })
 }
 

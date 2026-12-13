@@ -41,6 +41,16 @@ pub fn force_unload() -> bool {
 
 fn load_nsfw() -> Result<NsfwEngine> {
     let path = nsfw_model_path();
+    let force_cpu = std::env::var("POTAGS_VIT_EP")
+        .map(|v| v.eq_ignore_ascii_case("cpu"))
+        .unwrap_or(false);
+    if !force_cpu {
+        if let Ok((session, input_name)) =
+            crate::onnx_analysis::load_coreml_session(&path, "Falconsai NSFW")
+        {
+            return Ok(NsfwEngine { session, input_name });
+        }
+    }
     let mut builder = Session::builder(crate::onnx_analysis::runtime()?)
         .map_err(|e| anyhow!(e.to_string()))?;
     builder = builder
