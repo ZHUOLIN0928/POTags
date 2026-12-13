@@ -194,6 +194,7 @@ impl Engine {
             if p.online_only == Some(true) {
                 clauses.push(ONLINE_SQL.to_string());
             }
+            let mut from_sql = "FROM logical_assets a";
             if let Some(album_id) = p.album_id.as_deref().filter(|s| !s.is_empty()) {
                 if album_id == "smart-duplicates" || album_id == "smart-blurry" {
                     let has_fp: i64 = conn
@@ -204,10 +205,11 @@ impl Engine {
                         )
                         .unwrap_or(0);
                     if has_fp == 1 {
+                        from_sql = "FROM analysis_media_fingerprints fp JOIN logical_assets a ON a.asset_id = fp.asset_id";
                         clauses.push(if album_id == "smart-duplicates" {
-                            "EXISTS (SELECT 1 FROM analysis_media_fingerprints fp WHERE fp.asset_id = a.asset_id AND fp.dup_group_id IS NOT NULL)".to_string()
+                            "fp.dup_group_id IS NOT NULL".to_string()
                         } else {
-                            "EXISTS (SELECT 1 FROM analysis_media_fingerprints fp WHERE fp.asset_id = a.asset_id AND fp.is_blurry = 1)".to_string()
+                            "fp.is_blurry = 1".to_string()
                         });
                     } else if let Some((_, _, _, pred)) = SMART_ALBUMS.iter().find(|(id, ..)| *id == album_id) {
                         clauses.push((*pred).to_string());
@@ -215,11 +217,9 @@ impl Engine {
                 } else if let Some((_, _, _, pred)) = SMART_ALBUMS.iter().find(|(id, ..)| *id == album_id) {
                     clauses.push((*pred).to_string());
                 } else {
+                    from_sql = "FROM album_assets aa JOIN albums al ON al.album_id = aa.album_id JOIN logical_assets a ON a.asset_id = aa.asset_id";
                     let bind = push_param(&mut values, SqlValue::Text(album_id.to_string()));
-                    clauses.push(format!(
-                        "EXISTS (SELECT 1 FROM album_assets aa JOIN albums al ON al.album_id = aa.album_id \
-                         WHERE aa.album_id = {bind} AND aa.asset_id = a.asset_id)"
-                    ));
+                    clauses.push(format!("aa.album_id = {bind}"));
                 }
             }
 
@@ -230,7 +230,7 @@ impl Engine {
             };
             let (items, total_count) = query_assets_page(
                 conn,
-                "FROM logical_assets a",
+                from_sql,
                 &clauses,
                 &order_sql,
                 values,

@@ -16,46 +16,38 @@ impl Engine {
         self.with_read_conn(|conn| {
             ensure_library_conn(conn, lib_id)?;
 
-            let sql = "WITH ranked_people AS (
+            // 单遍窗口函数选拔封面与人脸框 + 聚合统计，消除原每人物 3 次关联子查询（3*N -> 1 遍扫描）
+            let sql = "WITH visible_obs AS (
                            SELECT i.identity_id,
                                   COALESCE(i.display_name, '人物 ' || substr(i.identity_id, 1, 6)) AS name,
                                   COALESCE(pr.is_favorite, 0) AS is_fav,
                                   COALESCE(pr.is_hidden, 0) AS is_hidden,
-                                  COUNT(DISTINCT a.asset_id) AS cnt,
-                                  COALESCE(
-                                      (SELECT o_pref.asset_id
-                                       FROM analysis_face_observations o_pref
-                                       JOIN logical_assets a_pref ON a_pref.asset_id = o_pref.asset_id
-                                       WHERE o_pref.identity_id = i.identity_id
-                                         AND o_pref.asset_id = pr.cover_asset_id
-                                         AND a_pref.is_deleted = 0
-                                         AND a_pref.vault_state = 'none'
-                                       LIMIT 1),
-                                      (SELECT o_best.asset_id
-                                       FROM analysis_face_observations o_best
-                                       JOIN logical_assets a_best ON a_best.asset_id = o_best.asset_id
-                                       WHERE o_best.identity_id = i.identity_id
-                                         AND a_best.is_deleted = 0
-                                         AND a_best.vault_state = 'none'
-                                       ORDER BY COALESCE(o_best.is_user_confirmed, 0) DESC,
-                                                COALESCE(o_best.quality_score, 0.0) DESC,
-                                                o_best.confidence DESC
-                                       LIMIT 1)
-                                  ) AS cover_id
+                                  o.asset_id,
+                                  o.bbox_json,
+                                  ROW_NUMBER() OVER (
+                                      PARTITION BY i.identity_id
+                                      ORDER BY CASE WHEN o.asset_id = pr.cover_asset_id THEN 0 ELSE 1 END,
+                                               COALESCE(o.is_user_confirmed, 0) DESC,
+                                               COALESCE(o.quality_score, 0.0) DESC,
+                                               o.confidence DESC,
+                                               o.asset_id ASC
+                                  ) AS rn
                            FROM analysis_face_identities i
                            JOIN analysis_face_observations o ON o.identity_id = i.identity_id
                            JOIN logical_assets a ON a.asset_id = o.asset_id
                            LEFT JOIN analysis_face_prefs pr ON pr.identity_id = i.identity_id
                            WHERE i.library_id = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none'
-                           GROUP BY i.identity_id
-                           HAVING cnt > 0
+                       ),
+                       counts AS (
+                           SELECT identity_id, COUNT(DISTINCT asset_id) AS cnt
+                           FROM visible_obs
+                           GROUP BY identity_id
                        )
-                       SELECT rp.identity_id, rp.name, rp.is_fav, rp.is_hidden, rp.cnt, rp.cover_id,
-                              (SELECT ob.bbox_json FROM analysis_face_observations ob
-                               WHERE ob.identity_id = rp.identity_id AND ob.asset_id = rp.cover_id
-                               ORDER BY COALESCE(ob.quality_score, 0.0) DESC LIMIT 1) AS cover_bbox
-                       FROM ranked_people rp
-                       ORDER BY rp.is_fav DESC, rp.cnt DESC, rp.identity_id ASC";
+                       SELECT v.identity_id, v.name, v.is_fav, v.is_hidden, c.cnt, v.asset_id, v.bbox_json
+                       FROM visible_obs v
+                       JOIN counts c ON c.identity_id = v.identity_id
+                       WHERE v.rn = 1 AND c.cnt > 0
+                       ORDER BY v.is_fav DESC, c.cnt DESC, v.identity_id ASC";
             let mut stmt = conn.prepare(sql)?;
             let mut people = Vec::new();
             let mut hidden_count = 0usize;
@@ -113,11 +105,22 @@ impl Engine {
                 [person_id],
                 |r| r.get(0),
             )?;
+            // 从 analysis_face_observations 索引驱动 + 延迟回表（先分页切出 <=limit 行，再 JOIN file_instances 聚合在线态）
             let sql = format!(
-                "SELECT {ASSET_COLS} FROM logical_assets a {ASSET_JOIN}
-                 WHERE a.is_deleted = 0 AND a.vault_state = 'none'
-                   AND EXISTS (SELECT 1 FROM analysis_face_observations o WHERE o.asset_id = a.asset_id AND o.identity_id = ?1)
-                 GROUP BY a.asset_id ORDER BY {INSTANT_SQL} DESC LIMIT ?2 OFFSET ?3"
+                "WITH matched AS (
+                     SELECT DISTINCT asset_id FROM analysis_face_observations WHERE identity_id = ?1
+                 ),
+                 page AS (
+                     SELECT a.asset_id FROM matched m
+                     JOIN logical_assets a ON a.asset_id = m.asset_id
+                     WHERE a.is_deleted = 0 AND a.vault_state = 'none'
+                     ORDER BY {INSTANT_SQL} DESC, a.asset_id DESC
+                     LIMIT ?2 OFFSET ?3
+                 )
+                 SELECT {ASSET_COLS} FROM page
+                 JOIN logical_assets a ON a.asset_id = page.asset_id
+                 {ASSET_JOIN}
+                 GROUP BY a.asset_id ORDER BY {INSTANT_SQL} DESC, a.asset_id DESC"
             );
             let items = collect_json(conn, &sql, params![person_id, limit, offset], asset_json_from_row)?;
             let next_cursor = (!items.is_empty() && offset + (items.len() as i64) < total)
