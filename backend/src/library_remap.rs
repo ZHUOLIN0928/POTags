@@ -2,7 +2,7 @@ use crate::db::Database;
 use crate::engine::{uuid, Engine};
 use crate::library_merge::restore_albums;
 use crate::library_ops::{
-    group_by_asset, insert_fts, insert_rows, path_name, query_rows, row_exists, str_val, JsonMap,
+    group_by_asset, insert_fts_fresh, insert_rows, path_name, query_rows, row_exists, str_val, JsonMap,
 };
 use crate::models::{LibraryExportIndexParams, LibraryImportRemapParams};
 use crate::scanner::{self, ScannedFile};
@@ -18,72 +18,74 @@ type RemapIndex = HashMap<(u8, String), Vec<usize>>;
 
 impl Engine {
     pub fn export_index(&self, p: LibraryExportIndexParams) -> Result<Value> {
-        let db = self.db.lock().unwrap();
-        let name: String = db
-            .conn
-            .query_row(
-                "SELECT name FROM libraries WHERE library_id = ?1",
-                [&p.library_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| anyhow!("LIBRARY_NOT_FOUND"))?;
-        let roots = query_rows(
-            &db.conn,
-            "SELECT * FROM watch_roots WHERE library_id = ?1 ORDER BY root_id ASC",
-            &[&p.library_id],
-        )?;
-        let mut assets = query_rows(
-            &db.conn,
-            "SELECT * FROM logical_assets la WHERE la.is_deleted = 0
-               AND (la.origin_library_id = ?1 OR EXISTS (
-                    SELECT 1 FROM file_instances fi
-                    JOIN watch_roots wr ON wr.root_id = fi.watch_root_id
-                    WHERE fi.asset_id = la.asset_id AND wr.library_id = ?1
-               )) ORDER BY la.asset_id ASC",
-            &[&p.library_id],
-        )?;
-        if !p.include_thumbnails {
-            for asset in &mut assets {
-                for field in ["thumb_rel_path", "thumb_width", "thumb_height"] {
-                    asset.insert(field.into(), Value::Null);
+        let payload = self.with_read_conn(|conn| {
+            let name: String = conn
+                .query_row(
+                    "SELECT name FROM libraries WHERE library_id = ?1",
+                    [&p.library_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow!("LIBRARY_NOT_FOUND"))?;
+            let roots = query_rows(
+                conn,
+                "SELECT * FROM watch_roots WHERE library_id = ?1 ORDER BY root_id ASC",
+                &[&p.library_id],
+            )?;
+            let lib_asset_subq = "SELECT la.asset_id FROM logical_assets la WHERE la.is_deleted = 0
+                AND (la.origin_library_id = ?1 OR EXISTS (
+                     SELECT 1 FROM file_instances fi
+                     JOIN watch_roots wr ON wr.root_id = fi.watch_root_id
+                     WHERE fi.asset_id = la.asset_id AND wr.library_id = ?1
+                ))";
+            let mut assets = query_rows(
+                conn,
+                &format!("SELECT * FROM logical_assets WHERE asset_id IN ({lib_asset_subq}) ORDER BY asset_id ASC"),
+                &[&p.library_id],
+            )?;
+            if !p.include_thumbnails {
+                for asset in &mut assets {
+                    for field in ["thumb_rel_path", "thumb_width", "thumb_height"] {
+                        asset.insert(field.into(), Value::Null);
+                    }
                 }
             }
-        }
-        let ids: HashSet<String> = assets
-            .iter()
-            .map(|a| str_val(a, "asset_id").into())
-            .collect();
-        let files: Vec<_> = query_rows(&db.conn, "SELECT * FROM file_instances ORDER BY file_id ASC", &[])?
-            .into_iter()
-            .filter(|r| ids.contains(str_val(r, "asset_id")))
-            .collect();
-        let signals: Vec<_> = query_rows(&db.conn, "SELECT * FROM asset_signals ORDER BY signal_id ASC", &[])?
-            .into_iter()
-            .filter(|r| ids.contains(str_val(r, "asset_id")))
-            .collect();
-        let albums = query_rows(
-            &db.conn,
-            "SELECT * FROM albums WHERE origin_library_id = ?1 ORDER BY album_id ASC",
-            &[&p.library_id],
-        )?;
-        let links = query_rows(
-            &db.conn,
-            "SELECT * FROM album_assets WHERE origin_library_id = ?1 ORDER BY album_id ASC, asset_id ASC",
-            &[&p.library_id],
-        )?;
-        let bytes = serde_json::to_vec_pretty(&json!({
-            "schema_version": "1.0.0",
-            "library_id": p.library_id,
-            "library_name": name,
-            "include_thumbnails": p.include_thumbnails,
-            "watch_roots": roots,
-            "logical_assets": assets,
-            "file_instances": files,
-            "asset_signals": signals,
-            "albums": albums,
-            "album_assets": links,
-        }))?;
+            // SQL 级过滤仅拉取目标库关联的文件与信号，避免多库场景下全表拉取几十万行再丢弃
+            let files = query_rows(
+                conn,
+                &format!("SELECT * FROM file_instances WHERE asset_id IN ({lib_asset_subq}) ORDER BY file_id ASC"),
+                &[&p.library_id],
+            )?;
+            let signals = query_rows(
+                conn,
+                &format!("SELECT * FROM asset_signals WHERE asset_id IN ({lib_asset_subq}) ORDER BY signal_id ASC"),
+                &[&p.library_id],
+            )?;
+            let albums = query_rows(
+                conn,
+                "SELECT * FROM albums WHERE origin_library_id = ?1 ORDER BY album_id ASC",
+                &[&p.library_id],
+            )?;
+            let links = query_rows(
+                conn,
+                "SELECT * FROM album_assets WHERE origin_library_id = ?1 ORDER BY album_id ASC, asset_id ASC",
+                &[&p.library_id],
+            )?;
+            Ok(json!({
+                "schema_version": "1.0.0",
+                "library_id": p.library_id,
+                "library_name": name,
+                "include_thumbnails": p.include_thumbnails,
+                "watch_roots": roots,
+                "logical_assets": assets,
+                "file_instances": files,
+                "asset_signals": signals,
+                "albums": albums,
+                "album_assets": links,
+            }))
+        })?;
+        // 锁外完成 JSON 序列化、磁盘落盘与 BLAKE3 计算
+        let bytes = serde_json::to_vec_pretty(&payload)?;
         if let Some(dir) = Path::new(&p.output_path)
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
@@ -182,7 +184,7 @@ impl Engine {
                 used_sigs.insert(final_sid.clone());
                 sig.insert("signal_id".into(), json!(final_sid));
             }
-            insert_fts(&tx, &asset, &sigs, "")?;
+            insert_fts_fresh(&tx, &asset, &sigs, "")?;
             asset_rows.push(asset);
             sig_rows.extend(sigs);
 

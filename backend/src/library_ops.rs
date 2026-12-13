@@ -262,11 +262,11 @@ impl Engine {
         std::thread::spawn(move || {
             let _guard = scan_guard;
             while !stream.is_done() {
-                let root_alive = {
-                    let db = bg_engine.db.lock().unwrap();
-                    row_exists(&db.conn, "SELECT 1 FROM watch_roots WHERE root_id = ?1", &bg_root_id)
-                        .unwrap_or(false)
-                };
+                let root_alive = bg_engine
+                    .with_read_conn(|conn| {
+                        row_exists(conn, "SELECT 1 FROM watch_roots WHERE root_id = ?1", &bg_root_id)
+                    })
+                    .unwrap_or(false);
                 if !root_alive {
                     break;
                 }
@@ -289,7 +289,11 @@ impl Engine {
 }
 
 pub(crate) fn row_exists(conn: &Connection, sql: &str, value: &str) -> Result<bool> {
-    Ok(conn.query_row(sql, [value], |_| Ok(())).optional()?.is_some())
+    Ok(conn
+        .prepare_cached(sql)?
+        .query_row([value], |_| Ok(()))
+        .optional()?
+        .is_some())
 }
 
 pub(crate) fn query_rows(conn: &Connection, sql: &str, p: &[&dyn ToSql]) -> Result<Vec<JsonMap>> {
@@ -365,14 +369,19 @@ pub(crate) fn insert_rows(
     Ok(())
 }
 
-pub(crate) fn insert_fts(
+/// 向全新/已确认不存在的 `asset_id` 写入 FTS5（跳过 `vault_state != 'none'` 私密资产，
+/// 且避免在 UNINDEXED `asset_id` 上逐条执行 O(N) DELETE 导致大库合库/拆库/重映射退化为 O(N^2)）。
+pub(crate) fn insert_fts_fresh(
     conn: &Connection,
     asset: &JsonMap,
     signals: &[JsonMap],
     tags: &str,
 ) -> Result<()> {
+    let vault = str_val(asset, "vault_state");
+    if !vault.is_empty() && vault != "none" {
+        return Ok(());
+    }
     let asset_id = str_val(asset, "asset_id");
-    conn.execute("DELETE FROM fts_asset_search WHERE asset_id = ?1", [asset_id])?;
     let join_kind = |kinds: &[&str]| {
         signals
             .iter()
@@ -382,18 +391,18 @@ pub(crate) fn insert_fts(
             .collect::<Vec<_>>()
             .join(" ")
     };
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            asset_id,
-            tokenize(str_val(asset, "primary_filename")),
-            tokenize(str_val(asset, "location_label")),
-            tokenize(&join_kind(&["ocr_text"])),
-            tokenize(&join_kind(&["ai_provenance", "c2pa_manifest"])),
-            tokenize(tags),
-        ],
-    )?;
+    )?
+    .execute(params![
+        asset_id,
+        tokenize(str_val(asset, "primary_filename")),
+        tokenize(str_val(asset, "location_label")),
+        tokenize(&join_kind(&["ocr_text"])),
+        tokenize(&join_kind(&["ai_provenance", "c2pa_manifest"])),
+        tokenize(tags),
+    ])?;
     Ok(())
 }
 

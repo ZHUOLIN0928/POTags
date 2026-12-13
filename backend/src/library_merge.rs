@@ -1,7 +1,7 @@
 use crate::db::Database;
 use crate::engine::{uuid, Engine};
 use crate::library_ops::{
-    group_by_asset, insert_fts, insert_rows, query_rows, row_exists, str_val, JsonMap,
+    group_by_asset, insert_fts_fresh, insert_rows, query_rows, row_exists, str_val, JsonMap,
 };
 use crate::models::{LibraryMergeParams, LibraryUnmergeParams};
 use anyhow::{anyhow, Result};
@@ -36,6 +36,16 @@ impl Engine {
             .optional()?
             .ok_or_else(|| anyhow!("LIBRARY_NOT_FOUND"))?;
 
+        // 锁外一次性读取外部源库（可能位于慢速外置盘），避免持有目标库全局写锁阻塞前台与后台任务
+        let mut files_by = group_by_asset(query_rows(&src, "SELECT * FROM file_instances", &[])?);
+        let mut sigs_by = group_by_asset(query_rows(&src, "SELECT * FROM asset_signals", &[])?);
+        let mut fts_by = group_by_asset(query_rows(&src, "SELECT * FROM fts_asset_search", &[])?);
+        let src_roots = query_rows(&src, "SELECT * FROM watch_roots", &[])?;
+        let src_assets = query_rows(&src, "SELECT * FROM logical_assets WHERE is_deleted = 0", &[])?;
+        let src_albums = query_rows(&src, "SELECT * FROM albums", &[])?;
+        let src_links = query_rows(&src, "SELECT * FROM album_assets", &[])?;
+        drop(src);
+
         let mut db = self.db.lock().unwrap();
         if !db.library_exists(&p.target_library_id)? {
             return Err(anyhow!("LIBRARY_NOT_FOUND"));
@@ -50,14 +60,6 @@ impl Engine {
             return Err(anyhow!("MERGE_CONFLICT"));
         }
 
-        let mut files_by = group_by_asset(query_rows(&src, "SELECT * FROM file_instances", &[])?);
-        let mut sigs_by = group_by_asset(query_rows(&src, "SELECT * FROM asset_signals", &[])?);
-        let mut fts_by = group_by_asset(query_rows(&src, "SELECT * FROM fts_asset_search", &[])?);
-        let src_roots = query_rows(&src, "SELECT * FROM watch_roots", &[])?;
-        let src_assets = query_rows(&src, "SELECT * FROM logical_assets WHERE is_deleted = 0", &[])?;
-        let src_albums = query_rows(&src, "SELECT * FROM albums", &[])?;
-        let src_links = query_rows(&src, "SELECT * FROM album_assets", &[])?;
-
         let now = Database::now();
         let tx = db.tx()?;
         tx.execute(
@@ -71,40 +73,51 @@ impl Engine {
         insert_rows(&tx, "watch_roots", src_roots, Some(("library_id", &src_lib)))?;
 
         let (mut imported, mut deduped, mut id_map) = (0i64, 0i64, HashMap::new());
+        let (mut new_assets, mut all_files, mut all_sigs) = (Vec::new(), Vec::new(), Vec::new());
         for mut asset in src_assets {
             let src_id = str_val(&asset, "asset_id").to_string();
             let src_vaulted = str_val(&asset, "vault_state") == "encrypted_vault";
-            let files = files_by.remove(&src_id).unwrap_or_default();
-            let sigs = sigs_by.remove(&src_id).unwrap_or_default();
+            let mut files = files_by.remove(&src_id).unwrap_or_default();
+            let mut sigs = sigs_by.remove(&src_id).unwrap_or_default();
             let tags_text = collect_tags_text(fts_by.remove(&src_id));
             let target_id = if let Some(canon) = find_duplicate(&tx, &src_id, &files)? {
                 deduped += 1;
                 if src_vaulted {
-                    tx.execute(
+                    tx.prepare_cached(
                         "UPDATE logical_assets SET vault_state = 'encrypted_vault', updated_at = ?1
                          WHERE asset_id = ?2",
-                        params![now, canon],
-                    )?;
+                    )?
+                    .execute(params![now, canon])?;
                 }
                 if src_id != canon {
-                    tx.execute(
+                    tx.prepare_cached(
                         "INSERT OR IGNORE INTO asset_id_aliases(old_asset_id, canonical_asset_id, reason, created_at)
                          VALUES(?1, ?2, 'library_merge_dedup', ?3)",
-                        params![src_id, canon, now],
-                    )?;
+                    )?
+                    .execute(params![src_id, canon, now])?;
                 }
                 canon
             } else {
                 imported += 1;
                 asset.insert("origin_library_id".into(), json!(src_lib));
-                insert_fts(&tx, &asset, &sigs, &tags_text)?;
-                insert_rows(&tx, "logical_assets", vec![asset], None)?;
+                insert_fts_fresh(&tx, &asset, &sigs, &tags_text)?;
+                new_assets.push(asset);
                 src_id.clone()
             };
             id_map.insert(src_id, target_id.clone());
-            insert_rows(&tx, "file_instances", files, Some(("asset_id", &target_id)))?;
-            insert_rows(&tx, "asset_signals", sigs, Some(("asset_id", &target_id)))?;
+            for f in &mut files {
+                f.insert("asset_id".into(), json!(target_id));
+            }
+            for s in &mut sigs {
+                s.insert("asset_id".into(), json!(target_id));
+            }
+            all_files.extend(files);
+            all_sigs.extend(sigs);
         }
+        // 整批 3 次 insert_rows（替代每资产 3 次 PRAGMA table_info + prepare 写放大）
+        insert_rows(&tx, "logical_assets", new_assets, None)?;
+        insert_rows(&tx, "file_instances", all_files, None)?;
+        insert_rows(&tx, "asset_signals", all_sigs, None)?;
         restore_albums(&tx, &src_lib, src_albums, src_links, &id_map)?;
         tx.commit()?;
         Ok(json!({
@@ -115,24 +128,40 @@ impl Engine {
     }
 
     pub fn unmerge(&self, p: LibraryUnmergeParams) -> Result<Value> {
+        let (name, created) = self.with_read_conn(|conn| {
+            let target_ok = conn
+                .query_row("SELECT 1 FROM libraries WHERE library_id = ?1", [&p.target_library_id], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if !target_ok {
+                return Err(anyhow!("LIBRARY_NOT_FOUND"));
+            }
+            let (name, state, created): (String, String, String) = conn
+                .query_row(
+                    "SELECT name, merge_state, created_at FROM libraries WHERE library_id = ?1",
+                    [&p.attached_library_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow!("LIBRARY_NOT_FOUND"))?;
+            if p.attached_library_id == p.target_library_id || state != "merged_attached" {
+                return Err(anyhow!("MERGE_CONFLICT"));
+            }
+            // 在 WAL 读连接上导出拆分出的独立数据库文件，不阻塞目标库写通道
+            if let Some(path) = &p.export_detached_db_path {
+                export_detached_db(conn, &p.attached_library_id, &name, &created, path)?;
+            }
+            Ok((name, created))
+        })?;
+        let _ = (name, created);
+
         let mut db = self.db.lock().unwrap();
-        if !db.library_exists(&p.target_library_id)? {
-            return Err(anyhow!("LIBRARY_NOT_FOUND"));
-        }
-        let (name, state, created): (String, String, String) = db
+        let state: Option<String> = db
             .conn
-            .query_row(
-                "SELECT name, merge_state, created_at FROM libraries WHERE library_id = ?1",
-                [&p.attached_library_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?
-            .ok_or_else(|| anyhow!("LIBRARY_NOT_FOUND"))?;
-        if p.attached_library_id == p.target_library_id || state != "merged_attached" {
+            .query_row("SELECT merge_state FROM libraries WHERE library_id = ?1", [&p.attached_library_id], |r| r.get(0))
+            .optional()?;
+        if state.as_deref() != Some("merged_attached") {
             return Err(anyhow!("MERGE_CONFLICT"));
-        }
-        if let Some(path) = &p.export_detached_db_path {
-            export_detached_db(&db.conn, &p.attached_library_id, &name, &created, path)?;
         }
 
         let tx = db.tx()?;
@@ -216,7 +245,7 @@ fn export_detached_db(src: &Connection, lib_id: &str, name: &str, created: &str,
     for asset in &assets {
         let aid = str_val(asset, "asset_id");
         let asset_sigs = sigs_by.get(aid).map(Vec::as_slice).unwrap_or(&[]);
-        insert_fts(&tx, asset, asset_sigs, &collect_tags_text(fts_by.remove(aid)))?;
+        insert_fts_fresh(&tx, asset, asset_sigs, &collect_tags_text(fts_by.remove(aid)))?;
     }
     insert_rows(&tx, "logical_assets", assets, None)?;
     insert_rows(&tx, "file_instances", files, None)?;
@@ -276,7 +305,7 @@ fn find_duplicate(tx: &Connection, src_id: &str, files: &[JsonMap]) -> Result<Op
         "SELECT asset_id FROM logical_assets WHERE asset_id = ?1",
         "SELECT canonical_asset_id FROM asset_id_aliases WHERE old_asset_id = ?1",
     ] {
-        if let Some(id) = tx.query_row(sql, [src_id], |r| r.get(0)).optional()? {
+        if let Some(id) = tx.prepare_cached(sql)?.query_row([src_id], |r| r.get(0)).optional()? {
             return Ok(Some(id));
         }
     }
@@ -285,18 +314,14 @@ fn find_duplicate(tx: &Connection, src_id: &str, files: &[JsonMap]) -> Result<Op
         .filter_map(|f| f.get("blake3_hash").and_then(Value::as_str))
         .chain(src_id.strip_prefix("b3:"))
         .filter(|h| !h.is_empty());
+    let mut stmt = tx.prepare_cached(
+        "SELECT fi.asset_id FROM file_instances fi
+         JOIN logical_assets la ON la.asset_id = fi.asset_id
+         WHERE fi.blake3_hash = ?1 AND fi.hash_state = 'verified' AND la.is_deleted = 0
+         LIMIT 1",
+    )?;
     for hash in hashes {
-        let hit = tx
-            .query_row(
-                "SELECT fi.asset_id FROM file_instances fi
-                 JOIN logical_assets la ON la.asset_id = fi.asset_id
-                 WHERE fi.blake3_hash = ?1 AND fi.hash_state = 'verified' AND la.is_deleted = 0
-                 LIMIT 1",
-                [hash],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(id) = hit {
+        if let Some(id) = stmt.query_row([hash], |r| r.get(0)).optional()? {
             return Ok(Some(id));
         }
     }

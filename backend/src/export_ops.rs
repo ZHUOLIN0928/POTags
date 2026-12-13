@@ -110,10 +110,8 @@ impl Engine {
             return Err(anyhow!("CRYPTO_AUTH_FAILED"));
         }
 
-        let (library_name, assets) = {
-            let db = self.db.lock().unwrap();
-            let name: String = db
-                .conn
+        let (library_name, assets) = self.with_read_conn(|conn| {
+            let name: String = conn
                 .query_row(
                     "SELECT name FROM libraries WHERE library_id = ?1",
                     [&p.library_id],
@@ -121,9 +119,9 @@ impl Engine {
                 )
                 .optional()?
                 .ok_or_else(|| anyhow!("LIBRARY_NOT_FOUND"))?;
-            let assets = load_export_assets(&db.conn, &p.library_id, &p.asset_ids)?;
-            (name, assets)
-        };
+            let assets = load_export_assets(conn, &p.library_id, &p.asset_ids)?;
+            Ok((name, assets))
+        })?;
 
         let export_id = format!("exp-{}", uuid());
         let count = assets.len() as i64;
