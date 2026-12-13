@@ -269,9 +269,9 @@ pub fn build_identity_model(
         }
     }
 
-    // 自适应阈值：存在负样本时，根据最接近的负样本动态收紧边界，防止同类错脸反复吸回。
+    // 自适应阈值：存在负样本时适度收紧边界，但封顶在 0.64 防止单张遮挡误否决导致该人物后续照片大面积碎片化。
     let adaptive_threshold = if !negatives.is_empty() && max_neg_sim > 0.25 {
-        let tightened = base_threshold.max(max_neg_sim + 0.08).clamp(0.42, 0.74);
+        let tightened = base_threshold.max(max_neg_sim + 0.05).clamp(0.42, 0.64);
         Some(tightened)
     } else {
         None
@@ -323,7 +323,8 @@ pub fn score_face_against_identity(
         .fold(f32::NEG_INFINITY, f32::max);
 
     if max_neg_sim.is_finite() {
-        if max_neg_sim >= HARD_NEG_REJECT_SIM || max_neg_sim >= score - 0.04 {
+        // 相对胜出优势保护：高正样本分（如 0.80 远超负样本 0.51）不被误杀，仅在接近负样本或优势不足时硬拒绝
+        if max_neg_sim >= score - 0.04 || (max_neg_sim >= HARD_NEG_REJECT_SIM && score < max_neg_sim + 0.14) {
             return None;
         }
         if max_neg_sim > SOFT_NEG_PENALTY_FLOOR {

@@ -15,6 +15,7 @@ struct CachedLibraryVectors {
     dim: usize,
     last_used: Instant,
     asset_ids: Vec<String>,
+    id_to_idx: HashMap<String, usize>,
     matrix: Vec<f32>,
 }
 
@@ -204,22 +205,101 @@ fn get_or_load_cached(
     };
     let fp = current_fingerprint(conn, library_id)?;
     let cache = VECTOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&cache_key)
-        .filter(|c| c.fingerprint == fp && c.dim == dim)
-        .cloned()
-    {
-        return Ok(Some(hit));
+    let prev = {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard
+            .get(&cache_key)
+            .filter(|c| c.fingerprint == fp && c.dim == dim)
+        {
+            return Ok(Some(Arc::clone(hit)));
+        }
+        guard.get(&cache_key).cloned()
+    };
+
+    // 增量追加路径：入库期间仅有新增/更新向量且无删除或移入保险箱时，只拉取 updated_at >= 上次水位的增量行，避免重扫整库 150MB BLOB
+    let mut incremental_entry: Option<CachedLibraryVectors> = None;
+    if let Some(ref old) = prev {
+        let delta_vec = fp.0 - old.fingerprint.0;
+        let delta_vis = fp.2 - old.fingerprint.2;
+        if old.dim == dim
+            && delta_vec >= 0
+            && delta_vis >= 0
+            && !old.fingerprint.1.is_empty()
+            && fp.1 >= old.fingerprint.1
+            && (delta_vec as usize) <= (old.asset_ids.len() / 4).max(64)
+        {
+            let mut asset_ids = old.asset_ids.clone();
+            let mut id_to_idx = old.id_to_idx.clone();
+            let mut matrix = old.matrix.clone();
+            let expected_bytes = dim * 4;
+            let mut stmt = conn.prepare_cached(
+                "SELECT v.asset_id, v.vector_blob
+                 FROM analysis_semantic_vectors v
+                 JOIN logical_assets a ON a.asset_id = v.asset_id
+                 WHERE v.model_name = ?1
+                   AND v.updated_at >= ?3
+                   AND a.is_deleted = 0
+                   AND a.vault_state = 'none'
+                   AND a.origin_library_id IN (
+                       SELECT ?2
+                       UNION ALL
+                       SELECT l.library_id FROM libraries l
+                       WHERE l.merge_state = 'merged_attached'
+                         AND EXISTS (SELECT 1 FROM libraries p WHERE p.library_id = ?2 AND p.is_primary = 1)
+                   )",
+            )?;
+            let mut rows = stmt.query(params![SIGLIP2_MODEL_NAME, library_id, old.fingerprint.1])?;
+            while let Some(row) = rows.next()? {
+                let blob = row.get_ref(1)?.as_blob()?;
+                if blob.len() != expected_bytes {
+                    continue;
+                }
+                let aid: String = row.get(0)?;
+                if let Some(&idx) = id_to_idx.get(&aid) {
+                    let start = idx * dim;
+                    for (j, chunk) in blob.chunks_exact(4).enumerate() {
+                        matrix[start + j] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    }
+                } else {
+                    let idx = asset_ids.len();
+                    id_to_idx.insert(aid.clone(), idx);
+                    asset_ids.push(aid);
+                    for chunk in blob.chunks_exact(4) {
+                        matrix.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    }
+                }
+            }
+            if asset_ids.len() as i64 <= fp.0 {
+                incremental_entry = Some(CachedLibraryVectors {
+                    fingerprint: fp.clone(),
+                    dim,
+                    last_used: Instant::now(),
+                    asset_ids,
+                    id_to_idx,
+                    matrix,
+                });
+            }
+        }
     }
-    let (asset_ids, matrix) = load_library_matrix(conn, library_id, dim, fp.0.max(0) as usize)?;
-    let entry = Arc::new(CachedLibraryVectors {
-        fingerprint: fp,
-        dim,
-        last_used: Instant::now(),
-        asset_ids,
-        matrix,
+
+    let entry = Arc::new(match incremental_entry {
+        Some(inc) => inc,
+        None => {
+            let (asset_ids, matrix) = load_library_matrix(conn, library_id, dim, fp.0.max(0) as usize)?;
+            let id_to_idx = asset_ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (id.clone(), i))
+                .collect();
+            CachedLibraryVectors {
+                fingerprint: fp,
+                dim,
+                last_used: Instant::now(),
+                asset_ids,
+                id_to_idx,
+                matrix,
+            }
+        }
     });
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= 4 && !guard.contains_key(&cache_key) {

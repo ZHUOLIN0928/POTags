@@ -437,9 +437,10 @@ pub fn unload_idle_models(ttl: Duration) -> usize {
     unloaded
 }
 
-/// 强制释放全部已加载的推理会话（如响应暂停/内存压力）。
+/// 强制释放全部已加载的推理会话与内存索引缓存（如响应暂停/内存压力）。
 pub fn force_unload_all_models() -> usize {
     let mut unloaded = 0;
+    crate::media_dedup::clear_hash_index_cache();
     #[cfg(target_os = "macos")]
     {
         if crate::onnx_yolox::force_unload() {

@@ -1,9 +1,7 @@
 use crate::db::Database;
 #[cfg(target_os = "macos")]
 use crate::engine::uuid;
-use crate::face_model::{
-    dot_normalized, encode_vec_blob, load_single_identity_model,
-};
+use crate::face_model::{dot_normalized, encode_vec_blob};
 #[cfg(target_os = "macos")]
 use crate::face_model::{load_candidate_models, select_best_identity, MIN_QUALITY_FOR_SEED};
 use anyhow::Result;
@@ -175,18 +173,92 @@ pub fn consolidate_fragmented_identities(tx: &Transaction<'_>, library_id: &str)
         set
     };
 
-    let mut models = Vec::with_capacity(ids.len());
-    let mut assets_by_id: HashMap<String, HashSet<String>> = HashMap::new();
-    for id in ids {
-        if let Some(m) = load_single_identity_model(tx, &id)? {
-            let mut stmt = tx.prepare("SELECT asset_id FROM analysis_face_observations WHERE identity_id = ?1")?;
-            let set: HashSet<String> = stmt
-                .query_map([&id], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<HashSet<_>>>()?;
-            if !set.is_empty() {
-                assets_by_id.insert(id, set);
-                models.push(m);
+    // 批量加载全部人物模型、负原型与 asset 集合（3 条 SQL 替代原先 3600+ 次 N+1 查询）
+    let mut neg_by_id: HashMap<String, Vec<Vec<f32>>> = HashMap::new();
+    {
+        let mut neg_stmt = tx.prepare(
+            "SELECT r.rejected_identity_id, r.embedding_blob, o.embedding_blob, o.embedding_json
+             FROM analysis_face_rejections r
+             JOIN analysis_face_identities i ON i.identity_id = r.rejected_identity_id
+             LEFT JOIN analysis_face_observations o
+               ON o.asset_id = r.asset_id AND o.face_ordinal = r.face_ordinal
+             WHERE i.library_id = ?1",
+        )?;
+        let rows = neg_stmt.query_map([library_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<Vec<u8>>>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, rb, ob, oj) = row?;
+            if let Some(v) = rb
+                .as_deref()
+                .and_then(crate::face_model::decode_vec_blob)
+                .or_else(|| ob.as_deref().and_then(crate::face_model::decode_vec_blob))
+                .or_else(|| oj.as_deref().and_then(|s| serde_json::from_str::<Vec<f32>>(s).ok()))
+            {
+                neg_by_id.entry(id).or_default().push(v);
             }
+        }
+    }
+
+    let mut assets_by_id: HashMap<String, HashSet<String>> = HashMap::new();
+    {
+        let mut obs_stmt = tx.prepare(
+            "SELECT identity_id, asset_id FROM analysis_face_observations WHERE library_id = ?1",
+        )?;
+        let rows = obs_stmt.query_map([library_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (iid, aid) = row?;
+            assets_by_id.entry(iid).or_default().insert(aid);
+        }
+    }
+
+    let mut models = Vec::with_capacity(ids.len());
+    {
+        let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut id_stmt = tx.prepare(
+            "SELECT identity_id, embedding_blob, embedding_json, sub_prototypes_blob,
+                    adaptive_threshold, sample_count, COALESCE(user_labeled, 0)
+             FROM analysis_face_identities
+             WHERE library_id = ?1
+             ORDER BY user_labeled DESC, sample_count DESC, updated_at DESC LIMIT 1200",
+        )?;
+        let rows = id_stmt.query_map([library_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<Vec<u8>>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<Vec<u8>>>(3)?,
+                r.get::<_, Option<f32>>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, emb_blob, emb_json, sub_blob, adaptive_threshold, sample_count, labeled) = row?;
+            if !id_set.contains(id.as_str()) || !assets_by_id.contains_key(&id) {
+                continue;
+            }
+            let Some(main_proto) =
+                crate::face_model::decode_embedding_fallback(emb_blob.as_deref(), &emb_json)
+            else {
+                continue;
+            };
+            models.push(crate::face_model::IdentityModel {
+                sub_protos: crate::face_model::decode_sub_protos(sub_blob.as_deref()),
+                neg_protos: neg_by_id.remove(&id).unwrap_or_default(),
+                identity_id: id,
+                main_proto,
+                adaptive_threshold,
+                sample_count,
+                user_labeled: labeled != 0,
+            });
         }
     }
 

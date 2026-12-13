@@ -429,93 +429,92 @@ impl Engine {
 
         let mut processed = 0usize;
         let mut any_new_faces = false;
-        for (item, used_fallback) in computed {
-            let work = item.work;
-            let asset_id = work.asset_id;
-            let vision_faces = item.vision.as_ref().map(|v| v.faces.as_slice()).unwrap_or_default();
-
-            let mut db = self.db.lock().unwrap();
+        // 整批合并为单次 SQLite 写事务，消除 24× fsync 抖动并显著缩短写锁总持有时间
+        {
+            let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
             let tx = db.tx()?;
             let now = Database::now();
-            tx.execute(
-                "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
-                 SELECT asset_id, primary_filename, coalesce(location_label, ''), '', '', '' FROM logical_assets a
-                 WHERE asset_id = ?1 AND a.vault_state = 'none' AND a.is_deleted = 0
-                   AND NOT EXISTS (SELECT 1 FROM fts_asset_search f WHERE f.asset_id = a.asset_id)",
-                [&asset_id],
-            )?;
+            for (item, used_fallback) in computed {
+                let work = item.work;
+                let asset_id = work.asset_id;
+                let vision_faces = item.vision.as_ref().map(|v| v.faces.as_slice()).unwrap_or_default();
 
-            if work.need_core {
-                let text = item.vision.as_ref().map(|v| v.text.as_slice()).unwrap_or_default();
-                write_ocr(&tx, &asset_id, text, &now)?;
-                write_provenance(&tx, &asset_id, item.generator, item.c2pa.as_ref(), &item.core_errors, &now)?;
-                let mut ocr_failed = false;
-                if item.vision.is_some() && !used_fallback {
-                    mark_cap_status(&tx, &asset_id, CAP_CORE, "done", &now)?;
-                } else if used_fallback {
-                    mark_cap_status(&tx, &asset_id, CAP_CORE, "done", &now)?;
-                } else {
-                    ocr_failed = mark_cap_transient_or_failed(&tx, &asset_id, CAP_CORE, &now)?;
-                }
-                advance_job(&tx, library_id, "ocr_extract", ocr_failed, &now)?;
-                advance_job(&tx, library_id, "ai_provenance", !item.core_errors.is_empty() && item.generator.is_none() && item.c2pa.is_none(), &now)?;
-            }
-            if work.need_yolo {
-                if let Some(ref objs) = item.objects {
-                    semantic_tags::write_bilingual_objects(&tx, &asset_id, objs, &now)?;
-                    mark_cap_status(&tx, &asset_id, CAP_YOLOX, "done", &now)?;
-                } else {
-                    mark_cap_status(&tx, &asset_id, CAP_YOLOX, "failed", &now)?;
-                }
-            }
-            if work.need_faces || work.need_core {
-                if item.embeddings.as_ref().is_some_and(|e| !e.is_empty()) {
-                    any_new_faces = true;
-                }
-                write_faces(&tx, library_id, &asset_id, vision_faces, item.embeddings.as_deref(), &now)?;
-                if work.need_faces {
-                    // 只有 SFace 未报错且实际完成（或 Vision 已确认无人脸）才允许标 done，绝不把报错吞成 done
-                    let faces_ok = !item.sface_errored
-                        && (item.embeddings.is_some()
-                            || (item.run_sface && item.preview_ok)
-                            || (!item.run_sface && item.vision.is_some()));
-                    mark_cap_status(&tx, &asset_id, CAP_FACES, if faces_ok { "done" } else { "failed" }, &now)?;
-                }
-            }
-            if work.need_siglip {
-                if let Some(ref vec) = item.semantic_vec {
-                    siglip2::persist_semantic_vector(&tx, library_id, &asset_id, vec, &now)?;
-                    mark_cap_status(&tx, &asset_id, CAP_SIGLIP2, "done", &now)?;
-                    advance_job(&tx, library_id, "semantic_embed", false, &now)?;
-                } else {
-                    mark_cap_status(&tx, &asset_id, CAP_SIGLIP2, "failed", &now)?;
-                    advance_job(&tx, library_id, "semantic_embed", true, &now)?;
-                }
-            }
-            if work.need_auto_tags {
-                semantic_tags::backfill_or_infer_auto_tags(
-                    &tx, library_id, &asset_id, item.semantic_vec.as_deref(), item.nsfw_prob, &lexicon, &now,
+                tx.execute(
+                    "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
+                     SELECT asset_id, primary_filename, coalesce(location_label, ''), '', '', '' FROM logical_assets a
+                     WHERE asset_id = ?1 AND a.vault_state = 'none' AND a.is_deleted = 0
+                       AND NOT EXISTS (SELECT 1 FROM fts_asset_search f WHERE f.asset_id = a.asset_id)",
+                    [&asset_id],
                 )?;
-            }
-            if work.need_quality {
-                if let Some(ref fp) = item.fingerprint {
-                    media_quality::persist_fingerprint_and_cluster(&tx, library_id, &asset_id, fp, &now)?;
-                    mark_cap_status(&tx, &asset_id, CAP_QUALITY, "done", &now)?;
-                } else {
-                    mark_cap_status(&tx, &asset_id, CAP_QUALITY, "failed", &now)?;
-                }
-            }
 
-            tx.commit()?;
-            processed += 1;
-        }
-        // 批次内有新人脸入库后，顺手跑一次保守二阶互近邻全连接凝聚，在不误并前提下收拢碎片簇
-        if any_new_faces {
-            let mut db = self.db.lock().unwrap();
-            if let Ok(tx) = db.tx() {
+                if work.need_core {
+                    let text = item.vision.as_ref().map(|v| v.text.as_slice()).unwrap_or_default();
+                    write_ocr(&tx, &asset_id, text, &now)?;
+                    write_provenance(&tx, &asset_id, item.generator, item.c2pa.as_ref(), &item.core_errors, &now)?;
+                    let mut ocr_failed = false;
+                    if item.vision.is_some() && !used_fallback {
+                        mark_cap_status(&tx, &asset_id, CAP_CORE, "done", &now)?;
+                    } else if used_fallback {
+                        mark_cap_status(&tx, &asset_id, CAP_CORE, "done", &now)?;
+                    } else {
+                        ocr_failed = mark_cap_transient_or_failed(&tx, &asset_id, CAP_CORE, &now)?;
+                    }
+                    advance_job(&tx, library_id, "ocr_extract", ocr_failed, &now)?;
+                    advance_job(&tx, library_id, "ai_provenance", !item.core_errors.is_empty() && item.generator.is_none() && item.c2pa.is_none(), &now)?;
+                }
+                if work.need_yolo {
+                    if let Some(ref objs) = item.objects {
+                        semantic_tags::write_bilingual_objects(&tx, &asset_id, objs, &now)?;
+                        mark_cap_status(&tx, &asset_id, CAP_YOLOX, "done", &now)?;
+                    } else {
+                        mark_cap_status(&tx, &asset_id, CAP_YOLOX, "failed", &now)?;
+                    }
+                }
+                if work.need_faces || work.need_core {
+                    if item.embeddings.as_ref().is_some_and(|e| !e.is_empty()) {
+                        any_new_faces = true;
+                    }
+                    write_faces(&tx, library_id, &asset_id, vision_faces, item.embeddings.as_deref(), &now)?;
+                    if work.need_faces {
+                        // 只有 SFace 未报错且实际完成（或 Vision 已确认无人脸）才允许标 done，绝不把报错吞成 done
+                        let faces_ok = !item.sface_errored
+                            && (item.embeddings.is_some()
+                                || (item.run_sface && item.preview_ok)
+                                || (!item.run_sface && item.vision.is_some()));
+                        mark_cap_status(&tx, &asset_id, CAP_FACES, if faces_ok { "done" } else { "failed" }, &now)?;
+                    }
+                }
+                if work.need_siglip {
+                    if let Some(ref vec) = item.semantic_vec {
+                        siglip2::persist_semantic_vector(&tx, library_id, &asset_id, vec, &now)?;
+                        mark_cap_status(&tx, &asset_id, CAP_SIGLIP2, "done", &now)?;
+                        advance_job(&tx, library_id, "semantic_embed", false, &now)?;
+                    } else {
+                        mark_cap_status(&tx, &asset_id, CAP_SIGLIP2, "failed", &now)?;
+                        advance_job(&tx, library_id, "semantic_embed", true, &now)?;
+                    }
+                }
+                if work.need_auto_tags {
+                    semantic_tags::backfill_or_infer_auto_tags(
+                        &tx, library_id, &asset_id, item.semantic_vec.as_deref(), item.nsfw_prob, &lexicon, &now,
+                    )?;
+                }
+                if work.need_quality {
+                    if let Some(ref fp) = item.fingerprint {
+                        media_quality::persist_fingerprint_and_cluster(&tx, library_id, &asset_id, fp, &now)?;
+                        mark_cap_status(&tx, &asset_id, CAP_QUALITY, "done", &now)?;
+                    } else {
+                        mark_cap_status(&tx, &asset_id, CAP_QUALITY, "failed", &now)?;
+                    }
+                }
+
+                processed += 1;
+            }
+            // 批次内有新人脸入库后，在同一写事务尾部批量凝聚碎片簇（3 SQL 批量加载，零 N+1）
+            if any_new_faces {
                 let _ = crate::faces::consolidate_fragmented_identities(&tx, library_id);
-                let _ = tx.commit();
-            };
+            }
+            tx.commit()?;
         }
         Ok(processed)
     }

@@ -2,12 +2,30 @@ use crate::media_quality::MediaFingerprint;
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::json;
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Mutex, OnceLock},
+};
 
 pub(crate) const PHASH_NEAR_MAX_DIST: u32 = 10;
 const DHASH_NEAR_MAX_DIST: u32 = 12;
 const EXACT_HASH_MAX_DIST: u32 = 2;
 const SEMANTIC_NEAR_MIN_COSINE: f32 = 0.85;
+
+struct CachedHashIndex {
+    visible_count: i64,
+    max_updated_at: String,
+    entries: Vec<HashIndexEntry>,
+    by_asset: HashMap<String, usize>,
+}
+
+static HASH_INDEX_CACHE: OnceLock<Mutex<HashMap<String, CachedHashIndex>>> = OnceLock::new();
+
+pub fn clear_hash_index_cache() {
+    if let Some(cache) = HASH_INDEX_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
 
 fn is_informative_hash(h: u64) -> bool {
     let ones = h.count_ones();
@@ -76,6 +94,7 @@ pub(crate) fn recompute_duplicate_groups(
     let mut matched_ids = vec![asset_id.to_string()];
     let mut best_kind = "near";
     let mut best_sim: f32 = 0.0;
+    let mut existing_groups: HashSet<String> = HashSet::new();
     let mut existing_group: Option<String> = None;
 
     for c in &cands {
@@ -101,8 +120,11 @@ pub(crate) fn recompute_duplicate_groups(
             if sim > best_sim {
                 best_sim = sim;
             }
-            if existing_group.is_none() && c.dup_group_id.is_some() {
-                existing_group = c.dup_group_id.clone();
+            if let Some(ref gid) = c.dup_group_id {
+                existing_groups.insert(gid.clone());
+                if existing_group.is_none() {
+                    existing_group = Some(gid.clone());
+                }
             }
             matched_ids.push(c.asset_id.clone());
         }
@@ -115,11 +137,17 @@ pub(crate) fn recompute_duplicate_groups(
     let group_id = existing_group.unwrap_or_else(|| {
         format!("dup-{}", &blake3::hash(asset_id.as_bytes()).to_hex()[..8])
     });
+    existing_groups.insert(group_id.clone());
 
-    // 若既存分组还包含其他未直连成员，一并补查详情保持组内统一择优
-    let mut missing_group_ids = std::collections::HashSet::new();
+    // 传递合并：若当前图同时桥接了多个既存重复组，把全部涉及组的所有成员一并收拢到主组并统一择优
+    let mut missing_group_ids = HashSet::new();
     for entry in &hash_index {
-        if entry.dup_group_id.as_deref() == Some(group_id.as_str()) && !peers.contains_key(&entry.asset_id) {
+        if entry
+            .dup_group_id
+            .as_deref()
+            .is_some_and(|gid| existing_groups.contains(gid))
+            && !peers.contains_key(&entry.asset_id)
+        {
             missing_group_ids.insert(entry.asset_id.clone());
         }
     }
@@ -129,9 +157,14 @@ pub(crate) fn recompute_duplicate_groups(
         load_peer_details(tx, &missing_group_ids, false)?
     };
 
+    let matched_set: HashSet<&str> = matched_ids.iter().map(String::as_str).collect();
     let mut group_members: HashMap<String, PeerRow> = HashMap::new();
     for (_, peer) in peers.into_iter().chain(extra_peers.into_iter()) {
-        if matched_ids.contains(&peer.asset_id) || peer.dup_group_id.as_deref() == Some(&group_id) {
+        let in_colliding_group = peer
+            .dup_group_id
+            .as_deref()
+            .is_some_and(|gid| existing_groups.contains(gid));
+        if matched_set.contains(peer.asset_id.as_str()) || in_colliding_group {
             group_members.insert(peer.asset_id.clone(), peer);
         }
     }
@@ -276,6 +309,7 @@ fn write_phash_signal(
     Ok(())
 }
 
+#[derive(Clone)]
 struct HashIndexEntry {
     asset_id: String,
     phash_u64: u64,
@@ -305,7 +339,87 @@ impl PeerRow {
 }
 
 fn load_hash_index(tx: &Transaction<'_>, library_id: &str) -> Result<Vec<HashIndexEntry>> {
-    let mut stmt = tx.prepare(
+    let db_file = tx.path().unwrap_or("");
+    if db_file.is_empty() || db_file == ":memory:" {
+        return load_hash_index_full(tx, library_id);
+    }
+    let cache_key = format!("{db_file}::{library_id}");
+    let (visible_count, max_updated_at): (i64, String) = tx.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(fp.updated_at), '')
+         FROM analysis_media_fingerprints fp
+         JOIN logical_assets a ON a.asset_id = fp.asset_id
+         WHERE fp.library_id = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none'",
+        [library_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let cache = HASH_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get_mut(&cache_key) {
+        if existing.visible_count == visible_count && existing.max_updated_at == max_updated_at {
+            return Ok(existing.entries.clone());
+        }
+        // 增量同步：仅拉取 updated_at >= 上次水位的极少数变更行，避免每张图全表扫描 50K 行
+        let delta_rows = visible_count - existing.visible_count;
+        if delta_rows >= 0
+            && delta_rows <= 128
+            && !existing.max_updated_at.is_empty()
+            && max_updated_at >= existing.max_updated_at
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT fp.asset_id, fp.phash_u64, fp.dhash_u64, fp.dup_group_id
+                 FROM analysis_media_fingerprints fp
+                 JOIN logical_assets a ON a.asset_id = fp.asset_id
+                 WHERE fp.library_id = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none'
+                   AND fp.updated_at >= ?2",
+            )?;
+            let mut rows = stmt.query(params![library_id, existing.max_updated_at])?;
+            while let Some(r) = rows.next()? {
+                let entry = HashIndexEntry {
+                    asset_id: r.get(0)?,
+                    phash_u64: r.get::<_, i64>(1)? as u64,
+                    dhash_u64: r.get::<_, i64>(2)? as u64,
+                    dup_group_id: r.get(3)?,
+                };
+                if let Some(&idx) = existing.by_asset.get(&entry.asset_id) {
+                    existing.entries[idx] = entry;
+                } else {
+                    let idx = existing.entries.len();
+                    existing.by_asset.insert(entry.asset_id.clone(), idx);
+                    existing.entries.push(entry);
+                }
+            }
+            if existing.entries.len() as i64 == visible_count {
+                existing.visible_count = visible_count;
+                existing.max_updated_at = max_updated_at;
+                return Ok(existing.entries.clone());
+            }
+        }
+    }
+    let entries = load_hash_index_full(tx, library_id)?;
+    let by_asset = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.asset_id.clone(), i))
+        .collect();
+    if guard.len() >= 4 && !guard.contains_key(&cache_key) {
+        if let Some(first_key) = guard.keys().next().cloned() {
+            guard.remove(&first_key);
+        }
+    }
+    guard.insert(
+        cache_key,
+        CachedHashIndex {
+            visible_count,
+            max_updated_at,
+            entries: entries.clone(),
+            by_asset,
+        },
+    );
+    Ok(entries)
+}
+
+fn load_hash_index_full(tx: &Transaction<'_>, library_id: &str) -> Result<Vec<HashIndexEntry>> {
+    let mut stmt = tx.prepare_cached(
         "SELECT fp.asset_id, fp.phash_u64, fp.dhash_u64, fp.dup_group_id
          FROM analysis_media_fingerprints fp
          JOIN logical_assets a ON a.asset_id = fp.asset_id

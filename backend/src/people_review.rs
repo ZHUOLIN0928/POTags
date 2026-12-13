@@ -6,7 +6,7 @@ use crate::{
         HARD_NEG_REJECT_SIM, SOFT_NEG_PENALTY_FLOOR,
     },
     faces_ops::recompute_identity_prototype,
-    query_ops::{ensure_library, resolve_alias},
+    query_ops::{ensure_library, ensure_library_conn, resolve_alias},
 };
 use anyhow::{anyhow, Result};
 use rusqlite::{params, OptionalExtension};
@@ -34,156 +34,152 @@ impl Engine {
         let min_sim = p.get("min_similarity").and_then(Value::as_f64).unwrap_or(0.32) as f32;
         let max_sim = p.get("max_similarity").and_then(Value::as_f64).unwrap_or(0.88) as f32;
 
-        let db = self.db.lock().unwrap();
-        ensure_library(&db, lib_id)?;
+        self.with_read_conn(|conn| {
+            ensure_library_conn(conn, lib_id)?;
 
-        let target_model = load_single_identity_model(&db.conn, person_id)?
-            .ok_or_else(|| anyhow!("ASSET_NOT_FOUND"))?;
+            let target_model = load_single_identity_model(conn, person_id)?
+                .ok_or_else(|| anyhow!("ASSET_NOT_FOUND"))?;
 
-        let mut stmt = db.conn.prepare(
-            "SELECT o.asset_id, o.face_ordinal, o.identity_id, o.embedding_blob, o.embedding_json,
-                    o.bbox_json, a.primary_filename, r.abs_path, f.rel_path,
-                    COALESCE(i.user_labeled, 0), COALESCE(o.quality_score, 1.0), COALESCE(i.sample_count, 1)
-             FROM analysis_face_observations o
-             JOIN analysis_face_identities i ON i.identity_id = o.identity_id
-             JOIN logical_assets a ON a.asset_id = o.asset_id
-             LEFT JOIN file_instances f ON f.asset_id = o.asset_id AND f.role = 'primary'
-             LEFT JOIN watch_roots r ON r.root_id = f.watch_root_id
-             WHERE o.library_id = ?1
-               AND o.identity_id != ?2
-               AND a.is_deleted = 0
-               AND a.vault_state = 'none'
-               AND NOT EXISTS (
-                   SELECT 1 FROM analysis_face_rejections rej
-                   WHERE rej.asset_id = o.asset_id
-                     AND rej.face_ordinal = o.face_ordinal
-                     AND rej.rejected_identity_id = ?2
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM analysis_face_observations own
-                   WHERE own.asset_id = o.asset_id AND own.identity_id = ?2
-               )",
-        )?;
+            let mut stmt = conn.prepare(
+                "SELECT o.asset_id, o.face_ordinal, o.identity_id, o.embedding_blob, o.embedding_json,
+                        o.bbox_json, a.primary_filename, r.abs_path, f.rel_path,
+                        COALESCE(i.sample_count, 1)
+                 FROM analysis_face_observations o
+                 JOIN analysis_face_identities i ON i.identity_id = o.identity_id
+                 JOIN logical_assets a ON a.asset_id = o.asset_id
+                 LEFT JOIN file_instances f ON f.asset_id = o.asset_id AND f.role = 'primary'
+                 LEFT JOIN watch_roots r ON r.root_id = f.watch_root_id
+                 WHERE o.library_id = ?1
+                   AND o.identity_id != ?2
+                   AND COALESCE(i.user_labeled, 0) = 0
+                   AND COALESCE(o.quality_score, 1.0) >= 0.22
+                   AND a.is_deleted = 0
+                   AND a.vault_state = 'none'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM analysis_face_rejections rej
+                       WHERE rej.asset_id = o.asset_id
+                         AND rej.face_ordinal = o.face_ordinal
+                         AND rej.rejected_identity_id = ?2
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM analysis_face_observations own
+                       WHERE own.asset_id = o.asset_id AND own.identity_id = ?2
+                   )",
+            )?;
 
-        struct RawCand {
-            asset_id: String,
-            face_ordinal: i64,
-            current_identity_id: String,
-            similarity: f32,
-            bbox: Value,
-            primary_filename: String,
-            abs_path: Option<String>,
-        }
-
-        let mut scored: Vec<RawCand> = Vec::new();
-        let rows = stmt.query_map(params![lib_id, person_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<Vec<u8>>>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, i64>(9)?,
-                row.get::<_, f32>(10)?,
-                row.get::<_, i64>(11)?,
-            ))
-        })?;
-
-        for row in rows {
-            let (
-                asset_id,
-                face_ordinal,
-                cur_id,
-                emb_blob,
-                emb_json,
-                bbox_json,
-                fname,
-                root_abs,
-                rel,
-                user_labeled,
-                quality,
-                cluster_size,
-            ) = row?;
-            if user_labeled != 0 || quality < 0.22 {
-                continue;
-            }
-            let Some(emb) = decode_embedding_fallback(emb_blob.as_deref(), &emb_json) else {
-                continue;
-            };
-            let Some(main_sim) = dot_normalized(&target_model.main_proto, &emb) else {
-                continue;
-            };
-            let sub_max = target_model
-                .sub_protos
-                .iter()
-                .filter_map(|s| dot_normalized(s, &emb))
-                .fold(main_sim, f32::max);
-            let mut sim = 0.65 * main_sim + 0.35 * sub_max;
-            // 阻止已形成的大簇低分脸频繁被跨簇拉取去确认，除非余弦足够高
-            if main_sim < min_sim - 0.05 || (cluster_size >= 5 && sim < 0.56) {
-                continue;
+            struct RawCand {
+                asset_id: String,
+                face_ordinal: i64,
+                current_identity_id: String,
+                similarity: f32,
+                bbox: Value,
+                primary_filename: String,
+                abs_path: Option<String>,
             }
 
-            // 已被移除/拒识的错误人物近邻直接过滤，不反复骚扰用户确认
-            let max_neg = target_model
-                .neg_protos
-                .iter()
-                .filter_map(|n| dot_normalized(n, &emb))
-                .fold(f32::NEG_INFINITY, f32::max);
-            if max_neg.is_finite() {
-                if max_neg >= HARD_NEG_REJECT_SIM || max_neg >= sim - 0.03 {
+            let mut scored: Vec<RawCand> = Vec::new();
+            let rows = stmt.query_map(params![lib_id, person_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, i64>(9)?,
+                ))
+            })?;
+
+            for row in rows {
+                let (
+                    asset_id,
+                    face_ordinal,
+                    cur_id,
+                    emb_blob,
+                    emb_json,
+                    bbox_json,
+                    fname,
+                    root_abs,
+                    rel,
+                    cluster_size,
+                ) = row?;
+                let Some(emb) = decode_embedding_fallback(emb_blob.as_deref(), &emb_json) else {
+                    continue;
+                };
+                let Some(main_sim) = dot_normalized(&target_model.main_proto, &emb) else {
+                    continue;
+                };
+                let sub_max = target_model
+                    .sub_protos
+                    .iter()
+                    .filter_map(|s| dot_normalized(s, &emb))
+                    .fold(main_sim, f32::max);
+                let mut sim = 0.65 * main_sim + 0.35 * sub_max;
+                // 阻止已形成的大簇低分脸频繁被跨簇拉取去确认，除非余弦足够高
+                if main_sim < min_sim - 0.05 || (cluster_size >= 5 && sim < 0.56) {
                     continue;
                 }
-                if max_neg > SOFT_NEG_PENALTY_FLOOR {
-                    sim -= (max_neg - SOFT_NEG_PENALTY_FLOOR) * 0.45;
+
+                // 已被移除/拒识的错误人物近邻直接过滤，不反复骚扰用户确认
+                let max_neg = target_model
+                    .neg_protos
+                    .iter()
+                    .filter_map(|n| dot_normalized(n, &emb))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                if max_neg.is_finite() {
+                    if max_neg >= sim - 0.03 || (max_neg >= HARD_NEG_REJECT_SIM && sim < max_neg + 0.14) {
+                        continue;
+                    }
+                    if max_neg > SOFT_NEG_PENALTY_FLOOR {
+                        sim -= (max_neg - SOFT_NEG_PENALTY_FLOOR) * 0.45;
+                    }
                 }
+                if sim < min_sim || sim > max_sim {
+                    continue;
+                }
+                let abs_path = match (root_abs, rel) {
+                    (Some(ra), Some(rl)) => Some(PathBuf::from(ra).join(rl).to_string_lossy().into_owned()),
+                    _ => None,
+                };
+                let bbox = serde_json::from_str::<Value>(&bbox_json).unwrap_or_else(|_| json!({}));
+                scored.push(RawCand {
+                    asset_id,
+                    face_ordinal,
+                    current_identity_id: cur_id,
+                    similarity: sim,
+                    bbox,
+                    primary_filename: fname,
+                    abs_path,
+                });
             }
-            if sim < min_sim || sim > max_sim {
-                continue;
-            }
-            let abs_path = match (root_abs, rel) {
-                (Some(ra), Some(rl)) => Some(PathBuf::from(ra).join(rl).to_string_lossy().into_owned()),
-                _ => None,
-            };
-            let bbox = serde_json::from_str::<Value>(&bbox_json).unwrap_or_else(|_| json!({}));
-            scored.push(RawCand {
-                asset_id,
-                face_ordinal,
-                current_identity_id: cur_id,
-                similarity: sim,
-                bbox,
-                primary_filename: fname,
-                abs_path,
-            });
-        }
 
-        scored.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
-        let total = scored.len();
-        let items: Vec<Value> = scored
-            .into_iter()
-            .take(limit)
-            .map(|c| {
-                json!({
-                    "asset_id": c.asset_id,
-                    "face_ordinal": c.face_ordinal,
-                    "current_identity_id": c.current_identity_id,
-                    "similarity": (c.similarity * 1000.0).round() / 1000.0,
-                    "bbox": c.bbox,
-                    "primary_filename": c.primary_filename,
-                    "abs_path": c.abs_path,
+            scored.sort_by(|a, b| b.similarity.total_cmp(&a.similarity));
+            let total = scored.len();
+            let items: Vec<Value> = scored
+                .into_iter()
+                .take(limit)
+                .map(|c| {
+                    json!({
+                        "asset_id": c.asset_id,
+                        "face_ordinal": c.face_ordinal,
+                        "current_identity_id": c.current_identity_id,
+                        "similarity": (c.similarity * 1000.0).round() / 1000.0,
+                        "bbox": c.bbox,
+                        "primary_filename": c.primary_filename,
+                        "abs_path": c.abs_path,
+                    })
                 })
-            })
-            .collect();
+                .collect();
 
-        Ok(json!({
-            "person_id": person_id,
-            "total_candidates": total,
-            "candidates": items
-        }))
+            Ok(json!({
+                "person_id": person_id,
+                "total_candidates": total,
+                "candidates": items
+            }))
+        })
     }
 
     pub fn people_review_decision(&self, p: Value) -> Result<Value> {
