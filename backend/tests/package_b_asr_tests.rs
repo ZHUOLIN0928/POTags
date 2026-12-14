@@ -98,3 +98,51 @@ fn video_asr_transcript_upsert_search_and_timestamp_jump() {
         "macOS speech capability probe should report clean status: {cap:?}"
     );
 }
+
+#[test]
+fn unsuccessful_refresh_preserves_last_usable_subtitles_and_search() {
+    use potags_core::speech_asr::{apply_video_asr_signal, persist_video_transcript, VideoTranscript};
+    let mut db = potags_core::db::Database::open(":memory:").unwrap();
+    let tx = db.conn.transaction().unwrap();
+    tx.execute_batch(
+        "INSERT INTO libraries(library_id,name,created_at,updated_at) VALUES('lib','demo','t','t');
+         INSERT INTO logical_assets(asset_id,origin_library_id,media_kind,primary_filename,imported_at,updated_at)
+         VALUES('clip','lib','video','clip.mov','t','t');",
+    ).unwrap();
+    let failed = |status: &str| {
+        persist_video_transcript(
+            &tx, "lib", "clip",
+            &VideoTranscript {
+                status: status.into(), locale: "en-US".into(), engine: "fixture".into(),
+                full_text: String::new(), segments: vec![],
+            },
+            "retry",
+        ).unwrap();
+    };
+    let saved = || -> String {
+        tx.query_row(
+            "SELECT payload_json FROM asset_signals WHERE asset_id='clip' AND extractor_name='potags_video_asr'",
+            [], |r| r.get(0),
+        ).unwrap()
+    };
+    failed("permission_required");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&saved()).unwrap()["status"], "permission_required");
+    apply_video_asr_signal(&tx, "clip", &json!({
+        "segments":[{"start_ms":1200,"end_ms":2700,"text":"blueberry","confidence":0.93}]
+    }), "first").unwrap();
+    let original = saved();
+    for status in ["audio_decode_error", "denied", "timeout", "no_audio_activity"] {
+        failed(status);
+        assert_eq!(saved(), original);
+        let hit = best_matching_transcript_segment(&tx, "clip", "blueberry").unwrap().unwrap();
+        assert_eq!((hit.start_ms, hit.end_ms), (1200, 2700));
+        assert!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fts_asset_search WHERE asset_id='clip' AND fts_asset_search MATCH 'blueberry')",
+            [], |r| r.get::<_, bool>(0),
+        ).unwrap());
+    }
+    apply_video_asr_signal(&tx, "clip", &json!({"full_text":"raspberry"}), "next").unwrap();
+    failed("asr_error");
+    assert!(saved().contains("raspberry"));
+    assert!(best_matching_transcript_segment(&tx, "clip", "blueberry").unwrap().is_none());
+}
