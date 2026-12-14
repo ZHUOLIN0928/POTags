@@ -216,18 +216,3 @@ public struct VideoTimelinePresentation: Equatable, Sendable {
         return nil
     }
 }
-
-/// 视频时间轴点击跳转指令（从检视器直达 LightboxVideoPlayerView）
-public struct VideoSeekCommand: Equatable, Sendable {
-    public let nonce: Int
-    public let assetId: String
-    public let targetSeconds: Double
-    public let autoPlay: Bool
-
-    public init(nonce: Int = 0, assetId: String = "", targetSeconds: Double = 0, autoPlay: Bool = true) {
-        self.nonce = nonce
-        self.assetId = assetId
-        self.targetSeconds = targetSeconds
-        self.autoPlay = autoPlay
-    }
-}

@@ -5,23 +5,55 @@ import POTagsCore
 /// TASK-006 视频时间轴与 Apple Speech 离线语音字幕检视卡（点击任意关键段或台词秒跳对应画面）
 struct InspectorVideoTimelineCard: View {
     @Environment(\.colorScheme) private var colorScheme
-    let timeline: VideoTimelinePresentation
+    let timeline: VideoTimelinePresentation?
+    let searchJumps: [VideoSearchMatchedSegment]
     let activeSearchQuery: String
     let onSeekMilliseconds: (Int) -> Void
     let onCopyTranscript: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if !timeline.segments.isEmpty {
-                timelineSection
+            if !activeSearchQuery.isEmpty && !searchJumps.isEmpty {
+                searchJumpSection
             }
-            if let transcript = timeline.transcript, transcript.hasTranscript || transcript.statusHint != nil {
+            if let timeline, !timeline.segments.isEmpty {
+                timelineSection(timeline)
+            }
+            if let transcript = timeline?.transcript, transcript.hasTranscript || transcript.statusHint != nil {
                 transcriptSection(transcript)
             }
         }
     }
 
-    private var timelineSection: some View {
+    private var searchJumpSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("搜索命中")
+                .font(POTagsTheme.fontCaptionSemibold)
+                .foregroundStyle(.secondary)
+            ForEach(searchJumps, id: \.jumpMs) { hit in
+                let time = VideoTimelineSegmentPresentation.formatTimestamp(ms: hit.jumpMs)
+                let source = hit.source == "asr_transcript" ? "字幕" : (hit.source == "video_ocr_object" ? "画面" : "语义")
+                Button {
+                    onSeekMilliseconds(hit.jumpMs)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "play.circle")
+                        Text(time).monospacedDigit()
+                        Spacer()
+                        Text(source).foregroundStyle(.secondary)
+                    }
+                    .font(POTagsTheme.fontCaption)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                }
+                .buttonStyle(SubtleCardButtonStyle(cornerRadius: 8, fillWhenIdle: false))
+                .accessibilityLabel("跳转至 \(time)，\(source)命中")
+                .help("跳转至 \(time)")
+            }
+        }
+    }
+
+    private func timelineSection(_ timeline: VideoTimelinePresentation) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "film.stack")

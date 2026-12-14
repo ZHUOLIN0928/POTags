@@ -150,6 +150,12 @@ public struct LightboxDetailView: View {
                                 },
                                 zoomCommand: store.lightboxZoomCommand,
                                 videoSeekCommand: store.daemonBridge.videoSeekCommand,
+                                takeVideoSeek: { observed in
+                                    guard store.lightboxAssetId == item.assetId else { return nil }
+                                    return store.daemonBridge.videoSeekCommand.consume(
+                                        observed: observed, for: item.assetId, allowAutoPlay: !isSensitiveProtected
+                                    )
+                                },
                                 onZoomStateChange: { zoom, pinching in
                                     if abs(currentZoomScale - zoom) > 0.01 {
                                         currentZoomScale = zoom

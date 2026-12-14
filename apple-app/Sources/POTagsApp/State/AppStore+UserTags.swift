@@ -158,6 +158,13 @@ public extension AppStore {
 
     /// 重复照片分组一键勾选非推荐副本（进入多选态，零删除原图，方便用户复核后批量导出/整理）
     func selectNonRecommendedDuplicates(ids: [String], replaceExisting: Bool = false) {
+        guard selection == .album("smart-duplicates") else { return }
+        // Users can rate or favorite a photo after the group was cached.
+        let ids = ids.filter { id in
+            guard let index = assetIndexById[id], assets.indices.contains(index) else { return false }
+            let asset = assets[index]
+            return asset.assetId == id && asset.isOnline && !asset.isFavorite && asset.rating == 0
+        }
         guard !ids.isEmpty else { return }
         selectionState.isMultiSelectMode = true
         if replaceExisting {
@@ -169,7 +176,7 @@ public extension AppStore {
             selectionState.primarySelectedAssetId = first
             selectionState.anchorAssetId = first
         }
-        showToast("已勾选 \(ids.count) 张非推荐副本，可复核或批量导出")
+        showToast("已勾选 \(ids.count) 张待复核照片，请对比后再整理")
     }
 
     // MARK: - Internal Dual-Write (Local + External Disk Cache + Rust potagsd Prototype Sync)

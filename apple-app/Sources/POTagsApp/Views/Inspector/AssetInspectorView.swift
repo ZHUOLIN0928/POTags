@@ -73,12 +73,18 @@ public struct AssetInspectorView: View {
                             if let exif = exifDetail, exif.hasCameraSpecs {
                                 InspectorCameraSpecsCard(exif: exif)
                             }
-                            if let videoTimeline {
+                            // Search timestamps can arrive before the full timeline or transcript.
+                            let jumps = store.searchHighlightState.activeQuery.isEmpty ? [] : asset.videoSearchJumps
+                            if videoTimeline != nil || !jumps.isEmpty {
                                 InspectorVideoTimelineCard(
                                     timeline: videoTimeline,
+                                    searchJumps: jumps,
                                     activeSearchQuery: store.searchHighlightState.activeQuery,
                                     onSeekMilliseconds: { ms in
-                                        if !store.isLightboxOpen { store.openLightbox(assetId: asset.assetId) }
+                                        if store.lightboxAssetId != asset.assetId {
+                                            store.openLightbox(assetId: asset.assetId)
+                                        }
+                                        guard store.lightboxAssetId == asset.assetId else { return }
                                         store.dispatchVideoSeek(assetId: asset.assetId, milliseconds: ms)
                                     },
                                     onCopyTranscript: { _ in store.showToast("已拷贝语音字幕") }

@@ -81,7 +81,7 @@ public struct DuplicateGroupPresentation: Equatable, Sendable {
     public let keepReason: String?
 
     public var kindLabel: String {
-        duplicateKind?.lowercased() == "exact" ? "完全重复" : "近似连拍"
+        duplicateKind == "exact" ? "主文件相同" : "相似画面"
     }
 
     public var similarityDisplay: String? {
@@ -219,11 +219,7 @@ public struct DuplicateGroupBucket: Identifiable, Equatable, Sendable {
     }
 
     public var nonRecommendedIds: [String] {
-        let keeps = members.filter(\.recommendedKeep)
-        if keeps.isEmpty {
-            return Array(members.dropFirst().map(\.id))
-        }
-        return members.filter { !$0.recommendedKeep }.map(\.id)
+        DuplicateReview.candidates(in: members.map(\.asset))
     }
 
     public static func build(from assets: [AssetSummary], gridItems: [AssetGridItem]) -> [DuplicateGroupBucket] {
@@ -233,13 +229,16 @@ public struct DuplicateGroupBucket: Identifiable, Equatable, Sendable {
 
         for (idx, asset) in assets.enumerated() {
             let item = gridItems[idx]
+            guard item.assetId == asset.assetId else { continue }
             let phashObj = asset.signals?.first(where: { $0.signalType == "phash" })?.payloadJson?.objectValue
             let gid = phashObj?["group_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effectiveGroupId = (gid?.isEmpty == false) ? gid! : "solo-\(asset.assetId)"
+            let localGroupId = (gid?.isEmpty == false) ? gid! : "solo-\(asset.assetId)"
+            // Group IDs are generated independently in every attached library.
+            let effectiveGroupId = "\(asset.originLibraryId.utf8.count):\(asset.originLibraryId):\(localGroupId)"
             let info = DuplicateGroupPresentation(
                 isDuplicate: phashObj?["is_duplicate"]?.boolValue ?? true,
                 groupId: effectiveGroupId,
-                duplicateKind: phashObj?["duplicate_kind"]?.stringValue,
+                duplicateKind: DuplicateReview.kind(of: phashObj),
                 similarity: phashObj?["similarity"]?.numberValue,
                 groupSize: phashObj?["group_size"]?.intValue,
                 recommendedKeep: phashObj?["recommended_keep"]?.boolValue ?? false,
@@ -256,8 +255,8 @@ public struct DuplicateGroupBucket: Identifiable, Equatable, Sendable {
                 if let s = info.similarity {
                     existing.maxSim = max(existing.maxSim ?? 0, s)
                 }
-                if info.duplicateKind?.lowercased() == "exact" {
-                    existing.kind = "完全重复"
+                if info.duplicateKind != "exact" {
+                    existing.kind = info.kindLabel
                 }
                 existing.members.append(member)
                 grouped[effectiveGroupId] = existing
@@ -347,7 +346,7 @@ public struct BackendAnalysisPresentation: Equatable, Sendable {
             self.duplicate = DuplicateGroupPresentation(
                 isDuplicate: phashObj["is_duplicate"]?.boolValue ?? false,
                 groupId: phashObj["group_id"]?.stringValue,
-                duplicateKind: phashObj["duplicate_kind"]?.stringValue,
+                duplicateKind: DuplicateReview.kind(of: phashObj),
                 similarity: phashObj["similarity"]?.numberValue,
                 groupSize: phashObj["group_size"]?.intValue,
                 recommendedKeep: phashObj["recommended_keep"]?.boolValue ?? false,

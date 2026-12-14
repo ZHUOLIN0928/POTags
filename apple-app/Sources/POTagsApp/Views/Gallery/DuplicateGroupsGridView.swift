@@ -26,12 +26,12 @@ struct DuplicateGroupsGridView: View {
         LazyVStack(alignment: .leading, spacing: 0) {
             if buckets.count > 1 && !allRedundantIds.isEmpty {
                 HStack {
-                    Text("\(buckets.count) 组重复")
+                    Text("\(buckets.count) 组相似照片")
                         .font(POTagsTheme.fontFootnote)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("选择全部副本") {
+                    Button("选择全部待复核项") {
                         store.selectNonRecommendedDuplicates(ids: allRedundantIds, replaceExisting: true)
                     }
                     .buttonStyle(InlineTextButtonStyle(prominent: true))
@@ -71,7 +71,7 @@ struct DuplicateGroupsGridView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 if !redundant.isEmpty {
-                    Button("选择副本") {
+                    Button("选择待复核项") {
                         store.selectNonRecommendedDuplicates(ids: redundant, replaceExisting: false)
                     }
                     .buttonStyle(InlineTextButtonStyle(prominent: true))
@@ -146,7 +146,8 @@ struct DuplicateGroupsGridView: View {
                 Image(systemName: "checkmark.circle.fill")
                     .font(POTagsTheme.iconMicro)
                     .foregroundStyle(.primary)
-                Text("最佳")
+                Text("推荐")
+                    .help(member.keepReasonDisplay ?? "建议保留，请对比细节")
                     .font(POTagsTheme.fontMicro)
                     .foregroundStyle(.primary)
                 Text("· \(meta)")

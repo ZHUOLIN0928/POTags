@@ -1,3 +1,5 @@
+mod review;
+
 use crate::{
     db::Database,
     engine::{asset_json_from_row, Engine},
@@ -141,6 +143,7 @@ pub(crate) fn resolve_alias(conn: &Connection, asset_id: &str) -> Result<String>
 
 fn query_assets_page(
     conn: &Connection,
+    duplicate_signals: bool,
     from_sql: &str,
     clauses: &[String],
     order_sql: &str,
@@ -168,7 +171,20 @@ fn query_assets_page(
          {ASSET_JOIN}
          GROUP BY a.asset_id ORDER BY {order_sql}"
     );
-    let items = collect_json(conn, &list_sql, params_from_iter(values.iter()), asset_json_from_row)?;
+    // Keep review metadata and page visibility in the same read snapshot.
+    // Reuse the caller's transaction when the catalog already owns one.
+    let snapshot = if duplicate_signals && conn.is_autocommit() {
+        Some(conn.unchecked_transaction()?)
+    } else {
+        None
+    };
+    let mut items = collect_json(conn, &list_sql, params_from_iter(values.iter()), asset_json_from_row)?;
+    if duplicate_signals && !items.is_empty() {
+        review::hydrate(conn, &mut items)?;
+    }
+    if let Some(tx) = snapshot {
+        tx.commit()?;
+    }
     Ok((items, total))
 }
 
@@ -230,6 +246,7 @@ impl Engine {
             };
             let (items, total_count) = query_assets_page(
                 conn,
+                p.album_id.as_deref() == Some("smart-duplicates"),
                 from_sql,
                 &clauses,
                 &order_sql,
@@ -415,6 +432,7 @@ impl Engine {
             let order_sql = format!("{INSTANT_SQL} DESC, a.asset_id DESC");
             let (items, total_matched) = query_assets_page(
                 conn,
+                false,
                 from_sql,
                 &clauses,
                 &order_sql,

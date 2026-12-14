@@ -104,7 +104,11 @@ public final class AppStore {
     public var allFilePathMap: [String: String] = [:]
     public var assetIndexById: [String: Int] = [:]
 
-    public var lightboxAssetId: String?
+    public var lightboxAssetId: String? {
+        didSet {
+            if oldValue != lightboxAssetId { daemonBridge.videoSeekCommand.cancel() }
+        }
+    }
     public var lightboxDirection: Int = 1
     public var lightboxNavNonce: Int = 0
     public var isImmersivePreview: Bool = false

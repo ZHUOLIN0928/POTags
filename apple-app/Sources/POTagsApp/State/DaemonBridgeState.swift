@@ -52,6 +52,7 @@ public final class DaemonBridgeState {
         daemonModelsStatus = nil
         lastSyncMessage = nil
         suggestedMatchesByAssetId.removeAll()
+        videoSeekCommand.cancel()
         matchedVideoSegmentsByAssetId.removeAll()
         daemonAssetIdByAbsPath.removeAll()
         daemonAbsPathByAssetId.removeAll()
