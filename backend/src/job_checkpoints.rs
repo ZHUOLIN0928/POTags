@@ -137,7 +137,11 @@ pub fn resume_interrupted_scans(engine: &Engine) -> usize {
                 "SELECT c.library_id, c.cursor_json
                  FROM job_checkpoints c
                  JOIN libraries l ON l.library_id = c.library_id
-                 WHERE c.job_type = 'quick_scan' AND c.phase = 'scanning' AND l.merge_state = 'active'",
+                 JOIN background_jobs j ON j.library_id = c.library_id AND j.job_type = c.job_type
+                      AND j.job_id = CASE WHEN json_valid(c.cursor_json) THEN json_extract(c.cursor_json, '$.scan_job_id') END
+                 LEFT JOIN analysis_library_policy p ON p.library_id = c.library_id
+                 WHERE c.job_type = 'quick_scan' AND c.phase = 'scanning' AND l.merge_state = 'active'
+                   AND j.status IN ('queued', 'running') AND COALESCE(p.policy, '') != 'paused'",
             )?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             Ok(rows
@@ -158,6 +162,90 @@ pub fn resume_interrupted_scans(engine: &Engine) -> usize {
         }
     }
     resumed
+}
+
+/// 检查与断点对应的真实任务、资源库及挂载目录。读盘前与写事务内各检查一次，
+/// 避免处理期间的暂停、换盘或解绑被较晚返回的批次覆盖。
+pub(crate) fn scan_can_resume(
+    conn: &Connection,
+    library_id: &str,
+    cursor: &ScanCheckpointCursor,
+    identity: &str,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM background_jobs j
+            JOIN libraries l USING(library_id)
+            JOIN watch_roots r ON r.library_id = j.library_id AND r.root_id = ?3
+            LEFT JOIN scan_roots s ON s.root_id = r.root_id
+            LEFT JOIN analysis_library_policy p ON p.library_id = j.library_id
+            JOIN job_checkpoints c ON c.library_id = j.library_id AND c.job_type = j.job_type
+            WHERE j.library_id = ?1 AND j.job_id = ?2 AND j.job_type = 'quick_scan'
+              AND l.merge_state = 'active' AND COALESCE(p.policy, '') != 'paused'
+              AND j.status IN ('queued', 'running') AND c.phase = 'scanning'
+              AND r.abs_path = ?4 AND r.is_online = 1 AND (s.identity IS NULL OR s.identity = ?5)
+              AND CASE WHEN json_valid(c.cursor_json) THEN
+                   json_extract(c.cursor_json, '$.scan_job_id') = j.job_id
+                   AND json_extract(c.cursor_json, '$.root_id') = r.root_id
+                   AND json_extract(c.cursor_json, '$.abs_path') = r.abs_path END
+        )",
+        params![library_id, cursor.scan_job_id, cursor.root_id, cursor.abs_path, identity],
+        |r| r.get(0),
+    )?)
+}
+
+/// 断点数量按图库/类型组合受限，绝不能拿同一图库另一条扫描任务的断点重试。
+pub(crate) fn retry_scan(
+    tx: &rusqlite::Transaction<'_>,
+    library_id: &str,
+    job_id: &str,
+    status: &str,
+    now: &str,
+) -> Result<()> {
+    let cursor = load_checkpoint(tx, library_id, "quick_scan")?
+        .filter(|cp| matches!(cp.phase.as_str(), "failed" | "scanning"))
+        .and_then(|cp| serde_json::from_str::<ScanCheckpointCursor>(&cp.cursor_json).ok())
+        .filter(|cursor| cursor.scan_job_id == job_id)
+        .ok_or_else(|| anyhow::anyhow!("INVALID_PARAMS"))?;
+    let changed = tx.execute(
+        "UPDATE background_jobs SET status = ?1, failed_items = 0, error_message = NULL,
+            current_item_label = '等待从断点继续扫描', updated_at = ?2
+         WHERE job_id = ?3 AND library_id = ?4 AND job_type = 'quick_scan'
+           AND status IN ('paused', 'failed', 'queued', 'running')
+           AND EXISTS (SELECT 1 FROM watch_roots r WHERE r.library_id = ?4 AND r.root_id = ?5 AND r.abs_path = ?6)",
+        params![status, now, job_id, library_id, cursor.root_id, cursor.abs_path],
+    )?;
+    anyhow::ensure!(changed == 1, "INVALID_PARAMS");
+    tx.execute(
+        "UPDATE job_checkpoints SET phase = 'scanning', updated_at = ?1
+         WHERE library_id = ?2 AND job_type = 'quick_scan'",
+        params![now, library_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn fail_resumed_scan(
+    conn: &mut Connection,
+    library_id: &str,
+    cursor: &ScanCheckpointCursor,
+    identity: &str,
+) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if scan_can_resume(&tx, library_id, cursor, identity)? {
+        let now = Database::now();
+        tx.execute(
+            "UPDATE job_checkpoints SET phase = 'failed', updated_at = ?1
+             WHERE library_id = ?2 AND job_type = 'quick_scan'",
+            params![now, library_id],
+        )?;
+        tx.execute(
+            "UPDATE background_jobs SET status = 'failed', updated_at = ?1,
+                error_message = '恢复扫描失败，请重试' WHERE job_id = ?2",
+            params![now, cursor.scan_job_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn jobs_signature(jobs: &[Value]) -> String {

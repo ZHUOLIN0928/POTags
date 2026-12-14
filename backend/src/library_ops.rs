@@ -63,7 +63,10 @@ impl Engine {
             let batch = stream.next_batch(SCAN_COMMIT_BATCH_SIZE, Some(remaining));
             let done_now = stream.is_done();
             if !batch.is_empty() || done_now {
-                total_inserted += self.commit_mount_batch(&p.library_id, &root_id, &scan_job_id, &batch, &stream)?;
+                let Some(count) = self.commit_mount_batch(&p.library_id, &root_id, &scan_job_id, &batch, &stream, None)? else {
+                    break;
+                };
+                total_inserted += count;
             }
             if done_now || started.elapsed() >= INITIAL_SYNC_BUDGET { break; }
         }
@@ -81,8 +84,9 @@ impl Engine {
                     };
                     if !root_alive { break; }
                     let batch = stream.next_batch(SCAN_COMMIT_BATCH_SIZE, None);
-                    match bg_engine.commit_mount_batch(&bg_lib_id, &bg_root_id, &bg_job_id, &batch, &stream) {
-                        Ok(added) => bg_total += added,
+                    match bg_engine.commit_mount_batch(&bg_lib_id, &bg_root_id, &bg_job_id, &batch, &stream, None) {
+                        Ok(Some(added)) => bg_total += added,
+                        Ok(None) => break,
                         Err(err) => {
                             eprintln!("[potagsd] background scan batch failed root={bg_abs_path}: {err:#}");
                             let db = bg_engine.db.lock().unwrap();
@@ -107,20 +111,26 @@ impl Engine {
         scan_job_id: &str,
         batch: &[scanner::ScannedFile],
         stream: &scanner::StreamingRootScanner,
-    ) -> Result<i64> {
+        recovery: Option<&crate::job_checkpoints::ScanCheckpointCursor>,
+    ) -> Result<Option<i64>> {
         let finished = stream.is_done();
         stream.check_online()?;
         let mut db = self.db.lock().unwrap();
         let now = Database::now();
         // 持锁后再次确认 watch_root 仍存在，避免扫盘读盘间隙目录被解绑后撞 FOREIGN KEY constraint failed
-        if !row_exists(&db.conn, "SELECT 1 FROM watch_roots WHERE root_id = ?1", root_id)? {
+        if recovery.is_none() && !row_exists(&db.conn, "SELECT 1 FROM watch_roots WHERE root_id = ?1", root_id)? {
             let _ = db.conn.execute(
                 "UPDATE background_jobs SET status = 'completed', current_item_label = '目录已解绑，扫描终止', updated_at = ?1 WHERE job_id = ?2",
                 params![now, scan_job_id],
             );
-            return Ok(0);
+            return Ok(None);
         }
         let tx = db.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(cursor) = recovery {
+            if !crate::job_checkpoints::scan_can_resume(&tx, library_id, cursor, &stream.snapshot.key)? {
+                return Ok(None);
+            }
+        }
         let count = if batch.is_empty() {
             0
         } else {
@@ -134,7 +144,12 @@ impl Engine {
                     params![now, root_id],
                 )?;
             }
-            let _ = crate::job_checkpoints::clear_checkpoint(&tx, library_id, "quick_scan");
+            // 同库另一个目录刚完成扫描时，不能清掉本任务之外的断点。
+            tx.execute(
+                "DELETE FROM job_checkpoints WHERE library_id = ?1 AND job_type = 'quick_scan'
+                   AND CASE WHEN json_valid(cursor_json) THEN json_extract(cursor_json, '$.scan_job_id') END = ?2",
+                params![library_id, scan_job_id],
+            )?;
             tx.execute(
                 "UPDATE background_jobs
                  SET total_items = total_items + ?1,
@@ -161,33 +176,25 @@ impl Engine {
                  WHERE job_id = ?4",
                 params![count, label, now, scan_job_id],
             )?;
-            let root_abs: String = tx
-                .query_row("SELECT abs_path FROM watch_roots WHERE root_id = ?1", [root_id], |r| r.get(0))
-                .unwrap_or_default();
+            let root_abs: String = tx.query_row(
+                "SELECT abs_path FROM watch_roots WHERE root_id = ?1", [root_id], |r| r.get(0),
+            )?;
             let cursor = crate::job_checkpoints::ScanCheckpointCursor {
                 root_id: root_id.to_string(),
                 abs_path: root_abs,
                 scan_job_id: scan_job_id.to_string(),
                 remaining_dirs: stream.remaining_dirs(),
             };
-            if let Ok(cursor_str) = serde_json::to_string(&cursor) {
-                let (proc_now, tot_now): (i64, i64) = tx
-                    .query_row(
-                        "SELECT processed_items, total_items FROM background_jobs WHERE job_id = ?1",
-                        [scan_job_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .unwrap_or((count, count));
-                let _ = crate::job_checkpoints::save_checkpoint(
-                    &tx,
-                    library_id,
-                    "quick_scan",
-                    "scanning",
-                    &cursor_str,
-                    proc_now,
-                    tot_now,
-                );
-            }
+            // 进度、资产和断点必须同时落库；断点写入失败时整批回滚。
+            let cursor_str = serde_json::to_string(&cursor)?;
+            let (proc_now, tot_now): (i64, i64) = tx.query_row(
+                "SELECT processed_items, total_items FROM background_jobs WHERE job_id = ?1",
+                [scan_job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            crate::job_checkpoints::save_checkpoint(
+                &tx, library_id, "quick_scan", "scanning", &cursor_str, proc_now, tot_now,
+            )?;
         }
         tx.commit()?;
         for (kind, title) in [
@@ -202,7 +209,7 @@ impl Engine {
         if crate::siglip2::vision_available() {
             self.enqueue_or_merge_job(&db, library_id, "semantic_embed", "SigLIP2 开放语义向量", count)?;
         }
-        Ok(count)
+        Ok(Some(count))
     }
 
     fn enqueue_or_merge_job(
@@ -241,46 +248,50 @@ impl Engine {
         library_id: &str,
         cursor: crate::job_checkpoints::ScanCheckpointCursor,
     ) -> Result<bool> {
-        let root_path = Path::new(&cursor.abs_path);
-        if !root_path.is_dir() {
-            return Ok(false);
-        }
         let Some(scan_guard) = self.try_begin_root_scan(&cursor.root_id) else {
             return Ok(false);
         };
-        let dirs: Vec<std::path::PathBuf> = cursor
-            .remaining_dirs
-            .iter()
-            .map(std::path::PathBuf::from)
-            .collect();
+        let root_path = Path::new(&cursor.abs_path);
+        let Some(identity) = crate::scan_cache::root_key(root_path) else {
+            return Ok(false);
+        };
+        if !self.with_read_conn(|conn| {
+            crate::job_checkpoints::scan_can_resume(conn, library_id, &cursor, &identity)
+        })? {
+            return Ok(false);
+        }
+        let dirs: Vec<std::path::PathBuf> = cursor.remaining_dirs.iter().map(Into::into).collect();
+        if dirs.iter().any(|p| !p.strip_prefix(root_path).is_ok_and(|rel| {
+            rel.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+        })) {
+            return Ok(false);
+        }
         let mut stream = scanner::StreamingRootScanner::from_dirs(root_path.to_path_buf(), dirs)?;
+        if stream.snapshot.key != identity {
+            return Ok(false);
+        }
         let bg_engine = self.clone();
         let bg_lib_id = library_id.to_string();
-        let bg_root_id = cursor.root_id;
-        let bg_job_id = cursor.scan_job_id;
-        let bg_abs = cursor.abs_path;
         std::thread::spawn(move || {
             let _guard = scan_guard;
             while !stream.is_done() {
-                let root_alive = bg_engine
-                    .with_read_conn(|conn| {
-                        row_exists(conn, "SELECT 1 FROM watch_roots WHERE root_id = ?1", &bg_root_id)
-                    })
-                    .unwrap_or(false);
-                if !root_alive {
-                    break;
-                }
                 let batch = stream.next_batch(SCAN_COMMIT_BATCH_SIZE, None);
-                if let Err(err) = bg_engine.commit_mount_batch(&bg_lib_id, &bg_root_id, &bg_job_id, &batch, &stream) {
-                    eprintln!("[potagsd] checkpoint scan resume failed root={bg_abs}: {err:#}");
-                    if let Ok(db) = bg_engine.db.lock() {
-                        let _ = db.conn.execute(
-                            "UPDATE job_checkpoints SET phase = 'failed', updated_at = ?1
-                             WHERE library_id = ?2 AND job_type = 'quick_scan'",
-                            params![Database::now(), &bg_lib_id],
-                        );
+                match bg_engine.commit_mount_batch(
+                    &bg_lib_id, &cursor.root_id, &cursor.scan_job_id, &batch, &stream, Some(&cursor),
+                ) {
+                    Ok(Some(_)) => (),
+                    Ok(None) => break,
+                    Err(err) => {
+                        // 断连保留 scanning 断点，下轮检测到原盘时自动恢复。其他错误显式等待重试。
+                        if err.to_string() != "ROOT_OFFLINE" {
+                            if let Ok(mut db) = bg_engine.db.lock() {
+                                let _ = crate::job_checkpoints::fail_resumed_scan(
+                                    &mut db.conn, &bg_lib_id, &cursor, &identity,
+                                );
+                            }
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         });

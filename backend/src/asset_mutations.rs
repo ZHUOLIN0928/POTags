@@ -284,6 +284,15 @@ impl Engine {
             [library_id],
             |r| r.get(0),
         )?;
+        if job_type == "quick_scan" {
+            let job_id = target_job_id.ok_or_else(|| anyhow!("INVALID_PARAMS"))?;
+            ensure!(!force_all, "INVALID_PARAMS");
+            crate::job_checkpoints::retry_scan(tx, library_id, job_id, status, &now)?;
+            return Ok(json!({
+                "job_id":job_id, "job_type":job_type, "force_all":false,
+                "online_total":online_total, "cleared_capabilities":0, "status":status
+            }));
+        }
         let asset_scope_sql = "SELECT DISTINCT a.asset_id
              FROM logical_assets a
              JOIN file_instances f ON f.asset_id = a.asset_id
