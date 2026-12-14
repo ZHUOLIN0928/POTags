@@ -63,8 +63,10 @@ pub(crate) fn select_batch(
     )?;
     // 副本可能来自稍后加入的另一块盘，不一定在候选窗口内。按 asset_id 索引查找。
     let mut copies = conn.prepare(&format!(
-        "SELECT r.abs_path, f.rel_path {ELIGIBLE}
-           AND f.asset_id = ?2 ORDER BY f.created_at, f.file_id LIMIT ?3"
+        "SELECT r.abs_path, f.rel_path, f.blake3_hash {ELIGIBLE}
+           AND f.asset_id = ?2
+         ORDER BY CASE WHEN f.asset_id = 'b3:' || f.blake3_hash THEN 0 ELSE 1 END,
+                  f.created_at, f.file_id LIMIT ?3"
     ))?;
     let mut batch = Vec::<PendingVideo>::new();
     for id in ids {
@@ -73,10 +75,19 @@ pub(crate) fn select_batch(
             continue;
         }
         let mut paths = Vec::new();
+        let mut digest = None;
         for row in copies.query_map(params![library_id, asset_id, MAX_COPIES], |r| {
-            Ok(PathBuf::from(r.get::<_, String>(0)?).join(r.get::<_, String>(1)?))
+            let path = PathBuf::from(r.get::<_, String>(0)?).join(r.get::<_, String>(1)?);
+            Ok((path, r.get::<_, Option<String>>(2)?))
         })? {
-            let path = row?;
+            // 原路径上的文件可能已被替换。旧库仍可处理首选文件，但只有完整
+            // BLAKE3 相同的副本才能替代它，不能仅凭相同的逻辑 ID 切换内容。
+            let (path, hash) = row?;
+            if paths.is_empty() {
+                digest = hash.filter(|h| !h.is_empty());
+            } else if digest.is_none() || digest != hash {
+                continue;
+            }
             if !paths.contains(&path) {
                 paths.push(path);
             }
@@ -118,8 +129,8 @@ mod tests {
         conn.execute(
             "INSERT INTO file_instances
                 (file_id,asset_id,watch_root_id,rel_path,role,mime_type,byte_size,mtime_ns,
-                 quick_hash,hash_state,created_at)
-             VALUES (?1,?2,?3,?1,'primary','video/mp4',1,1,'q','verified',?1)",
+                 quick_hash,hash_state,created_at,blake3_hash)
+             VALUES (?1,?2,?3,?1,'primary','video/mp4',1,1,'q','verified',?1,?2)",
             params![file, id, root],
         )?;
         Ok(())
@@ -181,6 +192,25 @@ mod tests {
         assert_eq!(id, "A");
         assert_eq!(result, Some(42));
         assert_eq!(visits, [Path::new("/one/01"), Path::new("/two/10")]);
+        Ok(())
+    }
+
+    #[test]
+    fn prefer_canonical_content_and_never_substitute_a_different_digest() -> Result<()> {
+        let conn = database()?;
+        copy(&conn, "b3:original", "a", "01")?;
+        copy(&conn, "b3:original", "b", "02")?;
+        copy(&conn, "b3:original", "b", "03")?;
+        conn.execute_batch(
+            "UPDATE file_instances SET blake3_hash = CASE file_id
+                WHEN '01' THEN 'replacement' WHEN '02' THEN 'original' END;",
+        )?;
+        let mut batch = select_batch(&conn, "l", 1, false)?;
+        assert_eq!(batch.pop().unwrap().paths, [Path::new("/two/02")]);
+        // Missing/mismatched hashes do not starve legacy single-copy assets.
+        conn.execute("UPDATE watch_roots SET is_online=0 WHERE root_id='b'", [])?;
+        let mut batch = select_batch(&conn, "l", 1, false)?;
+        assert_eq!(batch.pop().unwrap().paths, [Path::new("/one/01")]);
         Ok(())
     }
 
