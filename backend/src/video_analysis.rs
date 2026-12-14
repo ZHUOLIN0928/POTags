@@ -4,8 +4,12 @@ use crate::{
     scheduler::{advance_job, pending_asset_paths},
     scheduler_writers::par_map,
     siglip2,
-    speech_asr::{self, VideoTranscript},
-    video_io::{self, VideoProbe},
+    speech_asr::VideoTranscript,
+    video_io::{
+        self,
+        audio::{analyze_audio, has_audio_overlap},
+        VideoProbe,
+    },
     video_persist::persist_analyzed_video_with_faces,
     video_pipeline, vision_ocr, Engine,
 };
@@ -75,16 +79,7 @@ struct VideoPhase1 {
 fn extract_video_phase1(path: &Path, unloaded_for_vision: &AtomicBool) -> Result<VideoPhase1> {
     let probe = video_io::probe(path)?;
     let extraction = video_pipeline::extract_keyframe_segments(path, &probe)?;
-    let audio_ranges = if probe.has_audio {
-        video_io::extract_audio_activity(path, 128)
-    } else {
-        Vec::new()
-    };
-    let transcript = speech_asr::transcribe_video_offline(
-        path,
-        probe.duration_ms,
-        probe.has_audio && !audio_ranges.is_empty(),
-    );
+    let (audio_ranges, transcript) = analyze_audio(path, &probe, video_io::checked_audio_activity);
 
     let mut all_ocr: Vec<String> = Vec::new();
     let mut seg_ocrs: Vec<String> = Vec::with_capacity(extraction.segments.len());
@@ -215,7 +210,7 @@ fn analyze_video_batch_phase2(batch: Vec<VideoPhase1>, workers: usize) -> Vec<An
                     vec_count += 1;
                 }
             }
-            let has_audio = p1.audio_ranges.iter().any(|&(a0, a1)| a1 >= seg.start_ms && a0 <= seg.end_ms);
+            let has_audio = has_audio_overlap(&p1.audio_ranges, seg.start_ms, seg.end_ms);
             segments.push(AnalyzedSegment {
                 start_ms: seg.start_ms,
                 end_ms: seg.end_ms,

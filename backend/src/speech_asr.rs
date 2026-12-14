@@ -230,7 +230,7 @@ fn join_tokens(parts: &[String]) -> String {
     out
 }
 
-fn empty_transcript(status: &str, locale: &str) -> VideoTranscript {
+pub(crate) fn empty_transcript(status: &str, locale: &str) -> VideoTranscript {
     VideoTranscript {
         status: status.to_string(),
         locale: locale.to_string(),
