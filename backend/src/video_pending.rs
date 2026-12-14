@@ -39,28 +39,31 @@ pub(crate) fn select_batch(
     max: usize,
     use_semantic: bool,
 ) -> Result<Vec<PendingVideo>> {
-    let (vcap, vver) = CAP_VIDEO_TIMELINE;
-    let (scap, sver) = CAP_VIDEO_SIGLIP2;
+    // 与旧查询一样只拼入固定的能力常量；库 ID 等运行时数据仍使用绑定参数。
+    let missing = |(cap, version): (&str, &str)| {
+        format!(
+            "NOT EXISTS (
+                 SELECT 1 FROM analysis_capability_state c
+                 WHERE c.asset_id = f.asset_id AND c.capability = '{cap}' AND c.model_version = '{version}'
+                   AND c.status IN ('done', 'failed')
+             )"
+        )
+    };
+    let timeline = missing(CAP_VIDEO_TIMELINE);
+    let semantic = if use_semantic {
+        format!(" OR {}", missing(CAP_VIDEO_SIGLIP2))
+    } else {
+        String::new()
+    };
     // 只在小窗口内去重，不对整个媒体库 GROUP BY。重复副本异常多时允许本批少取。
     let sql = format!(
         "SELECT f.asset_id {ELIGIBLE}
-           AND (NOT EXISTS (
-                 SELECT 1 FROM analysis_capability_state c
-                 WHERE c.asset_id = f.asset_id AND c.capability = ?3 AND c.model_version = ?4
-                   AND c.status IN ('done', 'failed')
-             ) OR (?5 AND NOT EXISTS (
-                 SELECT 1 FROM analysis_capability_state c
-                 WHERE c.asset_id = f.asset_id AND c.capability = ?6 AND c.model_version = ?7
-                   AND c.status IN ('done', 'failed')
-             )))
-         ORDER BY f.created_at, f.file_id LIMIT ?2"
+           AND ({timeline}{semantic})
+         ORDER BY f.created_at LIMIT ?2"
     );
     let mut candidates = conn.prepare(&sql)?;
     let limit = max.saturating_mul(MAX_COPIES).min(i64::MAX as usize) as i64;
-    let ids = candidates.query_map(
-        params![library_id, limit, vcap, vver, use_semantic, scap, sver],
-        |row| row.get::<_, String>(0),
-    )?;
+    let ids = candidates.query_map(params![library_id, limit], |row| row.get::<_, String>(0))?;
     // 副本可能来自稍后加入的另一块盘，不一定在候选窗口内。按 asset_id 索引查找。
     let mut copies = conn.prepare(&format!(
         "SELECT r.abs_path, f.rel_path, f.blake3_hash {ELIGIBLE}
