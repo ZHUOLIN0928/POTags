@@ -43,7 +43,7 @@ def check_timeline(name, timeline):
         require(len(ranges) == len(TONES), f"expected two tone intervals, got {ranges}")
         for (start, stop), (a, b) in zip(ranges, TONES):
             require(0 <= start < stop <= timeline["duration_ms"] and start < b and stop > a
-                    and abs(start - a) <= 500 and abs(stop - b) <= 500, f"audio bounds {ranges}")
+                    and abs(start - a) <= 125 and abs(stop - b) <= 125, f"audio bounds {ranges}")
     else:
         require(not ranges, f"{name}: unexpected audio activity")
 

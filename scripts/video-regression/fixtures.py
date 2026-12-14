@@ -22,7 +22,12 @@ def require(condition, message):
 
 
 def hashes(media):
-    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(media.iterdir())}
+    result = {}
+    for name in sorted([*CASES, BROKEN]):
+        path = media / name
+        require(not path.is_symlink() and path.is_file(), f"missing or replaced fixture: {name}")
+        result[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return result
 
 
 def ffmpeg(*args):

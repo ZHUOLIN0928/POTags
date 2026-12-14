@@ -33,6 +33,12 @@ class TimelineChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "two tone"):
             check_timeline("cuts.mp4", self.tl)
 
+    def test_spurious_extra_window(self):
+        self.tl["audio_activity_segments"][0][1] = 2500
+        self.tl["segments"][1]["has_audio_activity"] = True
+        with self.assertRaisesRegex(ValueError, "audio bounds"):
+            check_timeline("cuts.mp4", self.tl)
+
     def test_out_of_bounds(self):
         self.tl["segments"][-1]["end_ms"] = 5750
         with self.assertRaisesRegex(ValueError, "out-of-bounds"):
