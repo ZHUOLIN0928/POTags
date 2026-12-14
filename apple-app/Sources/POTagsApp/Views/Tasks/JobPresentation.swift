@@ -3,12 +3,6 @@ import POTagsCore
 /// Keep the popover and the full queue consistent, including empty jobs and
 /// batches that have iterated all items but still contain failures.
 extension BackgroundJob {
-    var isFinishedSuccessfully: Bool {
-        status == .completed && failedItems == 0
-    }
-
-    var needsAttention: Bool { status == .failed || failedItems > 0 }
-
     private var displayOrder: Int {
         if status == .running { return 0 }
         if needsAttention { return 1 }
@@ -19,6 +13,15 @@ extension BackgroundJob {
         if displayOrder != other.displayOrder { return displayOrder < other.displayOrder }
         if progress != other.progress { return progress > other.progress }
         return jobId < other.jobId
+    }
+
+    var spokenProgress: String {
+        if isTerminalFailure { return failedItems > 0 ? "需重试，失败 \(failedItems) 项" : "需重试" }
+        if status == .running, totalItems > 0 {
+            let failure = failedItems > 0 ? "，失败 \(failedItems) 项" : ""
+            return "运行中，已处理 \(processedItems) 项，共 \(totalItems) 项\(failure)"
+        }
+        return status.displayName
     }
 
     var countLabel: String {

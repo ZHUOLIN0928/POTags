@@ -29,7 +29,8 @@ public extension AppStore {
                 }
                 let completedJobs = await self.localBackend.tickBackgroundJobs()
                 await self.refreshJobs()
-                for job in completedJobs {
+                guard !Task.isCancelled, self.activeLibraryId == libraryID, self.dataSourceMode == mode else { break }
+                for job in completedJobs where job.isFinishedSuccessfully {
                     let msg = job.totalItems > 0
                         ? "\(job.title)已完成 · 共 \(job.totalItems) 项"
                         : "\(job.title)已完成"
@@ -41,15 +42,16 @@ public extension AppStore {
     }
 
     /// 拉取 `potagsd` 真实任务进度并与本地任务队列合并（优先活跃未完成任务，清晰呈现闲时/全力状态）
-    func mergeDaemonJobsIntoLocalStatus(_ base: JobsStatusResult) async -> JobsStatusResult {
-        guard dataSourceMode == .localFolder,
-              rpcConnected,
-              let libId = daemonBridge.daemonLibraryId else {
-            return base
-        }
-
-        guard let daemonStatus = try? await rpcBackend.jobsStatus(JobsStatusParams(libraryId: libId)) else {
-            return base
+    func mergeDaemonJobsIntoLocalStatus(_ base: JobsStatusResult, daemonStatus: JobsStatusResult?) -> JobsStatusResult {
+        guard dataSourceMode == .localFolder else { return base }
+        var mergedJobs = base.jobs.filter { $0.jobType != "video_timeline" }
+        guard let daemonStatus, let libId = daemonBridge.daemonLibraryId else {
+            daemonBridge.daemonJobs = []
+            return JobsStatusResult(
+                globalPolicy: base.globalPolicy, overallProgress: base.overallProgress,
+                activeSummary: base.activeSummary, resourceBudget: base.resourceBudget,
+                modelsStatus: base.modelsStatus, jobs: mergedJobs
+            )
         }
 
         daemonBridge.daemonJobs = daemonStatus.jobs
@@ -58,13 +60,11 @@ public extension AppStore {
         }
         let daemonByType = DaemonJobAggregator.aggregateByType(daemonStatus.jobs)
 
-        var mergedJobs = base.jobs
-
         if let semJob = daemonByType["semantic_embed"] {
             let sigStatus = (daemonStatus.modelsStatus ?? daemonBridge.daemonModelsStatus)?.status(forKey: "siglip2")
             let sigInstalled = sigStatus?.installed ?? modelDownloads.isReady(.siglip2)
             let sigEnabled = sigStatus?.enabled ?? performancePrefs.enableSigLIP2Pack
-            let realStatus: JobStatus = (!sigInstalled || !sigEnabled) && semJob.processedItems < semJob.totalItems
+            let realStatus: JobStatus = !semJob.isTerminalFailure && (!sigInstalled || !sigEnabled) && semJob.processedItems < semJob.totalItems
                 ? .paused
                 : semJob.status
             let isWaitingIdle = (realStatus == .queued || realStatus == .running)
@@ -84,8 +84,8 @@ public extension AppStore {
                 if realStatus == .completed && semJob.failedItems == 0 {
                     return "SigLIP2 开放语义与物体索引已就绪（\(semJob.processedItems)/\(semJob.totalItems)）"
                 }
-                if realStatus == .failed {
-                    return "语义识别存在失败项（已成 \(semJob.processedItems)/\(semJob.totalItems)）\(failSuffix)"
+                if semJob.isTerminalFailure {
+                    return "语义识别存在失败项（已处理 \(semJob.processedItems)/\(semJob.totalItems)）\(failSuffix)"
                 }
                 if realStatus == .paused {
                     return !semJob.currentItemLabel.isEmpty ? semJob.currentItemLabel : "已暂停 · 点击继续或手动触发重新识别"
@@ -108,9 +108,11 @@ public extension AppStore {
                 updatedAt: semJob.updatedAt
             )
             if let idx = mergedJobs.firstIndex(where: { $0.jobId == "job-semantic" || $0.jobType == "semantic_embed" }) {
-                let prev = mergedJobs[idx]
+                let prev = jobsState.status.jobs.first { $0.jobType == "semantic_embed" }
                 mergedJobs[idx] = mapped
-                announceDaemonJobCompletionIfNeeded(jobKey: "semantic_embed:\(libId)", wasCompleted: prev.status == .completed, nowJob: mapped)
+                if let prev {
+                    announceDaemonJobCompletionIfNeeded(jobKey: "semantic_embed:\(libId)", wasCompleted: prev.isFinishedSuccessfully, nowJob: mapped)
+                }
             } else {
                 mergedJobs.insert(mapped, at: 0)
             }
@@ -126,7 +128,7 @@ public extension AppStore {
                 totalItems: hashJob.totalItems,
                 processedItems: hashJob.processedItems,
                 failedItems: hashJob.failedItems,
-                currentItemLabel: hashJob.status == .completed
+                currentItemLabel: hashJob.isFinishedSuccessfully
                     ? "已完成 \(hashJob.processedItems) 项文件指纹校验"
                     : (!hashJob.currentItemLabel.isEmpty ? hashJob.currentItemLabel : "后台校验 BLAKE3 指纹 (\(hashJob.processedItems)/\(hashJob.totalItems))"),
                 updatedAt: hashJob.updatedAt
@@ -148,7 +150,7 @@ public extension AppStore {
                 totalItems: thumbJob.totalItems,
                 processedItems: thumbJob.processedItems,
                 failedItems: thumbJob.failedItems,
-                currentItemLabel: thumbJob.status == .completed
+                currentItemLabel: thumbJob.isFinishedSuccessfully
                     ? "离线缩略图已全部就绪"
                     : (!thumbJob.currentItemLabel.isEmpty ? thumbJob.currentItemLabel : "正在生成 ≤512px 离线缩略图"),
                 updatedAt: thumbJob.updatedAt
@@ -160,45 +162,13 @@ public extension AppStore {
             }
         }
 
-        let videoTotal = cachedAllAssets.filter { $0.mediaKind == .video }.count
-        if videoTotal > 0, let sourceJob = daemonByType["video_timeline"] ?? daemonByType["ocr_extract"] {
-            let effectiveSem = mergedJobs.first(where: { $0.jobType == "semantic_embed" })
-            let vStatus: JobStatus = sourceJob.jobType == "video_timeline"
-                ? sourceJob.status
-                : (effectiveSem?.status == .paused && sourceJob.status != .completed ? .paused : sourceJob.status)
-            let ratio = Double(sourceJob.processedItems) / Double(max(1, sourceJob.totalItems))
-            let estimatedVideoDone = vStatus == .completed
-                ? videoTotal
-                : min(videoTotal, Int((ratio * Double(videoTotal)).rounded(.down)))
-            let isWaitingIdle = (vStatus == .queued || vStatus == .running)
-                && sourceJob.schedulePolicy == .idleOnly
-                && daemonStatus.globalPolicy != .immediate
-            let vLabel: String = {
-                if vStatus == .completed { return "已完成 \(videoTotal) 段视频抽帧、时间轴与语义索引" }
-                if vStatus == .paused { return "已暂停 · 等待语义模型就绪或手动继续" }
-                if isWaitingIdle {
-                    return "闲时推进中（空闲 \(performancePrefs.idleThresholdSeconds) 秒自动继续 · 点右上「全力」立即解析）"
-                }
-                return "AVFoundation 关键帧抽帧与时间轴语义索引 (\(estimatedVideoDone)/\(videoTotal))"
-            }()
-            let videoJob = BackgroundJob(
-                jobId: "job-video-timeline",
-                jobType: "video_timeline",
-                title: "视频时间轴与语义解析",
-                status: vStatus,
-                schedulePolicy: sourceJob.schedulePolicy,
-                totalItems: videoTotal,
-                processedItems: estimatedVideoDone,
-                failedItems: 0,
-                currentItemLabel: vLabel,
-                updatedAt: sourceJob.updatedAt
-            )
-            if let idx = mergedJobs.firstIndex(where: { $0.jobId == "job-video-timeline" }) {
-                let prev = mergedJobs[idx]
-                mergedJobs[idx] = videoJob
-                announceDaemonJobCompletionIfNeeded(jobKey: "video_timeline:\(libId)", wasCompleted: prev.status == .completed, nowJob: videoJob)
-            } else {
-                mergedJobs.insert(videoJob, at: min(3, mergedJobs.count))
+        if let videoJob = JobQueuePresentation.videoRow(from: daemonByType["video_timeline"]) {
+            let previous = jobsState.status.jobs.first { $0.jobType == "video_timeline" }
+            mergedJobs.insert(videoJob, at: min(3, mergedJobs.count))
+            if let previous {
+                announceDaemonJobCompletionIfNeeded(
+                    jobKey: "video_timeline:\(libId)", wasCompleted: previous.isFinishedSuccessfully, nowJob: videoJob
+                )
             }
         }
 
@@ -218,12 +188,13 @@ public extension AppStore {
             overallProgress: base.overallProgress,
             activeSummary: base.activeSummary,
             resourceBudget: mergedBudget,
+            modelsStatus: daemonStatus.modelsStatus,
             jobs: mergedJobs
         )
     }
 
     private func announceDaemonJobCompletionIfNeeded(jobKey: String, wasCompleted: Bool, nowJob: BackgroundJob) {
-        guard !wasCompleted, nowJob.status == .completed, nowJob.totalItems > 0 else { return }
+        guard !wasCompleted, nowJob.isFinishedSuccessfully, nowJob.totalItems > 0 else { return }
         guard daemonBridge.announcedCompletedDaemonJobKeys.insert(jobKey).inserted else { return }
         showSuccessToast("\(nowJob.title)已完成 · 共 \(nowJob.totalItems) 项")
     }
@@ -342,16 +313,24 @@ public extension AppStore {
 
     /// 手动触发全库重新做一遍语义识别（`forceAll: true`）或仅补做缺失与失败项（`forceAll: false`）
     func reanalyzeSemanticIndex(forceAll: Bool) async {
+        guard dataSourceMode != .goldenFixtures, !jobsState.statusUnavailable, !Task.isCancelled,
+              jobsState.status.globalPolicy != .paused else { return }
         modelDownloads.refresh(modelDir: resolveDaemonModelDir())
         guard modelDownloads.inventory.siglip2Ready else {
             showToast("SigLIP2 语义模型未就绪，请先在「设置 → 本地模型」下载后再试", isError: true)
             return
         }
 
-        if !rpcConnected || daemonBridge.daemonLibraryId == nil || (daemonBridge.daemonRoots.isEmpty && !watchRoots.isEmpty) {
+        let initial = jobScope
+        if dataSourceMode == .localFolder,
+           !rpcConnected || daemonBridge.daemonLibraryId == nil || (daemonBridge.daemonRoots.isEmpty && !watchRoots.isEmpty) {
             await syncLocalLibraryToDaemon(rootPaths: watchRoots.map(\.absPath))
         }
-        guard rpcConnected, let libId = daemonBridge.daemonLibraryId else {
+        guard !Task.isCancelled, initial.session == jobScope.session,
+              initial.directory == activeLibraryDbDir, initial.source.library == activeLibraryId,
+              initial.source.mode == dataSourceMode else { return }
+        let scope = jobScope
+        guard rpcConnected, let libId = effectiveDaemonLibraryId else {
             showToast("本地语义引擎未连接，请稍后重试", isError: true)
             return
         }
@@ -360,69 +339,25 @@ public extension AppStore {
             let res = try await rpcBackend.jobsReanalyze(
                 JobsReanalyzeParams(libraryId: libId, jobType: "semantic_embed", forceAll: forceAll)
             )
+            guard !Task.isCancelled, scope == jobScope else { return }
             daemonBridge.announcedCompletedDaemonJobKeys.remove("semantic_embed:\(libId)")
             daemonBridge.announcedCompletedDaemonJobKeys.remove("video_timeline:\(libId)")
             daemonBridge.daemonDetailCache.removeAll()
             await refreshJobs()
+            guard !Task.isCancelled, scope == jobScope else { return }
             ensureJobTickerRunning()
             if res.onlineTotal == 0 {
                 showToast("当前引擎暂无在线媒体目录，请先在设置中链接目录", isError: true)
+            } else if res.status == "paused" || jobsState.status.globalPolicy == .paused {
+                showToast("语义识别已排队，恢复后台任务后继续")
             } else if forceAll {
-                showSuccessToast("已重置语义向量，开始全库重新做语义识别（共 \(res.onlineTotal) 项）")
+                showSuccessToast("已重置语义向量，已排队重新识别（共 \(res.onlineTotal) 项）")
             } else {
                 showSuccessToast("已重新排队补做缺失与失败的语义识别（共 \(res.onlineTotal) 项）")
             }
         } catch {
+            guard !Task.isCancelled, scope == jobScope else { return }
             showToast("触发语义重识别失败：\(error.localizedDescription)", isError: true)
-        }
-    }
-
-    /// 针对后台任务页任意可重跑任务执行手动重识别 / 补跑
-    func reanalyzeJob(_ job: BackgroundJob, forceAll: Bool) async {
-        switch job.jobId {
-        case "job-semantic", "job-video-timeline":
-            await reanalyzeSemanticIndex(forceAll: forceAll)
-        case "job-ocr":
-            startBackgroundAutoOCR(forceAll: forceAll)
-            if rpcConnected, let libId = daemonBridge.daemonLibraryId {
-                _ = try? await rpcBackend.jobsReanalyze(
-                    JobsReanalyzeParams(libraryId: libId, jobType: "ocr_extract", forceAll: forceAll)
-                )
-            }
-            showToast(forceAll ? "已启动全库重新文字识别 (OCR)" : "已继续补做未完成的文字识别")
-        case "job-quality-dedup":
-            startBackgroundQualityAndDedup(forceAll: forceAll)
-            showToast(forceAll ? "已启动全库重新画质与重复检测" : "已继续画质与重复检测")
-        case "job-faces", "job-face-detect":
-            if shouldUseDaemonPeopleAuthority, let libId = effectiveDaemonLibraryId {
-                _ = try? await rpcBackend.jobsReanalyze(
-                    JobsReanalyzeParams(libraryId: libId, jobType: "faces_sface", forceAll: forceAll)
-                )
-                await refreshJobs()
-                ensureJobTickerRunning()
-                showToast(forceAll ? "已重置人脸模型缓存，开始全库重新识别" : "已继续补做未完成的人脸识别")
-            } else {
-                startBackgroundFaceDetection(forceAll: forceAll)
-                showToast(forceAll ? "已启动全库重新人脸识别" : "已继续人脸识别")
-            }
-        case "job-thumbnail-gen":
-            if rpcConnected, let libId = daemonBridge.daemonLibraryId {
-                _ = try? await rpcBackend.jobsReanalyze(
-                    JobsReanalyzeParams(libraryId: libId, jobType: "thumbnail_gen", forceAll: forceAll)
-                )
-                await refreshJobs()
-                ensureJobTickerRunning()
-                showToast("已重新排队生成离线缩略图")
-            }
-        default:
-            if dataSourceMode == .unixSocketRPC {
-                _ = try? await rpcBackend.jobsReanalyze(
-                    JobsReanalyzeParams(libraryId: activeLibraryId, jobType: job.jobType, forceAll: forceAll)
-                )
-                await refreshJobs()
-            } else {
-                await retryJob(jobId: job.jobId)
-            }
         }
     }
 }

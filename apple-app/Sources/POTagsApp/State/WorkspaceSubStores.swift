@@ -417,6 +417,9 @@ public final class ToastState {
 @MainActor
 @Observable
 public final class JobsState {
+    @ObservationIgnored var refreshOrder = JobRefreshOrder()
+    var pendingJobIDs: Set<String> = []
+    var statusUnavailable = false
     public var status: JobsStatusResult = JobsStatusResult(
         globalPolicy: .idleOnly,
         overallProgress: 1.0,
@@ -443,7 +446,7 @@ public final class JobsState {
     }
 
     public var hasFailedJobs: Bool {
-        status.jobs.contains(where: { $0.status == .failed })
+        status.jobs.contains(where: { $0.needsAttention })
     }
 
     public var activeJobCount: Int {

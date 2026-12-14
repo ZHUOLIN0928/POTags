@@ -18,15 +18,19 @@ public struct BackgroundTasksFooterRow: View {
     public var body: some View {
         let jobsState = store.jobsState
         let status = jobsState.status
-        let running = jobsState.runningJob
-        let failed = status.jobs.first(where: { $0.needsAttention })
+        let stale = jobsState.statusUnavailable
         let paused = status.globalPolicy == .paused || (!jobsState.hasRunningOrQueuedJobs && jobsState.hasPausedJobs)
+        let running = paused || stale ? nil : jobsState.runningJob
+        let failed = stale ? nil : status.jobs.first(where: { $0.isTerminalFailure })
+        let summary = stale ? "状态未更新" : status.activeSummary
 
         Button {
             showPopover.toggle()
         } label: {
             HStack(spacing: 10) {
-                if let running, !paused {
+                if stale {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary)
+                } else if let running {
                     ProgressView(value: running.progress)
                         .progressViewStyle(.circular)
                         .controlSize(.small)
@@ -39,7 +43,7 @@ public struct BackgroundTasksFooterRow: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Text(running?.title ?? failed?.title ?? (paused ? "后台任务已暂停" : status.activeSummary))
+                Text(running?.title ?? failed?.title ?? summary)
                     .font(POTagsTheme.fontFootnoteMedium)
                     .lineLimit(1)
                 Spacer(minLength: 4)
@@ -65,9 +69,9 @@ public struct BackgroundTasksFooterRow: View {
         .padding(.horizontal, 8)
         .padding(.bottom, 8)
         .padding(.top, 4)
-        .help("\(status.activeSummary) · \(status.globalPolicy.shortLabel)")
+        .help("\(summary) · \(status.globalPolicy.shortLabel)")
         .accessibilityLabel("后台任务")
-        .accessibilityValue("\(status.activeSummary) · \(status.globalPolicy.shortLabel)")
+        .accessibilityValue("\(summary) · \(status.globalPolicy.shortLabel)")
         .popover(isPresented: $showPopover, arrowEdge: .top) {
             BackgroundTasksPopoverView(store: store, isPresented: $showPopover)
         }
@@ -90,7 +94,7 @@ private struct BackgroundTasksPopoverView: View {
                 Text("后台任务")
                     .font(POTagsTheme.fontBodyStrong)
                 Spacer()
-                Text(status.activeSummary)
+                Text(store.jobsState.statusUnavailable ? "状态未更新" : status.activeSummary)
                     .font(POTagsTheme.fontCaption)
                     .monospacedDigit()
                     .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
@@ -127,6 +131,8 @@ private struct BackgroundTasksPopoverView: View {
                                 }
                                 ProgressView(value: job.progress)
                                     .progressViewStyle(.linear)
+                                    .accessibilityLabel("\(job.title)进度")
+                                    .accessibilityValue(job.spokenProgress)
                                     .tint(job.needsAttention ? Color.red : POTagsTheme.primaryText(for: colorScheme))
                             }
                         }
@@ -206,6 +212,8 @@ private struct BackgroundTasksPopoverView: View {
                     Task { await store.reanalyzeSemanticIndex(forceAll: false) }
                 }
                 .buttonStyle(InlineTextButtonStyle())
+                .disabled(store.jobsState.statusUnavailable || store.dataSourceMode == .goldenFixtures
+                          || status.globalPolicy == .paused)
                 Spacer()
                 Button("查看全部活动") {
                     isPresented = false
