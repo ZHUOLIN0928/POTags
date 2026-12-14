@@ -339,6 +339,11 @@ mod tests {
         {
             let db = engine.db.lock().unwrap();
             let now = crate::db::Database::now();
+            // 已安装模型时挂载会预建一行，移除它以便固定模拟的任务 ID。
+            db.conn.execute(
+                "DELETE FROM background_jobs WHERE library_id = ?1 AND job_type = 'semantic_embed'",
+                [&lib_id],
+            )?;
             // 模拟历史假完成：background_jobs 被写成 completed 2/2，但数据库里实际 0 条语义向量
             db.conn.execute(
                 "INSERT OR REPLACE INTO background_jobs(job_id, library_id, job_type, title, status, schedule_policy, total_items, processed_items, failed_items, current_item_label, created_at, updated_at)
@@ -376,7 +381,26 @@ mod tests {
             .iter()
             .find(|j| j["job_type"] == "semantic_embed")
             .unwrap();
-        assert_eq!(sem_after["status"], "queued");
+        // 入队成功不表示当前设备能执行模型。核实真实存储行，再独立检查对外状态。
+        let db = engine.db.lock().unwrap();
+        let stored: String = db.conn.query_row(
+            "SELECT status FROM background_jobs WHERE job_id = 'job-sem-fake'", [], |r| r.get(0),
+        )?;
+        assert_eq!(stored, "queued");
+        let sibling: String = db.conn.query_row(
+            "SELECT status FROM background_jobs WHERE job_type = 'thumbnail_gen'", [], |r| r.get(0),
+        )?;
+        assert_eq!(sibling, "paused");
+        #[cfg(target_os = "macos")]
+        let available = crate::siglip2::vision_available();
+        #[cfg(not(target_os = "macos"))]
+        let available = false;
+        if available {
+            assert_eq!(sem_after["status"], "queued");
+        } else {
+            assert_eq!(sem_after["status"], "paused");
+            assert!(sem_after["current_item_label"].as_str().unwrap().contains("SigLIP2"));
+        }
         Ok(())
     }
 }

@@ -366,7 +366,9 @@ pub(crate) fn reconcile_jobs_with_db_truth(
             // 模型权重缺失或开关关闭时，绝不允许假报 running / queued
             if kind == "semantic_embed" && (!sem_installed || !sem_enabled) && done + failed < online_total {
                 obj.insert("status".into(), json!("paused"));
-                let msg = if !sem_installed {
+                let msg = if !cfg!(target_os = "macos") {
+                    "当前平台不支持 SigLIP2 模型推理"
+                } else if !sem_installed {
                     "未检测到 SigLIP2 模型文件，请在设置中下载"
                 } else {
                     "已关闭 SigLIP2 模型推理开关"
