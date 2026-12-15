@@ -56,6 +56,7 @@ extension AppStore {
                     limit: 160
                 )
                 guard isCurrent() else { return }
+                recordMatchMetadata(from: fastDaemon.items)
                 batch1Items = mergeRankedSearchItems(
                     primary: batch1Items,
                     secondary: fastDaemon.items,
@@ -101,7 +102,6 @@ extension AppStore {
                     SearchQueryParams(libraryId: libId, query: trimmedQuery, filters: filters, limit: 240, phase: "deep")
                 ) else { return }
                 guard !Task.isCancelled, self.currentSource == source, self.currentAssetRequest == requestToken else { return }
-                self.recordMatchMetadata(from: res.items)
                 deepRes = (res.items, false)
             } else {
                 deepRes = await self.queryDaemonSearchPhase(
@@ -115,6 +115,7 @@ extension AppStore {
             }
 
             guard !deepRes.items.isEmpty else { return }
+            self.recordMatchMetadata(from: deepRes.items)
             let mergedAll = self.mergeRankedSearchItems(
                 primary: baseItemsSnapshot,
                 secondary: deepRes.items,
@@ -125,8 +126,11 @@ extension AppStore {
                 allowedAlbumIds: capturedAllowed,
                 trimmedQuery: trimmedQuery
             )
-            // 若结果集与排序无变化则免重绘
-            if filteredFinal.map(\.assetId) == self.assets.map(\.assetId) {
+            // 深度检索可补回同一视频的时间点，即使顺序完全没有变。
+            if filteredFinal.elementsEqual(self.assets, by: { new, old in
+                new.assetId == old.assetId && new.matchedSegments == old.matchedSegments
+                    && new.matchedSegment == old.matchedSegment
+            }) {
                 return
             }
             await self.commitProjectedAssets(
@@ -196,15 +200,8 @@ extension AppStore {
             }
             localAsset.matchMeta = rpcItem.matchMeta
             localAsset.matchedSegment = rpcItem.matchedSegment
-            if let meta = rpcItem.matchMeta {
-                searchHighlightState.matchMetaByAssetId[localAsset.assetId] = meta
-                if meta.channels.contains("semantic") || meta.channels.contains("personal") {
-                    searchHighlightState.semanticMatchedAssetIds.insert(localAsset.assetId)
-                }
-            }
-            if let seg = rpcItem.matchedSegment {
-                daemonBridge.matchedVideoSegmentsByAssetId[localAsset.assetId] = seg
-            }
+            // Publish metadata only after the caller has checked the request and library.
+            localAsset.matchedSegments = rpcItem.matchedSegments
             mapped.append(localAsset)
         }
         return (mapped, hasMore)
@@ -229,6 +226,11 @@ extension AppStore {
         for (idx, item) in secondary.enumerated() {
             let addScore = item.matchMeta?.score ?? (0.72 / (1.0 + Double(idx) * 0.03))
             if let existing = scoreById[item.assetId] {
+                // Preserve the local identity and file mapping while adopting daemon timing.
+                if item.mediaKind == .video, item.matchedSegment != nil || item.matchedSegments != nil {
+                    itemById[item.assetId]?.matchedSegment = item.matchedSegment
+                    itemById[item.assetId]?.matchedSegments = item.matchedSegments
+                }
                 // 双阶段共振：同时命中词法与语义的照片获得明显加分并合并通道标签
                 scoreById[item.assetId] = max(existing, addScore) + 0.28 * min(existing, addScore)
                 if let newMeta = item.matchMeta {

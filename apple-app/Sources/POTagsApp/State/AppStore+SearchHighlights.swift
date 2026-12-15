@@ -274,8 +274,9 @@ public extension AppStore {
 
         // 包 D 9.4：消费搜视频直出的 `matched_segment`，免二次请求直接展示精准跳转时间戳角标
         if asset.mediaKind == .video,
-           let directSeg = asset.matchedSegment ?? daemonBridge.matchedVideoSegmentsByAssetId[asset.assetId] {
-            let ts = VideoTimelineSegmentPresentation.formatTimestamp(ms: directSeg.startMs)
+           let directSeg = asset.videoSearchJumps.first ?? daemonBridge.matchedVideoSegmentsByAssetId[asset.assetId],
+           directSeg.isValidJump(durationMs: asset.durationMs) {
+            let ts = VideoTimelineSegmentPresentation.formatTimestamp(ms: directSeg.jumpMs)
             let prefix: String = {
                 switch directSeg.source {
                 case "asr_transcript": return "字幕"

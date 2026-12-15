@@ -9,7 +9,6 @@ use std::{
 
 pub(crate) const PHASH_NEAR_MAX_DIST: u32 = 10;
 const DHASH_NEAR_MAX_DIST: u32 = 12;
-const EXACT_HASH_MAX_DIST: u32 = 2;
 const SEMANTIC_NEAR_MIN_COSINE: f32 = 0.85;
 
 struct CachedHashIndex {
@@ -40,9 +39,9 @@ pub(crate) fn recompute_duplicate_groups(
     now: &str,
 ) -> Result<()> {
     let hash_index = load_hash_index(tx, library_id)?;
-    let my_b3 = load_primary_blake3(tx, asset_id)?;
-    let exact_b3_ids: std::collections::HashSet<String> = match my_b3.as_deref() {
-        Some(hash) => find_exact_blake3_matches(tx, library_id, asset_id, hash)?,
+    let primary = verified_primary(tx, asset_id)?;
+    let exact_b3_ids: std::collections::HashSet<String> = match &primary {
+        Some((hash, _)) => find_exact_blake3_matches(tx, library_id, asset_id, hash)?,
         None => std::collections::HashSet::new(),
     };
     let my_hash_informative = is_informative_hash(fp.phash_u64) && is_informative_hash(fp.dhash_u64);
@@ -53,8 +52,6 @@ pub(crate) fn recompute_duplicate_groups(
         p_dist: u32,
         d_dist: u32,
         is_exact_b3: bool,
-        both_informative: bool,
-        dup_group_id: Option<String>,
     }
     let mut cands = Vec::new();
     for entry in &hash_index {
@@ -74,14 +71,12 @@ pub(crate) fn recompute_duplicate_groups(
                 p_dist,
                 d_dist,
                 is_exact_b3,
-                both_informative,
-                dup_group_id: entry.dup_group_id.clone(),
             });
         }
     }
 
     if cands.is_empty() {
-        return persist_singleton_dup_state(tx, asset_id, fp, now);
+        return persist_singleton_dup_state(tx, asset_id, fp, primary, now);
     }
 
     // Phase 2：仅对命中的极少数候选（以及同组现有成员）按需解码语义向量与质量排序字段
@@ -89,38 +84,31 @@ pub(crate) fn recompute_duplicate_groups(
     let my_vec = if need_semantic { load_semantic_vec(tx, asset_id)? } else { None };
     let mut detail_ids: std::collections::HashSet<String> = cands.iter().map(|c| c.asset_id.clone()).collect();
     detail_ids.insert(asset_id.to_string());
-    let peers = load_peer_details(tx, &detail_ids, my_vec.is_some())?;
+    let peers = load_peer_details(tx, library_id, &detail_ids, my_vec.is_some())?;
 
     let mut matched_ids = vec![asset_id.to_string()];
-    let mut best_kind = "near";
     let mut best_sim: f32 = 0.0;
     let mut existing_groups: HashSet<String> = HashSet::new();
     let mut existing_group: Option<String> = None;
 
     for c in &cands {
+        // A cached candidate may have been deleted or moved to the vault.
+        let Some(peer) = peers.get(&c.asset_id) else { continue };
         let semantic_ok = if !c.is_exact_b3 {
-            match (&my_vec, peers.get(&c.asset_id).and_then(|p| p.semantic_vec.as_ref())) {
+            match (&my_vec, peer.semantic_vec.as_ref()) {
                 (Some(a), Some(b)) => crate::siglip2::dot_product(a, b) >= SEMANTIC_NEAR_MIN_COSINE,
                 _ => true,
             }
         } else {
             true
         };
-        let is_exact = c.is_exact_b3
-            || (c.both_informative
-                && c.p_dist <= EXACT_HASH_MAX_DIST
-                && c.d_dist <= EXACT_HASH_MAX_DIST
-                && semantic_ok);
-        let is_near = c.both_informative && semantic_ok;
-        if is_exact || is_near {
-            if is_exact {
-                best_kind = "exact";
-            }
+        // Even an identical pair of perceptual hashes only proves visual similarity.
+        if semantic_ok {
             let sim = 1.0 - ((c.p_dist + c.d_dist) as f32 / 128.0);
             if sim > best_sim {
                 best_sim = sim;
             }
-            if let Some(ref gid) = c.dup_group_id {
+            if let Some(ref gid) = peer.dup_group_id {
                 existing_groups.insert(gid.clone());
                 if existing_group.is_none() {
                     existing_group = Some(gid.clone());
@@ -131,7 +119,7 @@ pub(crate) fn recompute_duplicate_groups(
     }
 
     if matched_ids.len() == 1 {
-        return persist_singleton_dup_state(tx, asset_id, fp, now);
+        return persist_singleton_dup_state(tx, asset_id, fp, primary, now);
     }
 
     let group_id = existing_group.unwrap_or_else(|| {
@@ -154,7 +142,7 @@ pub(crate) fn recompute_duplicate_groups(
     let extra_peers = if missing_group_ids.is_empty() {
         HashMap::new()
     } else {
-        load_peer_details(tx, &missing_group_ids, false)?
+        load_peer_details(tx, library_id, &missing_group_ids, false)?
     };
 
     let matched_set: HashSet<&str> = matched_ids.iter().map(String::as_str).collect();
@@ -169,19 +157,15 @@ pub(crate) fn recompute_duplicate_groups(
         }
     }
 
-    let keep_id = group_members
-        .values()
-        .max_by(|a, b| a.rank_score().total_cmp(&b.rank_score()))
-        .map(|m| m.asset_id.clone())
-        .unwrap_or_else(|| asset_id.to_string());
+    let Some((keeper, reason)) = choose_keeper(&group_members) else { return Ok(()) };
     let group_size = group_members.len();
+    // A bridge between two groups may be visual only. Never inherit/extrapolate
+    // an older "exact" flag from a single pair to the whole connected component.
+    let exact = primary.is_some() && group_members.keys()
+        .all(|id| id == asset_id || exact_b3_ids.contains(id));
+    let dup_kind = if exact { "exact" } else { "near" };
 
     for member in group_members.values() {
-        let dup_kind = if member.dup_kind.as_deref() == Some("exact") || best_kind == "exact" {
-            "exact"
-        } else {
-            "near"
-        };
         tx.execute(
             "UPDATE analysis_media_fingerprints SET dup_group_id = ?1, dup_kind = ?2, updated_at = ?3
              WHERE asset_id = ?4",
@@ -195,9 +179,9 @@ pub(crate) fn recompute_duplicate_groups(
             true,
             Some(&group_id),
             Some(dup_kind),
-            best_sim.max(0.85),
+            if exact { 1.0 } else { best_sim },
             group_size,
-            member.asset_id == keep_id,
+            (member.asset_id == keeper.asset_id).then_some(reason),
             now,
         )?;
     }
@@ -208,16 +192,10 @@ fn persist_singleton_dup_state(
     tx: &Transaction<'_>,
     asset_id: &str,
     fp: &MediaFingerprint,
+    primary: Option<(String, usize)>,
     now: &str,
 ) -> Result<()> {
-    let primary_copies: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM file_instances
-             WHERE asset_id = ?1 AND role = 'primary' AND hash_state != 'missing'",
-            [asset_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(1);
+    let primary_copies = primary.map_or(0, |(_, count)| count);
     if primary_copies >= 2 {
         let group_id = format!("exact-{}", &blake3::hash(asset_id.as_bytes()).to_hex()[..8]);
         tx.execute(
@@ -234,8 +212,8 @@ fn persist_singleton_dup_state(
             Some(&group_id),
             Some("exact"),
             1.0,
-            primary_copies as usize,
-            true,
+            primary_copies,
+            Some("主文件校验值一致，伴随文件请另行核对"),
             now,
         );
     }
@@ -249,7 +227,7 @@ fn persist_singleton_dup_state(
         None,
         1.0,
         1,
-        false,
+        None,
         now,
     )
 }
@@ -265,14 +243,14 @@ fn write_phash_signal(
     duplicate_kind: Option<&str>,
     similarity: f32,
     group_size: usize,
-    recommended_keep: bool,
+    keep_reason: Option<&str>,
     now: &str,
 ) -> Result<()> {
     let summary = if is_duplicate {
         let kind_label = if duplicate_kind == Some("exact") {
-            "完全重复"
+            "主文件相同"
         } else {
-            "近似连拍"
+            "相似画面"
         };
         format!(
             "重复组 #{} ({kind_label} · {group_size} 张)",
@@ -289,14 +267,15 @@ fn write_phash_signal(
         "duplicate_kind": duplicate_kind,
         "similarity": (similarity * 1000.0).round() / 1000.0,
         "group_size": group_size,
-        "recommended_keep": recommended_keep,
-        "keep_reason": if recommended_keep { Some("最高清晰度与分辨率") } else { None },
+        "recommended_keep": keep_reason.is_some(),
+        "keep_reason": keep_reason,
+        "match_basis": duplicate_kind.map(|kind| if kind == "exact" { "verified_primary_blake3" } else { "visual" }),
     });
     tx.execute(
         "INSERT OR REPLACE INTO asset_signals(
             signal_id, asset_id, signal_type, extractor_name, extractor_version,
             confidence, text_summary, payload_json, created_at, updated_at
-         ) VALUES(?1, ?2, 'phash', 'potags_dedup', '1', ?3, ?4, ?5, ?6, ?6)",
+         ) VALUES(?1, ?2, 'phash', 'potags_dedup', '2', ?3, ?4, ?5, ?6, ?6)",
         params![
             format!("signal-{asset_id}-phash"),
             asset_id,
@@ -325,7 +304,8 @@ struct PeerRow {
     aesthetic_score: f32,
     pixels: u64,
     dup_group_id: Option<String>,
-    dup_kind: Option<String>,
+    exposure_score: f32,
+    is_blurry: bool,
     semantic_vec: Option<Vec<f32>>,
 }
 
@@ -334,8 +314,33 @@ impl PeerRow {
         let mp = (self.pixels as f64 / 12_000_000.0).clamp(0.0, 2.0);
         let sharp = (self.sharpness_score as f64 / 200.0).clamp(0.0, 2.0);
         let aes = ((self.aesthetic_score as f64 + 1.0) * 0.5).clamp(0.0, 1.0);
-        mp * 0.35 + sharp * 0.45 + aes * 0.20
+        // Exposure is a tie-breaker, not a veto for high-key or low-key work.
+        let exposure = (self.exposure_score as f64).clamp(0.0, 1.0);
+        mp * 0.30 + sharp * 0.45 + aes * 0.15 + exposure * 0.10
     }
+}
+
+fn choose_keeper(members: &HashMap<String, PeerRow>) -> Option<(&PeerRow, &'static str)> {
+    let winner = members.values().max_by(|a, b| {
+        b.is_blurry.cmp(&a.is_blurry)
+            .then_with(|| a.rank_score().total_cmp(&b.rank_score()))
+            .then_with(|| b.asset_id.cmp(&a.asset_id))
+    })?;
+    let mut peers = members.values().filter(|p| p.asset_id != winner.asset_id);
+    let reason = if peers.clone().any(|p| p.is_blurry == winner.is_blurry && p.rank_score() == winner.rank_score()) {
+        "综合评分并列，建议对比细节"
+    } else if !winner.is_blurry && peers.clone().all(|p| p.is_blurry) {
+        "其他画面可能失焦或曝光异常"
+    } else if peers.clone().all(|p| p.sharpness_score < winner.sharpness_score) {
+        "sharpest"
+    } else if peers.clone().all(|p| p.pixels < winner.pixels) {
+        "highest_resolution"
+    } else if peers.all(|p| p.exposure_score < winner.exposure_score) {
+        "曝光评分最高"
+    } else {
+        "highest_quality"
+    };
+    Some((winner, reason))
 }
 
 fn load_hash_index(tx: &Transaction<'_>, library_id: &str) -> Result<Vec<HashIndexEntry>> {
@@ -449,7 +454,11 @@ fn find_exact_blake3_matches(
          FROM file_instances fi
          JOIN analysis_media_fingerprints fp ON fp.asset_id = fi.asset_id
          JOIN logical_assets a ON a.asset_id = fi.asset_id
-         WHERE fi.blake3_hash = ?1 AND fi.role = 'primary' AND fi.asset_id != ?2
+         WHERE fi.blake3_hash = ?1 AND fi.role = 'primary' AND fi.hash_state = 'verified'
+           AND fi.asset_id != ?2
+           AND NOT EXISTS (SELECT 1 FROM file_instances other
+               WHERE other.asset_id = fi.asset_id AND other.role = 'primary'
+                 AND (other.hash_state != 'verified' OR other.blake3_hash IS NOT ?1))
            AND fp.library_id = ?3 AND a.is_deleted = 0 AND a.vault_state = 'none'",
     )?;
     let set = stmt
@@ -460,6 +469,7 @@ fn find_exact_blake3_matches(
 
 fn load_peer_details(
     tx: &Transaction<'_>,
+    library_id: &str,
     ids: &std::collections::HashSet<String>,
     include_semantic: bool,
 ) -> Result<HashMap<String, PeerRow>> {
@@ -468,14 +478,14 @@ fn load_peer_details(
         "SELECT fp.asset_id, fp.phash_u64, fp.dhash_u64, fp.sharpness_score,
                 COALESCE(fp.aesthetic_score, 0.0),
                 COALESCE(a.width, 0) * COALESCE(a.height, 0),
-                fp.dup_group_id, fp.dup_kind
+                fp.dup_group_id, fp.exposure_score, fp.is_blurry
          FROM analysis_media_fingerprints fp
          JOIN logical_assets a ON a.asset_id = fp.asset_id
-         WHERE fp.asset_id = ?1 LIMIT 1",
+         WHERE fp.asset_id = ?1 AND fp.library_id = ?2 AND a.vault_state = 'none' AND a.is_deleted = 0 LIMIT 1",
     )?;
     for id in ids {
         if let Some(mut peer) = stmt
-            .query_row([id], |r| {
+            .query_row(params![id, library_id], |r| {
                 Ok(PeerRow {
                     asset_id: r.get(0)?,
                     phash_u64: r.get::<_, i64>(1)? as u64,
@@ -484,7 +494,8 @@ fn load_peer_details(
                     aesthetic_score: r.get::<_, f64>(4)? as f32,
                     pixels: r.get::<_, i64>(5)?.max(0) as u64,
                     dup_group_id: r.get(6)?,
-                    dup_kind: r.get(7)?,
+                    exposure_score: r.get(7)?,
+                    is_blurry: r.get(8)?,
                     semantic_vec: None,
                 })
             })
@@ -511,13 +522,18 @@ fn load_semantic_vec(tx: &Transaction<'_>, asset_id: &str) -> Result<Option<Vec<
     Ok(blob.map(|b| crate::siglip2::decode_f32_blob(&b)))
 }
 
-fn load_primary_blake3(tx: &Transaction<'_>, asset_id: &str) -> Result<Option<String>> {
-    Ok(tx
+// Verified primary bytes only; neither pending copies nor RAW/XMP/Live companions
+// establish identity. Never expose the digest in the user-facing signal.
+fn verified_primary(tx: &Transaction<'_>, asset_id: &str) -> Result<Option<(String, usize)>> {
+    let proof = tx
         .query_row(
-            "SELECT blake3_hash FROM file_instances
-             WHERE asset_id = ?1 AND role = 'primary' AND blake3_hash IS NOT NULL LIMIT 1",
+            "SELECT MIN(blake3_hash), COUNT(*) FROM file_instances
+             WHERE asset_id = ?1 AND role = 'primary'
+             HAVING COUNT(*) = COUNT(blake3_hash)
+               AND MIN(hash_state = 'verified') = 1 AND MIN(blake3_hash) = MAX(blake3_hash)",
             [asset_id],
-            |r| r.get(0),
+            |r| Ok((r.get::<_, String>(0)?, r.get(1)?)),
         )
-        .optional()?)
+        .optional()?;
+    Ok(proof.filter(|(hash, _)| blake3::Hash::from_hex(hash).is_ok()))
 }

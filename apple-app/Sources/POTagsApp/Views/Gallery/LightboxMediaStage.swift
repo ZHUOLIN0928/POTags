@@ -23,6 +23,7 @@ struct LightboxMediaStage: View {
     let onToggleSearchHighlight: () -> Void
     let zoomCommand: LightboxZoomCommand
     let videoSeekCommand: VideoSeekCommand
+    let takeVideoSeek: (VideoSeekCommand) -> VideoSeekCommand?
     let onZoomStateChange: (CGFloat, Bool) -> Void
     let onSingleTap: () -> Void
 
@@ -64,6 +65,7 @@ struct LightboxMediaStage: View {
                     posterImage: displayedImage,
                     isImmersive: isImmersive,
                     seekCommand: videoSeekCommand,
+                    takeVideoSeek: takeVideoSeek,
                     onZoomStateChange: onZoomStateChange,
                     onTapCanvas: onSingleTap
                 )

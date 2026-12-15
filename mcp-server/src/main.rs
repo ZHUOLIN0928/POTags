@@ -6,10 +6,39 @@ use potags_core::{
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+// A hit can reference speech or OCR from a local recording. Never forward its
+// raw snippet, paths or nested payloads to an external tool consumer.
+fn public_video_jump(hit: &Value) -> Option<Value> {
+    let source = hit["source"].as_str()?;
+    if !matches!(source, "asr_transcript" | "video_ocr_object" | "video_semantic") {
+        return None;
+    }
+    let start = hit["start_ms"].as_u64()?;
+    let end = hit["end_ms"].as_u64()?;
+    if end < start {
+        return None;
+    }
+    let mut out = json!({ "start_ms": start, "end_ms": end, "source": source });
+    if let Some(seek) = hit["seek_ms"].as_u64().filter(|ms| (start..=end).contains(ms)) {
+        out["seek_ms"] = json!(seek);
+    }
+    if let Some(score) = hit["score"].as_f64() {
+        out["score"] = json!(score);
+    }
+    Some(out)
+}
+
 fn redact(mut asset: Value) -> Value {
     if let Some(object) = asset.as_object_mut() {
         for key in ["path", "abs_path", "thumb_rel_path"] {
             object.remove(key);
+        }
+        if let Some(hit) = object.remove("matched_segment").as_ref().and_then(public_video_jump) {
+            object.insert("matched_segment".into(), hit);
+        }
+        if let Some(Value::Array(hits)) = object.remove("matched_segments") {
+            let jumps = hits.iter().filter_map(public_video_jump).take(5).collect();
+            object.insert("matched_segments".into(), Value::Array(jumps));
         }
         if let Some(files) = object.get_mut("files").and_then(Value::as_array_mut) {
             for file in files {

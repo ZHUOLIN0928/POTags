@@ -48,6 +48,7 @@ public struct LocalQualityDedupService: Sendable {
     public static let defocusSharpnessCeiling: Double = 135.0
     public static let defocusFineToCoarseRatio: Double = 0.36
     public static let nearDuplicateMaxHamming: Int = 8
+    @available(*, deprecated, message: "A perceptual distance cannot establish file equality.")
     public static let exactDuplicateMaxHamming: Int = 2
 
     public init() {}
@@ -195,6 +196,7 @@ public struct LocalQualityDedupService: Sendable {
             let groupSize = members.count
 
             let keeper = members.max(by: { lhs, rhs in
+                if lhs.isBlurry != rhs.isBlurry { return lhs.isBlurry }
                 let lr = rankScore(lhs)
                 let rr = rankScore(rhs)
                 if lr != rr { return lr < rr }
@@ -206,36 +208,38 @@ public struct LocalQualityDedupService: Sendable {
             let maxArea = members.map(\.pixelArea).max() ?? keeper.pixelArea
             let maxSharp = members.map(\.sharpnessScore).max() ?? keeper.sharpnessScore
             let keepReason: String = {
+                let others = members.filter { $0.assetId != keeper.assetId }
+                if others.contains(where: { $0.isBlurry == keeper.isBlurry && rankScore($0) == rankScore(keeper) }) {
+                    return "综合评分并列，建议对比细节"
+                }
+                if !keeper.isBlurry && others.allSatisfy({ $0.isBlurry }) {
+                    return "其他画面可能失焦或曝光异常"
+                }
                 let isTopArea = keeper.pixelArea == maxArea && members.contains(where: { $0.pixelArea < maxArea })
-                let isTopSharp = keeper.sharpnessScore >= maxSharp - 0.1 && members.contains(where: { $0.sharpnessScore < maxSharp - 1.0 })
+                let isTopSharp = keeper.sharpnessScore == maxSharp && members.contains(where: { $0.sharpnessScore < maxSharp })
                 if isTopArea && isTopSharp { return "highest_quality" }
                 if isTopArea { return "highest_resolution" }
                 if isTopSharp { return "sharpest" }
+                if others.allSatisfy({ $0.exposureScore < keeper.exposureScore }) { return "曝光评分最高" }
                 return "highest_quality"
             }()
 
             for member in members {
                 var bestCombined = 128
-                var hasExactPeer = false
                 for peer in members where peer.assetId != member.assetId {
                     let dDist = (member.dhash64 ^ peer.dhash64).nonzeroBitCount
                     let aDist = (member.ahash64 ^ peer.ahash64).nonzeroBitCount
-                    if dDist <= exactDuplicateMaxHamming && aDist <= exactDuplicateMaxHamming {
-                        hasExactPeer = true
-                    }
                     let combined = dDist + aDist
                     if combined < bestCombined {
                         bestCombined = combined
                     }
                 }
-                let duplicateKind = hasExactPeer ? "exact" : "near"
                 let similarity = max(0.85, min(1.0, 1.0 - Double(bestCombined) / 128.0))
                 let isKeeper = member.assetId == keeper.assetId
 
                 let phashSignal = makePhashSignal(
                     sample: member,
                     groupId: groupId,
-                    duplicateKind: duplicateKind,
                     similarity: similarity,
                     groupSize: groupSize,
                     recommendedKeep: isKeeper,
@@ -280,21 +284,22 @@ public struct LocalQualityDedupService: Sendable {
     private static func makePhashSignal(
         sample: LocalMediaQualitySample,
         groupId: String,
-        duplicateKind: String,
         similarity: Double,
         groupSize: Int,
         recommendedKeep: Bool,
         keepReason: String?
     ) -> AssetSignal {
         let simRounded = (similarity * 1000.0).rounded() / 1000.0
-        let kindLabel = duplicateKind == "exact" ? "完全重复" : "近似连拍"
+        // Local hashes describe visual similarity, not byte identity.
+        let kindLabel = "相似画面"
         let summary = "重复组 #\(groupId) (\(kindLabel) · \(groupSize) 张)"
         var payload: [String: JSONValue] = [
             "phash_hex": .string(String(format: "%016llx", sample.ahash64)),
             "dhash_hex": .string(String(format: "%016llx", sample.dhash64)),
             "is_duplicate": .bool(true),
             "group_id": .string(groupId),
-            "duplicate_kind": .string(duplicateKind),
+            "duplicate_kind": .string("near"),
+            "match_basis": .string("visual"),
             "similarity": .number(simRounded),
             "group_size": .number(Double(groupSize)),
             "recommended_keep": .bool(recommendedKeep)
@@ -305,7 +310,7 @@ public struct LocalQualityDedupService: Sendable {
             signalId: "signal-\(sample.assetId)-phash",
             signalType: "phash",
             extractorName: "potags_local_dedup",
-            extractorVersion: "1",
+            extractorVersion: "2",
             confidence: simRounded,
             textSummary: summary,
             payloadJson: .object(payload)

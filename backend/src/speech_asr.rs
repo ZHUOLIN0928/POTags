@@ -1,6 +1,6 @@
 use crate::{scheduler::upsert_signal, semantic_tags::rebuild_asset_tags_fts};
 use anyhow::{anyhow, Result};
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -319,109 +319,10 @@ pub fn apply_video_asr_signal(
     }))
 }
 
-fn strip_punct_lower(text: &str) -> String {
-    text.chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
+mod video_matches;
 
-fn query_match_terms(query: &str) -> Vec<String> {
-    let mut terms = Vec::new();
-    for raw in query.split_whitespace() {
-        let cleaned = strip_punct_lower(raw);
-        let t = cleaned.trim();
-        if t.is_empty() {
-            continue;
-        }
-        terms.push(t.to_string());
-        let cjk: Vec<char> = t.chars().filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c)).collect();
-        if cjk.len() >= 4 && cjk.len() == t.chars().count() {
-            for win in cjk.windows(2).take(8) {
-                let bg: String = win.iter().collect();
-                if !terms.contains(&bg) {
-                    terms.push(bg);
-                }
-            }
-        }
-    }
-    terms
-}
-
-/// 根据台词关键词在 `analysis_video_transcripts` 中定位最匹配的秒级跳转区间 `[start_ms, end_ms]`（自动去标点并支持无空格中文）。
-pub fn best_matching_transcript_segment(
-    conn: &Connection,
-    asset_id: &str,
-    query: &str,
-) -> Result<Option<TranscriptSegment>> {
-    let terms = query_match_terms(query);
-    if terms.is_empty() {
-        return Ok(None);
-    }
-    let mut stmt = conn.prepare(
-        "SELECT start_ms, end_ms, text, confidence
-         FROM analysis_video_transcripts WHERE asset_id = ?1 ORDER BY segment_idx ASC",
-    )?;
-    let mut best: Option<(usize, TranscriptSegment)> = None;
-    let mut rows = stmt.query([asset_id])?;
-    while let Some(row) = rows.next()? {
-        let seg = TranscriptSegment {
-            start_ms: row.get::<_, i64>(0)?.max(0) as u64,
-            end_ms: row.get::<_, i64>(1)?.max(0) as u64,
-            text: row.get(2)?,
-            confidence: row.get::<_, f64>(3)? as f32,
-        };
-        let norm = strip_punct_lower(&seg.text);
-        let compact: String = norm.chars().filter(|c| !c.is_whitespace()).collect();
-        let hits = terms
-            .iter()
-            .filter(|t| norm.contains(t.as_str()) || compact.contains(t.as_str()))
-            .count();
-        if hits > 0 && best.as_ref().is_none_or(|b| hits > b.0) {
-            best = Some((hits, seg));
-        }
-    }
-    Ok(best.map(|(_, seg)| seg))
-}
-
-/// 为搜索命中的视频直接解析最匹配的秒级跳转片段（优先级：语音台词 > 关键帧最高命中 OCR/物体 > SigLIP2 视觉语义）。
-pub fn resolve_video_matched_segment(
-    conn: &Connection, asset_id: &str, query: &str, query_vec: Option<&[f32]>,
-) -> Option<Value> {
-    if let Ok(Some(seg)) = best_matching_transcript_segment(conn, asset_id, query) {
-        return Some(json!({ "start_ms": seg.start_ms, "end_ms": seg.end_ms, "source": "asr_transcript", "snippet": seg.text }));
-    }
-    let terms = query_match_terms(query);
-    if !terms.is_empty() {
-        if let Ok(mut stmt) = conn.prepare("SELECT start_ms, end_ms, ocr_text, objects_json FROM analysis_video_segments WHERE asset_id = ?1 ORDER BY segment_idx ASC") {
-            if let Ok(mut rows) = stmt.query([asset_id]) {
-                let mut best: Option<(usize, u64, u64, String)> = None;
-                while let Ok(Some(row)) = rows.next() {
-                    let (s, e): (i64, i64) = (row.get(0).unwrap_or(0), row.get(1).unwrap_or(0));
-                    let (ocr, objs): (String, String) = (row.get(2).unwrap_or_default(), row.get(3).unwrap_or_default());
-                    let hay = strip_punct_lower(&format!("{ocr} {objs}"));
-                    let hits = terms.iter().filter(|t| hay.contains(t.as_str())).count();
-                    if hits > 0 && best.as_ref().is_none_or(|b| hits > b.0) {
-                        let snippet = if !ocr.is_empty() { ocr } else { objs };
-                        best = Some((hits, s.max(0) as u64, e.max(0) as u64, snippet));
-                    }
-                }
-                if let Some((_, start_ms, end_ms, snippet)) = best {
-                    return Some(json!({ "start_ms": start_ms, "end_ms": end_ms, "source": "video_ocr_object", "snippet": snippet }));
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(qvec) = query_vec {
-        if let Ok(Some((s, e, score))) = crate::video_analysis::best_matching_segment(conn, asset_id, qvec) {
-            return Some(json!({ "start_ms": s, "end_ms": e, "source": "video_semantic", "score": (score * 1000.0).round() / 1000.0 }));
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = query_vec;
-    None
-}
+pub use video_matches::{best_matching_transcript_segment, resolve_video_matched_segment};
+pub(crate) use video_matches::resolve_video_matches;
 
 #[cfg(test)]
 mod tests {

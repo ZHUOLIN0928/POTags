@@ -14,6 +14,7 @@ struct LightboxVideoPlayerView: View {
     let posterImage: CGImage?
     let isImmersive: Bool
     let seekCommand: VideoSeekCommand
+    let takeVideoSeek: (VideoSeekCommand) -> VideoSeekCommand?
     let onZoomStateChange: (CGFloat, Bool) -> Void
     let onTapCanvas: () -> Void
 
@@ -116,11 +117,12 @@ struct LightboxVideoPlayerView: View {
             idleHideTask?.cancel()
             clock.detach()
         }
-        .onChange(of: seekCommand) { _, cmd in
-            guard cmd.nonce > 0, cmd.assetId == assetId else { return }
+        // The inspector can dispatch before the async lightbox load creates this player.
+        .onChange(of: seekCommand, initial: true) { _, observed in
+            guard observed.assetId == assetId, let cmd = takeVideoSeek(observed) else { return }
             let clamped = clock.duration > 0 ? min(clock.duration, max(0, cmd.targetSeconds)) : max(0, cmd.targetSeconds)
             clock.currentTime = clamped
-            player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            player.seek(to: CMTime(seconds: clamped, preferredTimescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
             if cmd.autoPlay && !clock.isPlaying {
                 player.playImmediately(atRate: Float(playbackRate))
                 clock.isPlaying = true

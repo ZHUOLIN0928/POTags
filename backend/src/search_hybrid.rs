@@ -220,7 +220,7 @@ pub fn hybrid_search_phased(
     let total_matched = ranked.len() as i64;
     ranked.truncate(limit.clamp(1, 500) as usize);
 
-    let items = hydrate_assets_in_order(conn, &ranked, trimmed, precomputed_query_vec)?;
+    let items = hydrate_assets_in_order(conn, library_id, &ranked, trimmed, precomputed_query_vec)?;
     Ok(HybridSearchOutput {
         items,
         total_matched,
@@ -332,6 +332,7 @@ fn filter_eligible_ids(
 
 fn hydrate_assets_in_order(
     conn: &Connection,
+    library_id: &str,
     ranked: &[(String, ScoredCandidate)],
     query: &str,
     query_vec: Option<&[f32]>,
@@ -339,14 +340,16 @@ fn hydrate_assets_in_order(
     if ranked.is_empty() {
         return Ok(Vec::new());
     }
-    let mut values: Vec<SqlValue> = Vec::with_capacity(ranked.len());
+    // Recheck library/visibility at hydration; a WAL writer may change them after ranking.
+    let mut values = vec![SqlValue::Text(library_id.to_string())];
     let phs: Vec<String> = ranked
         .iter()
         .map(|(id, _)| push_param(&mut values, SqlValue::Text(id.clone())))
         .collect();
     let sql = format!(
         "SELECT {ASSET_COLS} FROM logical_assets a {ASSET_JOIN}
-         WHERE a.asset_id IN ({}) GROUP BY a.asset_id",
+         WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}
+           AND a.asset_id IN ({}) GROUP BY a.asset_id",
         phs.join(",")
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -356,9 +359,10 @@ fn hydrate_assets_in_order(
         let mut item = asset_json_from_row(row)?;
         if let Some(id) = item["asset_id"].as_str().map(str::to_string) {
             if item["media_kind"] == "video" {
-                if let Some(seg) = crate::speech_asr::resolve_video_matched_segment(conn, &id, query, query_vec) {
+                if let Some(matches) = crate::speech_asr::resolve_video_matches(conn, &id, query, query_vec) {
                     if let Some(obj) = item.as_object_mut() {
-                        obj.insert("matched_segment".into(), seg);
+                        obj.insert("matched_segment".into(), matches.primary);
+                        obj.insert("matched_segments".into(), Value::Array(matches.jumps));
                     }
                 }
             }

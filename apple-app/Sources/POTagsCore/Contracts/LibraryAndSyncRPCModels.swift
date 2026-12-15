@@ -28,6 +28,7 @@ public enum PackageDRPCMethodName: String, Sendable, CaseIterable {
 public struct VideoSearchMatchedSegment: Codable, Sendable, Hashable {
     public let startMs: Int
     public let endMs: Int
+    public let seekMs: Int?
     public let source: String
     public let snippet: String?
     public let score: Double?
@@ -35,17 +36,50 @@ public struct VideoSearchMatchedSegment: Codable, Sendable, Hashable {
     enum CodingKeys: String, CodingKey {
         case startMs = "start_ms"
         case endMs = "end_ms"
+        case seekMs = "seek_ms"
         case source
         case snippet
         case score
     }
 
-    public init(startMs: Int, endMs: Int, source: String, snippet: String? = nil, score: Double? = nil) {
+    public init(startMs: Int, endMs: Int, source: String, snippet: String? = nil, score: Double? = nil, seekMs: Int? = nil) {
         self.startMs = startMs
         self.endMs = endMs
+        self.seekMs = seekMs
         self.source = source
         self.snippet = snippet
         self.score = score
+    }
+}
+
+public extension VideoSearchMatchedSegment {
+    var jumpMs: Int {
+        guard let seekMs, startMs >= 0, seekMs >= startMs, seekMs < endMs else { return max(0, startMs) }
+        return seekMs
+    }
+
+    func isValidJump(durationMs: Int?) -> Bool {
+        guard startMs >= 0, endMs > startMs else { return false }
+        guard let durationMs, durationMs > 0 else { return true }
+        return jumpMs < durationMs
+    }
+}
+
+public extension AssetSummary {
+    /// Fall back to a single jump from older daemons. Avoid duplicate SwiftUI IDs.
+    var videoSearchJumps: [VideoSearchMatchedSegment] {
+        guard mediaKind == .video else { return [] }
+        var seen = Set<Int>()
+        var jumps: [VideoSearchMatchedSegment] = []
+        for hit in matchedSegments ?? [] {
+            guard hit.isValidJump(durationMs: durationMs), seen.insert(hit.jumpMs).inserted else { continue }
+            jumps.append(hit)
+            if jumps.count == 5 { break }
+        }
+        if jumps.isEmpty, let hit = matchedSegment, hit.isValidJump(durationMs: durationMs) {
+            jumps.append(hit)
+        }
+        return jumps
     }
 }
 

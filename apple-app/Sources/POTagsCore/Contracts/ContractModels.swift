@@ -377,6 +377,7 @@ public struct AssetSummary: Codable, Sendable, Identifiable, Hashable {
     public var files: [FileInstance]?
     public var signals: [AssetSignal]?
     public var matchedSegment: VideoSearchMatchedSegment?
+    public var matchedSegments: [VideoSearchMatchedSegment]?
     public var matchMeta: SearchMatchMeta?
 
     public var id: String { assetId }
@@ -405,6 +406,7 @@ public struct AssetSummary: Codable, Sendable, Identifiable, Hashable {
         case files
         case signals
         case matchedSegment = "matched_segment"
+        case matchedSegments = "matched_segments"
         case matchMeta = "match_meta"
     }
 
@@ -432,6 +434,7 @@ public struct AssetSummary: Codable, Sendable, Identifiable, Hashable {
         files: [FileInstance]? = nil,
         signals: [AssetSignal]? = nil,
         matchedSegment: VideoSearchMatchedSegment? = nil,
+        matchedSegments: [VideoSearchMatchedSegment]? = nil,
         matchMeta: SearchMatchMeta? = nil
     ) {
         self.assetId = assetId
@@ -457,6 +460,7 @@ public struct AssetSummary: Codable, Sendable, Identifiable, Hashable {
         self.files = files
         self.signals = signals
         self.matchedSegment = matchedSegment
+        self.matchedSegments = matchedSegments
         self.matchMeta = matchMeta
     }
 
