@@ -78,6 +78,8 @@ pub mod vault_transfer;
 #[cfg(target_os = "macos")]
 pub mod video_analysis;
 pub mod video_io;
+#[cfg(any(test, target_os = "macos"))]
+mod video_pending;
 #[cfg(target_os = "macos")]
 mod video_persist;
 pub mod video_pipeline;

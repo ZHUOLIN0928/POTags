@@ -4,6 +4,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <dispatch/dispatch.h>
 #import <math.h>
+#include "video_audio.h"
 
 static NSURL *videoFileURL(const char *path) {
     return [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
@@ -177,25 +178,58 @@ size_t potags_video_frames_batch(
     }
 }
 
-// 复用 AVAssetReader 提取 16kHz 单声道 PCM 0.5 秒滑窗能量包络，定位有声/人声活跃段 [start_ms, end_ms]。
+// A fragmented CMBlockBuffer can be longer than the region at its first pointer.
+static bool pushAudioBuffer(POTagsAudioWindows *windows, CMSampleBufferRef buffer) {
+    if (CMSampleBufferGetNumSamples(buffer) == 0) return true;
+    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(buffer);
+    if (!block) return false;
+    CMTime pts = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(buffer),
+                                    POTAGS_AUDIO_HZ, kCMTimeRoundingMethod_Default);
+    if (!CMTIME_IS_NUMERIC(pts)) return false;
+    CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(buffer);
+    const AudioStreamBasicDescription *desc = format ? CMAudioFormatDescriptionGetStreamBasicDescription(format) : NULL;
+    if (!desc || desc->mSampleRate != POTAGS_AUDIO_HZ || desc->mChannelsPerFrame != 1 ||
+        desc->mBytesPerFrame != 2 || desc->mBitsPerChannel != 16) return false;
+    size_t contiguous = 0, total = 0;
+    char *raw = NULL;
+    if (CMBlockBufferGetDataPointer(block, 0, &contiguous, &total, &raw) != kCMBlockBufferNoErr ||
+        !raw || !total || total % 2 != 0) return false;
+    if (contiguous == total) {
+        potags_audio_push(windows, pts.value, (const uint8_t *)raw, total / 2);
+    } else {
+        // Bound scratch storage even for a fragmented long packet.
+        uint8_t scratch[8192];
+        for (size_t offset = 0; offset < total && windows->count < windows->capacity;) {
+            size_t n = MIN(sizeof scratch, total - offset);
+            if (CMBlockBufferCopyDataBytes(block, offset, n, scratch) != kCMBlockBufferNoErr) return false;
+            potags_audio_push(windows, pts.value, scratch, n / 2);
+            if (pts.value > INT64_MAX - (int64_t)(n / 2)) return false;
+            pts.value += (int64_t)(n / 2);
+            offset += n;
+        }
+    }
+    return true;
+}
+
+// 已探测存在音轨：0 表示静音；SIZE_MAX 表示提取失败，不能当成静音。
 size_t potags_video_audio_activity(
     const char *path,
     uint64_t *out_pairs_ms,
     size_t max_segments
 ) {
     @autoreleasepool {
-        if (!out_pairs_ms || max_segments == 0) return 0;
+        if (!out_pairs_ms || max_segments == 0) return SIZE_MAX;
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:videoFileURL(path) options:nil];
         NSArray<AVAssetTrack *> *audioTracks = loadTracksSync(asset, AVMediaTypeAudio);
-        if (audioTracks.count == 0) return 0;
+        if (audioTracks.count == 0) return SIZE_MAX;
 
         NSError *error = nil;
         AVAssetReader *reader = [AVAssetReader assetReaderWithAsset:asset error:&error];
-        if (!reader || error) return 0;
+        if (!reader || error) return SIZE_MAX;
 
         NSDictionary *settings = @{
             AVFormatIDKey: @(kAudioFormatLinearPCM),
-            AVSampleRateKey: @(16000),
+            AVSampleRateKey: @(POTAGS_AUDIO_HZ),
             AVNumberOfChannelsKey: @(1),
             AVLinearPCMBitDepthKey: @(16),
             AVLinearPCMIsFloatKey: @NO,
@@ -206,59 +240,27 @@ size_t potags_video_audio_activity(
             [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:audioTracks.firstObject
                                                        outputSettings:settings];
         output.alwaysCopiesSampleData = NO;
-        if (![reader canAddOutput:output]) return 0;
+        if (![reader canAddOutput:output]) return SIZE_MAX;
         [reader addOutput:output];
-        if (![reader startReading]) return 0;
+        if (![reader startReading]) return SIZE_MAX;
 
-        const size_t window_samples = 8000;
-        double sum_sq = 0.0;
-        size_t in_window = 0;
-        uint64_t window_idx = 0;
-        bool active = false;
-        uint64_t seg_start_ms = 0;
-        size_t count = 0;
-
-        while (reader.status == AVAssetReaderStatusReading && count < max_segments) {
+        POTagsAudioWindows windows = { .pairs = out_pairs_ms, .capacity = max_segments };
+        while (reader.status == AVAssetReaderStatusReading && windows.count < max_segments) {
             CMSampleBufferRef sbuf = [output copyNextSampleBuffer];
             if (!sbuf) break;
-            CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sbuf);
-            if (block) {
-                size_t total_len = 0;
-                char *raw = NULL;
-                if (CMBlockBufferGetDataPointer(block, 0, NULL, &total_len, &raw) == kCMBlockBufferNoErr && raw) {
-                    const int16_t *samples = (const int16_t *)raw;
-                    size_t n = total_len / sizeof(int16_t);
-                    for (size_t i = 0; i < n; i++) {
-                        double v = (double)samples[i] / 32768.0;
-                        sum_sq += v * v;
-                        in_window++;
-                        if (in_window >= window_samples) {
-                            double rms = sqrt(sum_sq / (double)in_window);
-                            uint64_t t_ms = window_idx * 500;
-                            if (rms >= 0.005) {
-                                if (!active) { active = true; seg_start_ms = t_ms; }
-                            } else if (active) {
-                                out_pairs_ms[count * 2] = seg_start_ms;
-                                out_pairs_ms[count * 2 + 1] = t_ms;
-                                count++;
-                                active = false;
-                                if (count >= max_segments) break;
-                            }
-                            sum_sq = 0.0;
-                            in_window = 0;
-                            window_idx++;
-                        }
-                    }
-                }
-            }
+            bool ok = pushAudioBuffer(&windows, sbuf);
             CFRelease(sbuf);
+            if (!ok) {
+                [reader cancelReading];
+                return SIZE_MAX;
+            }
         }
-        if (active && count < max_segments) {
-            out_pairs_ms[count * 2] = seg_start_ms;
-            out_pairs_ms[count * 2 + 1] = (window_idx + 1) * 500;
-            count++;
+        if (windows.count == max_segments) {
+            [reader cancelReading];
+        } else {
+            if (reader.status != AVAssetReaderStatusCompleted) return SIZE_MAX;
+            potags_audio_finish(&windows);
         }
-        [reader cancelReading];
-        return count;
+        return windows.count;
     }
 }

@@ -5,6 +5,9 @@ use std::{
     path::Path,
 };
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod audio;
+
 #[derive(Debug, Clone, Copy)]
 pub struct VideoProbe {
     pub duration_ms: u64,
@@ -144,17 +147,20 @@ where
     Ok(extracted)
 }
 
-#[cfg(target_os = "macos")]
+/// Legacy callers consume only ranges. The analysis pipeline distinguishes
+/// unavailable/failed decoding from a successfully decoded silent track.
 pub fn extract_audio_activity(path: &Path, max_segments: usize) -> Vec<(u64, u64)> {
-    let Ok(cpath) = CString::new(path.as_os_str().as_encoded_bytes()) else {
-        return Vec::new();
-    };
+    checked_audio_activity(path, max_segments).unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn checked_audio_activity(path: &Path, max_segments: usize) -> Result<Vec<(u64, u64)>> {
+    let cpath = CString::new(path.as_os_str().as_encoded_bytes())?;
     let cap = max_segments.clamp(1, 256);
     let mut buf = vec![0u64; cap * 2];
     let count = unsafe { potags_video_audio_activity(cpath.as_ptr(), buf.as_mut_ptr(), cap) };
-    (0..count)
-        .map(|i| (buf[i * 2], buf[i * 2 + 1]))
-        .collect()
+    ensure!(count <= cap, "AVAssetReader 音轨解码失败");
+    Ok(buf[..2 * count].chunks_exact(2).map(|p| (p[0], p[1])).collect())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -176,6 +182,6 @@ where
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn extract_audio_activity(_path: &Path, _max_segments: usize) -> Vec<(u64, u64)> {
-    Vec::new()
+pub(crate) fn checked_audio_activity(_path: &Path, _max_segments: usize) -> Result<Vec<(u64, u64)>> {
+    anyhow::bail!("AVFoundation 音轨解码仅支持 macOS")
 }

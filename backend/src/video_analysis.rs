@@ -1,11 +1,15 @@
 use crate::{
     db::Database,
     onnx_analysis,
-    scheduler::{advance_job, pending_asset_paths},
+    scheduler::advance_job,
     scheduler_writers::par_map,
     siglip2,
-    speech_asr::{self, VideoTranscript},
-    video_io::{self, VideoProbe},
+    speech_asr::VideoTranscript,
+    video_io::{
+        self,
+        audio::{analyze_audio, has_audio_overlap},
+        VideoProbe,
+    },
     video_persist::persist_analyzed_video_with_faces,
     video_pipeline, vision_ocr, Engine,
 };
@@ -19,8 +23,7 @@ use std::{
 
 pub use crate::video_persist::{best_matching_segment, persist_analyzed_video};
 
-pub const CAP_VIDEO_TIMELINE: (&str, &str) = ("video_timeline", "v1");
-pub const CAP_VIDEO_SIGLIP2: (&str, &str) = ("video_siglip2", siglip2::SIGLIP2_MODEL_NAME);
+pub use crate::video_pending::{CAP_VIDEO_SIGLIP2, CAP_VIDEO_TIMELINE};
 pub(crate) const VIDEO_SEGMENT_MIN_SEMANTIC_SCORE: f32 = 0.045;
 
 #[derive(Debug)]
@@ -75,16 +78,7 @@ struct VideoPhase1 {
 fn extract_video_phase1(path: &Path, unloaded_for_vision: &AtomicBool) -> Result<VideoPhase1> {
     let probe = video_io::probe(path)?;
     let extraction = video_pipeline::extract_keyframe_segments(path, &probe)?;
-    let audio_ranges = if probe.has_audio {
-        video_io::extract_audio_activity(path, 128)
-    } else {
-        Vec::new()
-    };
-    let transcript = speech_asr::transcribe_video_offline(
-        path,
-        probe.duration_ms,
-        probe.has_audio && !audio_ranges.is_empty(),
-    );
+    let (audio_ranges, transcript) = analyze_audio(path, &probe, video_io::checked_audio_activity);
 
     let mut all_ocr: Vec<String> = Vec::new();
     let mut seg_ocrs: Vec<String> = Vec::with_capacity(extraction.segments.len());
@@ -215,7 +209,7 @@ fn analyze_video_batch_phase2(batch: Vec<VideoPhase1>, workers: usize) -> Vec<An
                     vec_count += 1;
                 }
             }
-            let has_audio = p1.audio_ranges.iter().any(|&(a0, a1)| a1 >= seg.start_ms && a0 <= seg.end_ms);
+            let has_audio = has_audio_overlap(&p1.audio_ranges, seg.start_ms, seg.end_ms);
             segments.push(AnalyzedSegment {
                 start_ms: seg.start_ms,
                 end_ms: seg.end_ms,
@@ -328,32 +322,10 @@ impl Engine {
     pub(crate) fn run_video_analysis_batch(&self, library_id: &str, max: usize) -> Result<usize> {
         let (vcap, vver) = CAP_VIDEO_TIMELINE;
         let (scap, sver) = CAP_VIDEO_SIGLIP2;
-        let sem_clause = if siglip2::vision_available() {
-            format!(
-                " OR NOT EXISTS (
-                   SELECT 1 FROM analysis_capability_state c
-                   WHERE c.asset_id = f.asset_id AND c.capability = '{scap}' AND c.model_version = '{sver}'
-                     AND c.status IN ('done', 'failed')
-               )"
-            )
-        } else {
-            String::new()
-        };
-        let sql = format!(
-            "SELECT f.asset_id, r.abs_path, f.rel_path FROM file_instances f
-             JOIN watch_roots r ON r.root_id = f.watch_root_id
-             JOIN logical_assets a ON a.asset_id = f.asset_id
-             WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
-               AND f.hash_state = 'verified' AND a.media_kind = 'video'
-               AND a.vault_state = 'none' AND a.is_deleted = 0
-               AND (NOT EXISTS (
-                   SELECT 1 FROM analysis_capability_state c
-                   WHERE c.asset_id = f.asset_id AND c.capability = '{vcap}' AND c.model_version = '{vver}'
-                     AND c.status IN ('done', 'failed')
-               ){sem_clause})
-             ORDER BY f.created_at LIMIT ?2"
-        );
-        let pending = self.with_read_conn(|conn| pending_asset_paths(conn, &sql, library_id, max))?;
+        let use_semantic = siglip2::vision_available();
+        let pending = self.with_read_conn(|conn| {
+            crate::video_pending::select_batch(conn, library_id, max, use_semantic)
+        })?;
         if pending.is_empty() {
             return Ok(0);
         }
@@ -366,9 +338,8 @@ impl Engine {
         // 批内 2 路并发执行 Phase 1（硬件抽帧 + 音频 + ASR + Vision OCR），避免打爆 VideoToolbox 硬件会话
         let unloaded_for_vision = AtomicBool::new(false);
         let p1_workers = workers.min(2).min(pending.len());
-        let phase1: Vec<(String, Result<VideoPhase1>)> = par_map(pending, p1_workers, |(asset_id, path)| {
-            let res = extract_video_phase1(&path, &unloaded_for_vision);
-            (asset_id, res)
+        let phase1 = par_map(pending, p1_workers, |video| {
+            video.try_copies(|path| extract_video_phase1(path, &unloaded_for_vision))
         });
 
         let mut ok_ids: Vec<String> = Vec::with_capacity(phase1.len());
@@ -376,11 +347,11 @@ impl Engine {
         let mut failed_ids: Vec<String> = Vec::new();
         for (aid, res) in phase1 {
             match res {
-                Ok(v) => {
+                Some(v) => {
                     ok_ids.push(aid);
                     ok_p1.push(v);
                 }
-                Err(_) => failed_ids.push(aid),
+                None => failed_ids.push(aid),
             }
         }
         let ok_analyzed = analyze_video_batch_phase2(ok_p1, workers);

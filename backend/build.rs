@@ -3,6 +3,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/scan_events.m");
         println!("cargo:rerun-if-changed=src/image_io.m");
         println!("cargo:rerun-if-changed=src/video_io.m");
+        println!("cargo:rerun-if-changed=src/video_audio.h");
         println!("cargo:rerun-if-changed=src/speech_asr.m");
         println!("cargo:rerun-if-changed=src/vault_auth.m");
         println!("cargo:rerun-if-changed=src/system_metrics.m");

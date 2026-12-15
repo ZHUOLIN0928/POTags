@@ -230,7 +230,7 @@ fn join_tokens(parts: &[String]) -> String {
     out
 }
 
-fn empty_transcript(status: &str, locale: &str) -> VideoTranscript {
+pub(crate) fn empty_transcript(status: &str, locale: &str) -> VideoTranscript {
     VideoTranscript {
         status: status.to_string(),
         locale: locale.to_string(),
@@ -248,6 +248,22 @@ pub fn persist_video_transcript(
     transcript: &VideoTranscript,
     now: &str,
 ) -> Result<()> {
+    // A failed background refresh is not a request to erase a previous transcript.
+    // The timeline records the current attempt. Keep the last usable text and
+    // jump targets (including text-only client submissions) until a replacement.
+    if transcript.status != "completed"
+        && transcript.full_text.trim().is_empty()
+        && transcript.segments.is_empty()
+        && tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM analysis_video_transcripts WHERE asset_id = ?1)
+                 OR EXISTS (SELECT 1 FROM asset_signals WHERE asset_id = ?1
+                            AND extractor_name = 'potags_video_asr' AND trim(text_summary) <> '')",
+            [asset_id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return rebuild_asset_tags_fts(tx, asset_id);
+    }
     tx.execute("DELETE FROM analysis_video_transcripts WHERE asset_id = ?1", [asset_id])?;
     for (idx, seg) in transcript.segments.iter().enumerate() {
         tx.execute(
