@@ -211,3 +211,61 @@ fn failed_requeue_rolls_back_invalidated_work() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn force_reanalysis_only_wakes_needed_hash_work_in_its_library() -> anyhow::Result<()> {
+    for kind in ["semantic_embed", "ocr_extract", "ai_provenance", "all"] {
+        for preverified in [false, true] {
+            let dir = tempdir()?;
+            let media = dir.path().join("first");
+            let other_media = dir.path().join("second");
+            fs::create_dir(&media)?;
+            fs::create_dir(&other_media)?;
+            fs::write(media.join("a.jpg"), b"synthetic-a")?;
+            fs::write(other_media.join("b.jpg"), b"synthetic-b")?;
+            let path = dir.path().join("jobs.sqlite");
+            let engine = Engine::open(&path)?;
+            let created = create(&engine, &media);
+            let other = create(&engine, &other_media);
+            let lib = created["library_id"].as_str().unwrap();
+            let other_lib = other["library_id"].as_str().unwrap();
+            let db = Connection::open(&path)?;
+            if preverified {
+                // Use the real hash step, not an artificial status edit.
+                assert_eq!(engine.run_hash_batch(lib, 8)?, 1);
+            }
+            let hash = job(&db, lib, "blake3_hash");
+            let other_hash = job(&db, other_lib, "blake3_hash");
+            let thumb = job(&db, lib, "thumbnail_gen");
+            for id in [lib, other_lib] {
+                call(&engine, "jobs.set_policy", json!({"library_id":id,"policy":"paused"}));
+            }
+            let job_status = |id: &str| -> rusqlite::Result<String> {
+                db.query_row("SELECT status FROM background_jobs WHERE job_id=?1", [id], |r| r.get(0))
+            };
+            let file_hash_state = |rel: &str| -> rusqlite::Result<String> {
+                db.query_row("SELECT hash_state FROM file_instances WHERE rel_path=?1", [rel], |r| r.get(0))
+            };
+            assert_eq!(job_status(&hash)?, "paused");
+            assert_eq!(file_hash_state("a.jpg")?, if preverified { "verified" } else { "pending" });
+            let result = call(
+                &engine,
+                "jobs.reanalyze",
+                json!({"library_id":lib,"job_type":kind,"force_all":true}),
+            );
+            assert_eq!(result["status"], "queued");
+            assert_eq!(job_status(&hash)?, if preverified { "paused" } else { "queued" });
+            assert_eq!(job_status(&other_hash)?, "paused");
+            assert_eq!(job_status(&thumb)?, "paused");
+            for _ in 0..3 {
+                engine.run_scheduler_once()?;
+            }
+            assert_eq!(file_hash_state("a.jpg")?, "verified");
+            assert_eq!(file_hash_state("b.jpg")?, "pending");
+            assert_eq!(job_status(&thumb)?, "paused");
+            assert_eq!(fs::read(media.join("a.jpg"))?, b"synthetic-a");
+            assert_eq!(fs::read(other_media.join("b.jpg"))?, b"synthetic-b");
+        }
+    }
+    Ok(())
+}

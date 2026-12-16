@@ -272,6 +272,23 @@ impl Engine {
                 "UPDATE analysis_library_policy SET policy = 'immediate', updated_at = ?1 WHERE library_id = ?2",
                 params![now, library_id],
             )?;
+            if matches!(job_type, "semantic_embed" | "ocr_extract" | "ai_provenance" | "all") {
+                // Analysis only accepts verified files. A forced resume must not
+                // leave its required hash work paused; unrelated jobs stay paused.
+                tx.execute(
+                    "UPDATE background_jobs SET status = 'queued', updated_at = ?1
+                     WHERE library_id = ?2 AND job_type = 'blake3_hash' AND status = 'paused'
+                       AND EXISTS (
+                           SELECT 1 FROM file_instances f
+                           JOIN watch_roots r ON r.root_id = f.watch_root_id
+                           JOIN logical_assets a ON a.asset_id = f.asset_id
+                           WHERE r.library_id = ?2 AND r.is_online = 1
+                             AND f.role = 'primary' AND f.hash_state = 'pending'
+                             AND a.vault_state = 'none' AND a.is_deleted = 0
+                       )",
+                    params![now, library_id],
+                )?;
+            }
         }
         let status = if paused && !resume { "paused" } else { "queued" };
         let online_total: i64 = tx.query_row(

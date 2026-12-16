@@ -130,15 +130,9 @@ impl Engine {
                     |r| r.get(0),
                 )
                 .optional()?;
-            let incomplete_jobs: Vec<&Value> = jobs
-                .iter()
-                .filter(|j| matches!(j["status"].as_str(), Some("queued" | "running" | "paused")))
-                .collect();
-            let all_incomplete_paused = !incomplete_jobs.is_empty()
-                && incomplete_jobs.iter().all(|j| j["status"] == "paused");
-            let global_policy = if stored_policy.as_deref() == Some("paused") || all_incomplete_paused {
-                "paused".to_string()
-            } else if let Some(pol) = stored_policy {
+            // The library policy is distinct from the state of individual jobs.
+            // Otherwise pausing every job disables their individual Resume controls.
+            let global_policy = if let Some(pol) = stored_policy {
                 pol
             } else if jobs.iter().any(|j| {
                 matches!(j["status"].as_str(), Some("queued" | "running"))
