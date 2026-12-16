@@ -31,11 +31,8 @@ fn call(engine: &Engine, method: &str, params: Value) -> Value {
 }
 
 impl ScanFixture {
-    fn new() -> anyhow::Result<Self> {
-        let dir = tempdir()?;
-        let root = dir.path().join("media");
-        fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
+    fn mount(dir: TempDir) -> anyhow::Result<Self> {
+        let root = dir.path().join("media").canonicalize()?;
         let db_path = dir.path().join("library.sqlite");
         let engine = Engine::open(&db_path)?;
         let created = call(
@@ -50,18 +47,7 @@ impl ScanFixture {
             scan_job_id: created["initial_scan_job_id"].as_str().unwrap().to_owned(),
             remaining_dirs: vec![root.to_string_lossy().into_owned()],
         };
-        fs::write(root.join("late.jpg"), b"synthetic image bytes")?;
         let db = Connection::open(&db_path)?;
-        db.execute("UPDATE background_jobs SET status='running', processed_items=4, total_items=4 WHERE job_id=?1", [&cursor.scan_job_id])?;
-        save_checkpoint(
-            &db,
-            &library,
-            "quick_scan",
-            "scanning",
-            &serde_json::to_string(&cursor)?,
-            4,
-            4,
-        )?;
         Ok(Self {
             _dir: dir,
             db,
@@ -70,6 +56,27 @@ impl ScanFixture {
             library,
             cursor,
         })
+    }
+
+    fn new() -> anyhow::Result<Self> {
+        let dir = tempdir()?;
+        fs::create_dir(dir.path().join("media"))?;
+        let f = Self::mount(dir)?;
+        fs::write(f.root.join("late.jpg"), b"synthetic image bytes")?;
+        f.db.execute(
+            "UPDATE background_jobs SET status='running', processed_items=4, total_items=4 WHERE job_id=?1",
+            [&f.cursor.scan_job_id],
+        )?;
+        save_checkpoint(
+            &f.db,
+            &f.library,
+            "quick_scan",
+            "scanning",
+            &serde_json::to_string(&f.cursor)?,
+            4,
+            4,
+        )?;
+        Ok(f)
     }
 
     fn status(&self) -> anyhow::Result<String> {
@@ -291,6 +298,97 @@ fn failed_checkpoint_write_rolls_back_every_asset_in_batch() -> anyhow::Result<(
     assert_eq!(resume_interrupted_scans(&reopened), 1);
     f.await_status("completed")?;
     assert_eq!(f.count()?, 202);
+    assert!(load_checkpoint(&f.db, &f.library, "quick_scan")?.is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn incomplete_scan_retries_the_same_root_until_all_files_are_readable() -> anyhow::Result<()> {
+    use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
+
+    let dir = tempdir()?;
+    let root = dir.path().join("media");
+    fs::create_dir(&root)?;
+    fs::write(root.join("first.jpg"), b"readable")?;
+    // Invalid UTF-8 reaches scan_single_file's error path even under a privileged test runner.
+    // Filesystems that reject such names can instead exercise a denied read.
+    let invalid = root.join(std::ffi::OsString::from_vec(b"bad-\xff.jpg".to_vec()));
+    let blocked = if fs::write(&invalid, b"retry me").is_ok() {
+        invalid
+    } else {
+        let file = root.join("blocked.jpg");
+        fs::write(&file, b"retry me")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000))?;
+        if fs::File::open(&file).is_ok() {
+            return Ok(()); // Cannot simulate a denied read on this filesystem as root.
+        }
+        file
+    };
+    // No artificial job or checkpoint here: library.create must persist both on failure.
+    let f = ScanFixture::mount(dir)?;
+    for repaired in [false, true] {
+        f.await_status("failed")?;
+        assert_eq!(f.count()?, 1);
+        let cp = load_checkpoint(&f.db, &f.library, "quick_scan")?.expect("missing retry cursor");
+        assert_eq!(cp.phase, "failed");
+        let cursor: ScanCheckpointCursor = serde_json::from_str(&cp.cursor_json)?;
+        assert_eq!(cursor.root_id, f.cursor.root_id);
+        assert_eq!(cursor.scan_job_id, f.cursor.scan_job_id);
+        assert_eq!(cursor.abs_path, f.cursor.abs_path);
+        let engine = Engine::open(&f.db_path)?;
+        assert_eq!(resume_interrupted_scans(&engine), 0);
+        if repaired {
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o600))?;
+            fs::rename(&blocked, f.root.join("second.jpg"))?;
+        }
+        let retry = call(&engine, "jobs.retry", json!({"job_id":f.cursor.scan_job_id}));
+        assert_eq!(retry["status"], "queued");
+        assert_eq!(resume_interrupted_scans(&engine), 1);
+    }
+    f.await_status("completed")?;
+    assert_eq!(f.count()?, 2);
+    assert_eq!(
+        f.db.query_row(
+            "SELECT COUNT(*) FROM file_instances WHERE watch_root_id=?1 AND rel_path='second.jpg'",
+            [&f.cursor.root_id],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert!(load_checkpoint(&f.db, &f.library, "quick_scan")?.is_none());
+    assert_eq!(fs::read(f.root.join("second.jpg"))?, b"retry me");
+    Ok(())
+}
+
+#[test]
+fn toggling_failed_scan_rearms_its_checkpoint_and_respects_pause() -> anyhow::Result<()> {
+    let f = ScanFixture::new()?;
+    let engine = Engine::open(&f.db_path)?;
+    f.db.execute_batch(
+        "CREATE TRIGGER stop_scan BEFORE INSERT ON logical_assets
+         BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )?;
+    assert_eq!(resume_interrupted_scans(&engine), 1);
+    f.await_status("failed")?;
+    f.db.execute_batch("DROP TRIGGER stop_scan;")?;
+    let toggle = || {
+        call(
+            &engine,
+            "jobs.toggle_pause",
+            json!({"job_id":f.cursor.scan_job_id}),
+        )
+    };
+    assert_eq!(toggle()["status"], "queued");
+    let checkpoint = load_checkpoint(&f.db, &f.library, "quick_scan")?.unwrap();
+    assert_eq!(checkpoint.phase, "scanning");
+    assert_eq!(toggle()["status"], "paused");
+    assert_eq!(resume_interrupted_scans(&engine), 0);
+    assert_eq!(toggle()["status"], "queued");
+    let reopened = Engine::open(&f.db_path)?;
+    assert_eq!(resume_interrupted_scans(&reopened), 1);
+    f.await_status("completed")?;
+    assert_eq!(f.count()?, 1);
     assert!(load_checkpoint(&f.db, &f.library, "quick_scan")?.is_none());
     Ok(())
 }

@@ -235,8 +235,25 @@ pub(crate) fn register(
     tx.execute(
         "INSERT INTO background_jobs(job_id,library_id,job_type,title,status,schedule_policy,
          total_items,processed_items,failed_items,current_item_label,created_at,updated_at)
-         VALUES(?1,?2,'quick_scan','快速扫描入库','running','idle_only',0,0,0,'快速扫描入库',?3,?3)",
+         VALUES(?1,?2,'quick_scan','快速扫描入库',
+             CASE WHEN EXISTS (SELECT 1 FROM analysis_library_policy WHERE library_id=?2 AND policy='paused')
+                  THEN 'paused' ELSE 'running' END,
+             'idle_only',0,0,0,'快速扫描入库',?3,?3)",
         params![job, p.library_id, now],
+    )?;
+    // The initial cursor and the scan job must become visible together.
+    crate::job_checkpoints::save_scan_checkpoint(
+        &tx,
+        &p.library_id,
+        "scanning",
+        &crate::job_checkpoints::ScanCheckpointCursor {
+            root_id: root.clone(),
+            abs_path: path.to_string(),
+            scan_job_id: job.clone(),
+            remaining_dirs: vec![path.to_string()],
+        },
+        0,
+        0,
     )?;
     tx.commit()?;
     Ok(Mount {

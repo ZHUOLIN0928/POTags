@@ -81,8 +81,10 @@ pub fn load_checkpoint(
     job_type: &str,
 ) -> Result<Option<JobCheckpoint>> {
     conn.query_row(
-        "SELECT library_id, job_type, phase, cursor_json, processed_items, total_items, updated_at
-         FROM job_checkpoints WHERE library_id = ?1 AND job_type = ?2",
+        "SELECT library_id, ?2, phase, cursor_json, processed_items, total_items, updated_at
+         FROM job_checkpoints WHERE library_id = ?1
+           AND (job_type = ?2 OR (?2 = 'quick_scan' AND job_type GLOB 'quick_scan:*'))
+         ORDER BY updated_at DESC, job_type LIMIT 1",
         params![library_id, job_type],
         |r| {
             Ok(JobCheckpoint {
@@ -102,9 +104,79 @@ pub fn load_checkpoint(
 
 pub fn clear_checkpoint(conn: &Connection, library_id: &str, job_type: &str) -> Result<()> {
     conn.execute(
-        "DELETE FROM job_checkpoints WHERE library_id = ?1 AND job_type = ?2",
+        "DELETE FROM job_checkpoints WHERE library_id = ?1
+           AND (job_type = ?2 OR (?2 = 'quick_scan' AND job_type GLOB 'quick_scan:*'))",
         params![library_id, job_type],
     )?;
+    Ok(())
+}
+
+// Keep the existing checkpoint schema, but key new scan cursors by job ID.
+// A library may have several roots, so a shared quick_scan slot is not safe.
+pub(crate) fn save_scan_checkpoint(
+    tx: &rusqlite::Transaction<'_>,
+    library_id: &str,
+    phase: &str,
+    cursor: &ScanCheckpointCursor,
+    processed_items: i64,
+    total_items: i64,
+) -> Result<()> {
+    clear_scan_checkpoint(tx, library_id, &cursor.scan_job_id)?;
+    save_checkpoint(
+        tx,
+        library_id,
+        &format!("quick_scan:{}", cursor.scan_job_id),
+        phase,
+        &serde_json::to_string(cursor)?,
+        processed_items,
+        total_items,
+    )
+}
+
+pub(crate) fn clear_scan_checkpoint(
+    tx: &rusqlite::Transaction<'_>,
+    library_id: &str,
+    job_id: &str,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM job_checkpoints WHERE library_id = ?1 AND
+           (job_type = 'quick_scan:' || ?2 OR (job_type = 'quick_scan' AND
+            CASE WHEN json_valid(cursor_json) THEN json_extract(cursor_json, '$.scan_job_id') END = ?2))",
+        params![library_id, job_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn cancel_scans_for_detached_root(
+    tx: &rusqlite::Transaction<'_>,
+    library_id: &str,
+    root_id: &str,
+) -> Result<()> {
+    let job_ids = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT j.job_id FROM job_checkpoints c
+             JOIN background_jobs j ON j.library_id = c.library_id AND j.job_type = 'quick_scan'
+                 AND c.job_type IN ('quick_scan', 'quick_scan:' || j.job_id)
+             JOIN watch_roots r ON r.library_id = j.library_id AND r.root_id = ?2
+             WHERE c.library_id = ?1 AND CASE WHEN json_valid(c.cursor_json) THEN
+                 json_extract(c.cursor_json, '$.scan_job_id') = j.job_id
+                 AND json_extract(c.cursor_json, '$.root_id') = r.root_id
+                 AND json_extract(c.cursor_json, '$.abs_path') = r.abs_path END",
+        )?;
+        let rows = stmt.query_map(params![library_id, root_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let now = Database::now();
+    for job_id in job_ids {
+        tx.execute(
+            "UPDATE background_jobs SET status = 'completed', failed_items = 0, error_message = NULL,
+                current_item_label = '目录已解绑，扫描终止', updated_at = ?1
+             WHERE job_id = ?2 AND library_id = ?3
+               AND job_type = 'quick_scan' AND status IN ('queued', 'running', 'paused', 'failed')",
+            params![now, job_id, library_id],
+        )?;
+        clear_scan_checkpoint(tx, library_id, &job_id)?;
+    }
     Ok(())
 }
 
@@ -137,10 +209,10 @@ pub fn resume_interrupted_scans(engine: &Engine) -> usize {
                 "SELECT c.library_id, c.cursor_json
                  FROM job_checkpoints c
                  JOIN libraries l ON l.library_id = c.library_id
-                 JOIN background_jobs j ON j.library_id = c.library_id AND j.job_type = c.job_type
+                 JOIN background_jobs j ON j.library_id = c.library_id AND j.job_type = 'quick_scan'
                       AND j.job_id = CASE WHEN json_valid(c.cursor_json) THEN json_extract(c.cursor_json, '$.scan_job_id') END
                  LEFT JOIN analysis_library_policy p ON p.library_id = c.library_id
-                 WHERE c.job_type = 'quick_scan' AND c.phase = 'scanning' AND l.merge_state = 'active'
+                 WHERE c.job_type IN ('quick_scan', 'quick_scan:' || j.job_id) AND c.phase = 'scanning' AND l.merge_state = 'active'
                    AND j.status IN ('queued', 'running') AND COALESCE(p.policy, '') != 'paused'",
             )?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -179,7 +251,8 @@ pub(crate) fn scan_can_resume(
             JOIN watch_roots r ON r.library_id = j.library_id AND r.root_id = ?3
             LEFT JOIN scan_roots s ON s.root_id = r.root_id
             LEFT JOIN analysis_library_policy p ON p.library_id = j.library_id
-            JOIN job_checkpoints c ON c.library_id = j.library_id AND c.job_type = j.job_type
+            JOIN job_checkpoints c ON c.library_id = j.library_id
+               AND c.job_type IN ('quick_scan', 'quick_scan:' || j.job_id)
             WHERE j.library_id = ?1 AND j.job_id = ?2 AND j.job_type = 'quick_scan'
               AND l.merge_state = 'active' AND COALESCE(p.policy, '') != 'paused'
               AND j.status IN ('queued', 'running') AND c.phase = 'scanning'
@@ -194,7 +267,7 @@ pub(crate) fn scan_can_resume(
     )?)
 }
 
-/// 断点数量按图库/类型组合受限，绝不能拿同一图库另一条扫描任务的断点重试。
+/// 只加载对应扫描任务的断点；兼容单个旧版 quick_scan 游标。
 pub(crate) fn retry_scan(
     tx: &rusqlite::Transaction<'_>,
     library_id: &str,
@@ -202,11 +275,21 @@ pub(crate) fn retry_scan(
     status: &str,
     now: &str,
 ) -> Result<()> {
-    let cursor = load_checkpoint(tx, library_id, "quick_scan")?
-        .filter(|cp| matches!(cp.phase.as_str(), "failed" | "scanning"))
-        .and_then(|cp| serde_json::from_str::<ScanCheckpointCursor>(&cp.cursor_json).ok())
-        .filter(|cursor| cursor.scan_job_id == job_id)
+    let (checkpoint_key, cursor_json): (String, String) = tx
+        .query_row(
+            "SELECT job_type, cursor_json FROM job_checkpoints
+             WHERE library_id = ?1 AND job_type IN ('quick_scan', 'quick_scan:' || ?2)
+               AND phase IN ('failed', 'scanning')
+               AND CASE WHEN json_valid(cursor_json)
+                   THEN json_extract(cursor_json, '$.scan_job_id') END = ?2
+             ORDER BY (job_type = 'quick_scan') LIMIT 1",
+            params![library_id, job_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
         .ok_or_else(|| anyhow::anyhow!("INVALID_PARAMS"))?;
+    let cursor: ScanCheckpointCursor =
+        serde_json::from_str(&cursor_json).map_err(|_| anyhow::anyhow!("INVALID_PARAMS"))?;
     let changed = tx.execute(
         "UPDATE background_jobs SET status = ?1, failed_items = 0, error_message = NULL,
             current_item_label = '等待从断点继续扫描', updated_at = ?2
@@ -218,8 +301,8 @@ pub(crate) fn retry_scan(
     anyhow::ensure!(changed == 1, "INVALID_PARAMS");
     tx.execute(
         "UPDATE job_checkpoints SET phase = 'scanning', updated_at = ?1
-         WHERE library_id = ?2 AND job_type = 'quick_scan'",
-        params![now, library_id],
+         WHERE library_id = ?2 AND job_type = ?3",
+        params![now, library_id, checkpoint_key],
     )?;
     Ok(())
 }
@@ -235,8 +318,9 @@ pub(crate) fn fail_resumed_scan(
         let now = Database::now();
         tx.execute(
             "UPDATE job_checkpoints SET phase = 'failed', updated_at = ?1
-             WHERE library_id = ?2 AND job_type = 'quick_scan'",
-            params![now, library_id],
+             WHERE library_id = ?2 AND job_type IN ('quick_scan', 'quick_scan:' || ?3)
+               AND CASE WHEN json_valid(cursor_json) THEN json_extract(cursor_json, '$.scan_job_id') END = ?3",
+            params![now, library_id, cursor.scan_job_id],
         )?;
         tx.execute(
             "UPDATE background_jobs SET status = 'failed', updated_at = ?1,

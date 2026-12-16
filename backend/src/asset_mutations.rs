@@ -197,21 +197,37 @@ impl Engine {
     /// 单任务级别暂停/恢复（匹配前端左下角任务卡片单条控制按钮）。
     pub fn jobs_toggle_pause(&self, p: Value) -> Result<Value> {
         let job_id = req_str(&p, "job_id")?;
-        let db = self.db.lock().unwrap();
-        let status: String = db
-            .conn
-            .query_row("SELECT status FROM background_jobs WHERE job_id = ?1", [job_id], |r| r.get(0))
+        let mut db = self.db.lock().unwrap();
+        let tx = db.tx()?;
+        let (status, library_id, job_type): (String, String, String) = tx
+            .query_row(
+                "SELECT status, library_id, job_type FROM background_jobs WHERE job_id = ?1",
+                [job_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .optional()?
             .ok_or_else(|| anyhow!("ASSET_NOT_FOUND"))?;
+        if status == "failed" && job_type == "quick_scan" {
+            let paused: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM analysis_library_policy WHERE library_id = ?1 AND policy = 'paused')",
+                [&library_id],
+                |r| r.get(0),
+            )?;
+            let next = if paused { "paused" } else { "queued" };
+            crate::job_checkpoints::retry_scan(&tx, &library_id, job_id, next, &Database::now())?;
+            tx.commit()?;
+            return Ok(json!({ "job_id": job_id, "status": next }));
+        }
         let next = match status.as_str() {
             "running" | "queued" => "paused",
             "paused" | "failed" => "queued",
             other => other,
         };
-        db.conn.execute(
+        tx.execute(
             "UPDATE background_jobs SET status = ?1, updated_at = ?2 WHERE job_id = ?3",
             params![next, Database::now(), job_id],
         )?;
+        tx.commit()?;
         Ok(json!({ "job_id": job_id, "status": next }))
     }
 
