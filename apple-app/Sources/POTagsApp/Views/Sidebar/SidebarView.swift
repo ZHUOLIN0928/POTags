@@ -182,14 +182,14 @@ public struct SidebarView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "gauge.with.dots.needle.33percent")
                         .font(POTagsTheme.iconMedium)
-                        .frame(width: 20, alignment: .center)
+                        .frame(width: 22, alignment: .center)
                     Text("后台活动")
-                        .font(POTagsTheme.fontBody)
+                        .font(POTagsTheme.fontSidebarItem)
                         .lineLimit(1)
                     Spacer()
                     SidebarActiveJobsCountBadge(jobsState: store.jobsState)
                 }
-                .padding(.vertical, 3)
+                .padding(.vertical, 4.5)
                 .tag(SidebarDestination.backgroundTasks)
 
                 Button {
@@ -241,31 +241,31 @@ public struct SidebarView: View {
     private func sidebarSectionTitle(_ title: String) -> some View {
         Text(title)
             .font(POTagsTheme.fontSidebarHeader)
-            .foregroundStyle(.primary.opacity(0.86))
+            .foregroundStyle(.primary.opacity(0.90))
             .textCase(nil)
-            .padding(.top, 4)
-            .padding(.bottom, 2)
+            .padding(.top, 6)
+            .padding(.bottom, 3)
     }
 
     private func sidebarItem(title: String, symbol: String, count: Int?) -> some View {
         HStack(spacing: 10) {
             Image(systemName: symbol)
                 .font(POTagsTheme.iconMedium)
-                .frame(width: 20, alignment: .center)
+                .frame(width: 22, alignment: .center)
             Text(title)
-                .font(POTagsTheme.fontBody)
+                .font(POTagsTheme.fontSidebarItem)
                 .lineLimit(1)
             Spacer()
             if let count, count > 0 {
                 Text("\(count)")
-                    .font(POTagsTheme.fontCaption)
+                    .font(POTagsTheme.fontSidebarCount)
                     .monospacedDigit()
                     .numericRollTransition()
                     .foregroundStyle(.secondary)
                     .animation(POTagsTheme.springSelect, value: count)
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 4.5)
     }
 
     private func renameAlbumSheet(_ album: AlbumSummary) -> some View {
@@ -329,21 +329,21 @@ private struct SidebarVaultRow: View {
         HStack(spacing: 10) {
             Image(systemName: isUnlocked ? "lock.open" : "lock.fill")
                 .font(POTagsTheme.iconMedium)
-                .frame(width: 20, alignment: .center)
+                .frame(width: 22, alignment: .center)
             Text("私密保险箱")
-                .font(POTagsTheme.fontBody)
+                .font(POTagsTheme.fontSidebarItem)
                 .lineLimit(1)
             Spacer()
             if vaultState.vaultedCount > 0 {
                 Text("\(vaultState.vaultedCount)")
-                    .font(POTagsTheme.fontCaption)
+                    .font(POTagsTheme.fontSidebarCount)
                     .monospacedDigit()
                     .numericRollTransition()
                     .foregroundStyle(.secondary)
                     .animation(POTagsTheme.springSelect, value: vaultState.vaultedCount)
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 4.5)
     }
 }
 
@@ -355,7 +355,7 @@ private struct SidebarActiveJobsCountBadge: View {
         let count = jobsState.activeJobCount
         if count > 0 {
             Text("\(count)")
-                .font(POTagsTheme.fontCaption)
+                .font(POTagsTheme.fontSidebarCount)
                 .monospacedDigit()
                 .numericRollTransition()
                 .foregroundStyle(.secondary)

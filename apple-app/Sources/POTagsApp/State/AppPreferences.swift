@@ -142,6 +142,7 @@ public final class AppPreferences {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var gridSizePersistTask: Task<Void, Never>?
     @ObservationIgnored private var faceThresholdPersistTask: Task<Void, Never>?
+    public let inspectorLayout: InspectorLayoutPreferences
 
     public var appearanceMode: AppAppearanceMode {
         didSet { defaults.set(appearanceMode.rawValue, forKey: Key.appearanceMode) }
@@ -274,6 +275,7 @@ public final class AppPreferences {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.inspectorLayout = InspectorLayoutPreferences(defaults: defaults)
         self.appearanceMode = defaults.string(forKey: Key.appearanceMode).flatMap(AppAppearanceMode.init(rawValue:)) ?? .system
         self.photoSortOrder = defaults.string(forKey: Key.photoSortOrder).flatMap(PhotoSortOrder.init(rawValue:)) ?? .newestFirst
         let savedSize = defaults.double(forKey: Key.gridItemSize)

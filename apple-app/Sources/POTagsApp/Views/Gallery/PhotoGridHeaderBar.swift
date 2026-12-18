@@ -88,6 +88,10 @@ struct PhotoGridHeaderBar: View {
                                 } else {
                                     Text("暂无项目")
                                 }
+                                if store.isInitialScanning {
+                                    Text(" · 后台扫描中…")
+                                        .foregroundStyle(Color.accentColor)
+                                }
                             }
                             .font(POTagsTheme.fontFootnote)
                             .monospacedDigit()

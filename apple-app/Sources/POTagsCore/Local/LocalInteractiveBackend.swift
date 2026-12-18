@@ -36,7 +36,7 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
     private let startedAt = Date()
     private let scanner = LocalMediaScanner()
 
-    private var activeLibraryId: String = "lib-0001-main"
+    var activeLibraryId: String = "lib-0001-main"
     private var activeLibraryName: String = "主记忆库"
     private var activeLibraryDbDir: String = LocalAnalysisCacheStore.defaultDirectoryPath
 
@@ -190,6 +190,7 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
         libraryName: String,
         dbDir: String,
         rootPaths: [String],
+        onBatchReady: (@Sendable () -> Void)? = nil,
         onProgress: (@Sendable (Int, Int, Int, Int) -> Void)? = nil
     ) async -> LibraryCreateResult {
         activeLibraryId = "lib-local-\(nextSeq())"
@@ -230,19 +231,27 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
             guard seen.insert(url.path).inserted else { continue }
             let rootId = "root-\(nextSeq())"
             let scanned = await scanner.scanDirectoryReadOnly(
-                rootURL: url, rootId: rootId, libraryId: loading, indexDirectory: dbDir, onProgress: onProgress
+                rootURL: url,
+                rootId: rootId,
+                libraryId: loading,
+                indexDirectory: dbDir,
+                onBatch: makeStreamingBatchHandler(rootId: rootId, expectedLibraryId: loading, onBatchReady: onBatchReady),
+                onProgress: onProgress
             )
             guard loading == activeLibraryId, !Task.isCancelled else {
                 return LibraryCreateResult(libraryId: loading, watchRootIds: [], initialScanJobId: "job-quick-scan")
             }
             rootIds.append(rootId)
             let added = registerScanned(scanned, rootId: rootId)
-            assetOrder.append(contentsOf: added)
+            if !added.isEmpty {
+                assetOrder.append(contentsOf: added)
+            }
+            let rootAssetCount = assetRootById.values.filter { $0 == rootId }.count
             watchRoots.append(WatchRootInfo(
                 rootId: rootId, originLibraryId: loading, displayName: url.lastPathComponent, absPath: url.path,
-                isOnline: FileManager.default.fileExists(atPath: url.path), assetCount: added.count, autoIngestNew: true
+                isOnline: FileManager.default.fileExists(atPath: url.path), assetCount: rootAssetCount, autoIngestNew: true
             ))
-            appendLog("只读索引：\(url.lastPathComponent) 共 \(added.count) 项媒体资产", jobId: "job-scan")
+            appendLog("只读索引：\(url.lastPathComponent) 共 \(rootAssetCount) 项媒体资产", jobId: "job-scan")
         }
         rebuildPeopleClusters()
 
@@ -300,7 +309,7 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
         )
     }
 
-    private func registerScanned(_ scanned: [LocalMediaScanner.ScannedAsset], rootId: String) -> [String] {
+    func registerScanned(_ scanned: [LocalMediaScanner.ScannedAsset], rootId: String) -> [String] {
         var inserted: [String] = []
         inserted.reserveCapacity(scanned.count)
         let registeredPaths = Set(assetFileURLById.values)

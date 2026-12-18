@@ -46,7 +46,9 @@ public enum POTagsTheme {
     public static let fontSubheadlineSemibold = Font.system(size: 13.5, weight: .semibold)
     public static let fontBody = Font.system(size: 14, weight: .regular)
     public static let fontBodyMedium = Font.system(size: 14, weight: .medium)
-    public static let fontSidebarHeader = Font.system(size: 14.5, weight: .semibold)
+    public static let fontSidebarItem = Font.system(size: 14.5, weight: .medium)
+    public static let fontSidebarCount = Font.system(size: 13, weight: .medium)
+    public static let fontSidebarHeader = Font.system(size: 15, weight: .semibold)
     public static let fontBodyStrong = Font.system(size: 15, weight: .semibold)
     public static let fontTitle3 = Font.system(size: 19, weight: .semibold)
     public static let fontTitle2 = Font.system(size: 24, weight: .semibold)
@@ -76,6 +78,7 @@ public enum POTagsTheme {
     public static let springPage = Animation.spring(duration: 0.36, bounce: 0.0)
     public static let springHover = Animation.spring(duration: 0.18, bounce: 0.0)
     public static let springQuickFade = Animation.easeOut(duration: 0.16)
+    public static let gridZoomCurve = Animation.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.28)
 
     public static func motion(_ animation: Animation, reduceMotion: Bool) -> Animation {
         reduceMotion ? .easeInOut(duration: 0.14) : animation

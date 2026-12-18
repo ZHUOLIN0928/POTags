@@ -3,6 +3,7 @@ import POTagsCore
 
 /// 网格密度调节弹窗：滑块 + 图标微调 + 四档快捷预设（零换行拥挤）
 struct GridDensityPopoverView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var store: AppStore
     @Binding var isPresented: Bool
 
@@ -23,7 +24,9 @@ struct GridDensityPopoverView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    store.gridItemSize = max(72, store.gridItemSize - 24)
+                    withAnimation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion)) {
+                        store.gridItemSize = max(72, store.gridItemSize - 24)
+                    }
                 } label: {
                     Image(systemName: "square.grid.3x3")
                         .font(POTagsTheme.iconSmall)
@@ -36,7 +39,9 @@ struct GridDensityPopoverView: View {
                     .controlSize(.small)
 
                 Button {
-                    store.gridItemSize = min(280, store.gridItemSize + 24)
+                    withAnimation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion)) {
+                        store.gridItemSize = min(280, store.gridItemSize + 24)
+                    }
                 } label: {
                     Image(systemName: "square.grid.2x2")
                         .font(POTagsTheme.iconSmall)
@@ -72,7 +77,9 @@ struct GridDensityPopoverView: View {
 
     private func densityRow(title: String, size: Double, isActive: Bool) -> some View {
         Button {
-            store.gridItemSize = size
+            withAnimation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion)) {
+                store.gridItemSize = size
+            }
             isPresented = false
         } label: {
             HStack {

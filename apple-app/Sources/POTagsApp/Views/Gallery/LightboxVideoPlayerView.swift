@@ -13,6 +13,9 @@ struct LightboxVideoPlayerView: View {
     let assetId: String
     let posterImage: CGImage?
     let isImmersive: Bool
+    let timeline: VideoTimelinePresentation?
+    let searchJumps: [VideoSearchMatchedSegment]
+    let playbackSync: VideoPlaybackSyncState
     let seekCommand: VideoSeekCommand
     let takeVideoSeek: (VideoSeekCommand) -> VideoSeekCommand?
     let onZoomStateChange: (CGFloat, Bool) -> Void
@@ -25,6 +28,7 @@ struct LightboxVideoPlayerView: View {
     @ViewState private var playbackRate: Double = 1.0
     @ViewState private var showVolumePopover: Bool = false
     @ViewState private var showSpeedPopover: Bool = false
+    @ViewState private var showLiveCaptions: Bool = true
     @ViewState private var isMouseAwake: Bool = false
     @ViewState private var isHoveringControls: Bool = false
     @ViewState private var idleHideTask: Task<Void, Never>?
@@ -86,21 +90,32 @@ struct LightboxVideoPlayerView: View {
                 if size.width > 100 && size.height > 100 { stageSize = size }
             }
 
-            if shouldShowControls {
-                liquidGlassControlBar
-                    .padding(.horizontal, 28)
-                    .padding(.bottom, 22)
-                    .onHover { hovering in
-                        isHoveringControls = hovering
-                        if hovering {
-                            idleHideTask?.cancel()
-                            isMouseAwake = true
-                        } else if isImmersive {
-                            scheduleIdleHide()
+            VStack(spacing: 10) {
+                VideoTimelineOverlayStrip(
+                    assetId: assetId,
+                    timeline: timeline,
+                    searchJumps: searchJumps,
+                    playbackSync: playbackSync,
+                    showLiveCaptions: showLiveCaptions,
+                    onSeekMilliseconds: { seekToMilliseconds($0, autoPlay: true) }
+                )
+
+                if shouldShowControls {
+                    liquidGlassControlBar
+                        .onHover { hovering in
+                            isHoveringControls = hovering
+                            if hovering {
+                                idleHideTask?.cancel()
+                                isMouseAwake = true
+                            } else if isImmersive {
+                                scheduleIdleHide()
+                            }
                         }
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
             }
+            .padding(.horizontal, 28)
+            .padding(.bottom, 22)
         }
         .onContinuousHover { phase in
             switch phase {
@@ -115,7 +130,9 @@ struct LightboxVideoPlayerView: View {
         .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: shouldShowControls)
         .onDisappear {
             idleHideTask?.cancel()
+            clock.onTick = nil
             clock.detach()
+            playbackSync.clear(ifMatching: assetId)
         }
         // The inspector can dispatch before the async lightbox load creates this player.
         .onChange(of: seekCommand, initial: true) { _, observed in
@@ -172,9 +189,14 @@ struct LightboxVideoPlayerView: View {
             .buttonStyle(ToolbarIconButtonStyle())
             .help("后退 10 秒")
 
-            VideoPlaybackTimelineBar(clock: clock) { newVal, scrubbing in
+            VideoPlaybackTimelineBar(
+                clock: clock,
+                timeline: timeline,
+                searchJumps: searchJumps
+            ) { newVal, scrubbing in
                 clock.isScrubbing = scrubbing
                 clock.currentTime = newVal
+                playbackSync.update(assetId: assetId, currentSeconds: newVal, durationSeconds: clock.duration, isPlaying: clock.isPlaying)
                 let cm = CMTime(seconds: newVal, preferredTimescale: 600)
                 player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
             }
@@ -187,101 +209,45 @@ struct LightboxVideoPlayerView: View {
             .buttonStyle(ToolbarIconButtonStyle())
             .help("前进 10 秒")
 
-            Button {
-                showSpeedPopover.toggle()
-            } label: {
-                Text(formatRate(playbackRate))
-                    .font(POTagsTheme.fontCaptionSemibold)
-                    .monospacedDigit()
-                    .numericRollTransition()
-                    .animation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion), value: playbackRate)
-                    .frame(minWidth: 32)
-            }
-            .buttonStyle(ToolbarIconButtonStyle(isActive: showSpeedPopover || playbackRate != 1.0))
-            .help("播放倍速")
-            .popover(isPresented: $showSpeedPopover, arrowEdge: .top) {
-                VStack(spacing: 4) {
-                    ForEach(availableRates, id: \.self) { rate in
-                        Button {
-                            setPlaybackRate(rate)
-                            showSpeedPopover = false
-                        } label: {
-                            HStack {
-                                Text(formatRate(rate))
-                                    .font(POTagsTheme.fontFootnoteMedium)
-                                    .monospacedDigit()
-                                Spacer()
-                                if abs(playbackRate - rate) < 0.01 {
-                                    Image(systemName: "checkmark")
-                                        .font(POTagsTheme.iconMicro)
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                        }
-                        .buttonStyle(SubtleCardButtonStyle(cornerRadius: 8, isSelected: abs(playbackRate - rate) < 0.01, fillWhenIdle: false))
-                    }
+            if timeline?.transcript?.hasTranscript == true {
+                Button {
+                    showLiveCaptions.toggle()
+                } label: {
+                    Image(systemName: showLiveCaptions ? "captions.bubble.fill" : "captions.bubble")
+                        .font(POTagsTheme.iconSmall)
+                        .frame(width: 22, height: 22)
                 }
-                .padding(10)
-                .frame(width: 112)
+                .buttonStyle(ToolbarIconButtonStyle(isActive: showLiveCaptions))
+                .help(showLiveCaptions ? "隐藏实时语音字幕" : "显示实时语音字幕")
             }
 
-            Button {
-                showVolumePopover.toggle()
-            } label: {
-                volumeIconView(font: POTagsTheme.iconRegular)
-                    .frame(width: 22, height: 22, alignment: .center)
-            }
-            .buttonStyle(ToolbarIconButtonStyle(isActive: showVolumePopover))
-            .help("音量")
-            .popover(isPresented: $showVolumePopover, arrowEdge: .top) {
-                HStack(spacing: 12) {
-                    Button {
-                        withAnimation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion)) {
-                            isMuted.toggle()
-                            player.isMuted = isMuted
-                        }
-                    } label: {
-                        volumeIconView(font: POTagsTheme.iconSmall)
-                            .frame(width: 20, height: 20, alignment: .center)
-                    }
-                    .buttonStyle(GhostIconButtonStyle(size: 28))
+            VideoSpeedPopoverButton(
+                playbackRate: playbackRate,
+                isPresented: $showSpeedPopover,
+                availableRates: availableRates,
+                onSelectRate: { setPlaybackRate($0) }
+            )
 
-                    ThickCapsuleScrubber(
-                        value: isMuted ? 0 : volume,
-                        total: 1.0,
-                        onScrub: { val, _ in
-                            volume = val
-                            isMuted = val <= 0.01
-                            player.isMuted = isMuted
-                            player.volume = Float(val)
-                        }
-                    )
-                    .frame(width: 116)
+            VideoVolumePopoverButton(
+                isMuted: $isMuted,
+                volume: $volume,
+                isPresented: $showVolumePopover,
+                onToggleMute: {
+                    isMuted.toggle()
+                    player.isMuted = isMuted
+                },
+                onScrubVolume: { val in
+                    volume = val
+                    isMuted = val <= 0.01
+                    player.isMuted = isMuted
+                    player.volume = Float(val)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-            }
+            )
         }
         .padding(.horizontal, 14)
         .frame(height: 50)
-        .frame(maxWidth: 620)
+        .frame(maxWidth: 660)
         .nativeLiquidGlassCapsule(interactive: false, clear: false)
-    }
-
-    /// 使用可变值 `speaker.wave.3.fill` 锁死喇叭本体像素位置，切换音量零水平错位并带原生逐波动画
-    @ViewBuilder
-    private func volumeIconView(font: Font) -> some View {
-        if isMuted || volume <= 0.01 {
-            Image(systemName: "speaker.slash.fill")
-                .font(font)
-                .contentTransition(.symbolEffect(.replace))
-        } else {
-            Image(systemName: "speaker.wave.3.fill", variableValue: max(0.08, volume))
-                .font(font)
-                .contentTransition(.symbolEffect(.replace))
-        }
     }
 
     private var videoMagnifyGesture: some Gesture {
@@ -359,10 +325,25 @@ struct LightboxVideoPlayerView: View {
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
     }
 
+    private func seekToMilliseconds(_ ms: Int, autoPlay: Bool) {
+        let rawSec = max(0, Double(ms) / 1000.0)
+        let target = clock.duration > 0 ? min(clock.duration, rawSec) : rawSec
+        clock.currentTime = target
+        playbackSync.update(assetId: assetId, currentSeconds: target, durationSeconds: clock.duration, isPlaying: autoPlay || clock.isPlaying)
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
+        if autoPlay && !clock.isPlaying {
+            player.playImmediately(atRate: Float(playbackRate))
+            clock.isPlaying = true
+        }
+    }
+
     private func observePlayerState() async {
         isVideoReady = false
         volume = Double(player.volume)
         isMuted = player.isMuted
+        clock.onTick = { [playbackSync, assetId] cur, dur, playing in
+            playbackSync.update(assetId: assetId, currentSeconds: cur, durationSeconds: dur, isPlaying: playing)
+        }
         clock.attach(to: player)
         if let item = player.currentItem, let loaded = try? await item.asset.load(.duration), loaded.isNumeric {
             clock.duration = max(0, CMTimeGetSeconds(loaded))
@@ -372,9 +353,5 @@ struct LightboxVideoPlayerView: View {
             return
         }
         isVideoReady = true
-    }
-
-    private func formatRate(_ rate: Double) -> String {
-        abs(rate - rate.rounded()) < 0.01 ? "\(Int(rate))×" : String(format: "%.2g×", rate)
     }
 }

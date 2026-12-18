@@ -41,6 +41,8 @@ public final class AppStore {
 
     public var launchPhase: AppLaunchPhase = .onboarding
     public var hasCompletedInitialSetup: Bool = false
+    public var isInitialScanning: Bool = false
+    @ObservationIgnored private var lastStreamScanRefreshAt: CFAbsoluteTime = 0
     public var scanProgress: Double = 0.0
     public var scanStageTitle: String = "准备扫描"
     public var scanFoundPhotos: Int = 0
@@ -279,16 +281,31 @@ public final class AppStore {
             scanProgress = 1.0
             scanStageTitle = "准备就绪"
         } else {
-            withAnimation(POTagsTheme.springPage) {
-                launchPhase = .scanning
-            }
+            // 零等待建库：立刻进入图库主界面，边扫边看（最新拍摄优先流式呈现）
+            isInitialScanning = true
+            hasCompletedInitialSetup = true
             scanStageTitle = "正在扫描媒体文件"
+            lastStreamScanRefreshAt = 0
+            withAnimation(POTagsTheme.springPage) {
+                launchPhase = .workspace
+            }
             _ = await localBackend.loadLocalDirectories(
                 libraryName: effectiveName,
                 dbDir: dbDir,
                 rootPaths: rootPaths,
+                onBatchReady: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isInitialScanning else { return }
+                        let now = CFAbsoluteTimeGetCurrent()
+                        guard now - self.lastStreamScanRefreshAt >= 0.45 else { return }
+                        self.lastStreamScanRefreshAt = now
+                        let meta = await self.localBackend.currentLibraryMetadata()
+                        self.activeLibraryId = meta.id
+                        await self.refreshAll()
+                    }
+                },
                 onProgress: { [weak self] done, total, photos, videos in
-                    let ratio = min(0.92, Double(done) / Double(max(1, total)) * 0.92)
+                    let ratio = min(0.95, Double(done) / Double(max(1, total)) * 0.95)
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.scanProgress = max(self.scanProgress, ratio)
@@ -297,7 +314,10 @@ public final class AppStore {
                     }
                 }
             )
-            if Task.isCancelled { return }
+            if Task.isCancelled {
+                isInitialScanning = false
+                return
+            }
 
             let meta = await localBackend.currentLibraryMetadata()
             activeLibraryId = meta.id
@@ -306,21 +326,22 @@ public final class AppStore {
 
             scanStageTitle = "正在建立图库索引"
             await refreshAll()
-            if Task.isCancelled { return }
+            if Task.isCancelled {
+                isInitialScanning = false
+                return
+            }
 
             scanFoundPhotos = photoCount
             scanFoundVideos = videoCount
-            scanProgress = 0.96
+            scanProgress = 1.0
+            scanStageTitle = "完成"
+            isInitialScanning = false
 
             let warmTargets = gridItems.prefix(12).compactMap { item -> (String, MediaKind)? in
                 guard let path = item.filePath, item.mediaKind != .video else { return nil }
                 return (path, item.mediaKind)
             }
             ThumbnailCache.shared.prefetch(items: warmTargets, maxPixelSize: thumbnailBucketPixelSize)
-
-            scanProgress = 1.0
-            scanStageTitle = "完成"
-            try? await Task.sleep(for: .milliseconds(120))
         }
 
         if Task.isCancelled { return }

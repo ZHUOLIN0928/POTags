@@ -91,6 +91,8 @@ public final class SearchHighlightState {
     public var isOverlayVisible: Bool = true
     public var isDeepSearching: Bool = false
     public var revision: Int = 0
+    public var inspectorFocusSectionId: String? = nil
+    public var inspectorFocusNonce: Int = 0
     @ObservationIgnored public var ocrBlocksByAssetId: [String: [VisionTextBlock]] = [:]
     @ObservationIgnored public var semanticMatchedAssetIds: Set<String> = []
     @ObservationIgnored public var matchMetaByAssetId: [String: SearchMatchMeta] = [:]
@@ -106,9 +108,15 @@ public final class SearchHighlightState {
         ocrBlocksByAssetId[assetId] = blocks
     }
 
+    public func requestInspectorFocus(sectionId: String) {
+        inspectorFocusSectionId = sectionId
+        inspectorFocusNonce &+= 1
+    }
+
     public func clearMatches() {
         activeQuery = ""
         isDeepSearching = false
+        inspectorFocusSectionId = nil
         semanticMatchedAssetIds.removeAll()
         matchMetaByAssetId.removeAll()
         if !matchesByAssetId.isEmpty {

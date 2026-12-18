@@ -29,6 +29,7 @@ public extension AppStore {
         gridFilter.reset()
         searchText = ""
         searchHighlightState.clearMatches()
+        applyDefaultSearchScope(for: destination)
         searchDebounceTask?.cancel()
         ThumbnailCache.shared.cancelAllPrefetches()
         selectionState.clear()
@@ -238,6 +239,7 @@ public extension AppStore {
         }
         // Focus for inspector AFTER setting lightboxAssetId (no grid scroll jump, no multi-select checkbox!)
         selectionState.focusSingle(assetId)
+        autoFocusInspectorIfSearchMatchedSidebar(assetId: assetId)
         if showInspector {
             triggerSelectedAssetDetailRefresh()
         }
@@ -313,6 +315,7 @@ public extension AppStore {
         lightboxAssetId = nextId
         selectionState.focusSingle(nextId)
         prefetchLightboxNeighbors(around: nextId)
+        autoFocusInspectorIfSearchMatchedSidebar(assetId: nextId)
         if showInspector {
             triggerSelectedAssetDetailRefresh()
         }

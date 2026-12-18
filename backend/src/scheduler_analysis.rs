@@ -143,7 +143,7 @@ impl Engine {
                AND f.hash_state = 'verified' AND a.media_kind != 'video'
                AND a.vault_state = 'none' AND a.is_deleted = 0
                AND {missing}
-             ORDER BY f.created_at LIMIT ?2"
+             ORDER BY COALESCE(a.captured_at, f.created_at) DESC, f.created_at ASC LIMIT ?2"
         );
         let pending = self.with_read_conn(|conn| {
             crate::scheduler::pending_asset_paths(conn, &sql, library_id, max)

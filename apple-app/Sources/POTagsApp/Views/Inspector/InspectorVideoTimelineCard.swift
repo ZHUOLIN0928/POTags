@@ -2,26 +2,72 @@ import SwiftUI
 import AppKit
 import POTagsCore
 
-/// TASK-006 视频时间轴与 Apple Speech 离线语音字幕检视卡（点击任意关键段或台词秒跳对应画面）
+/// TASK-006 视频时间轴与 Apple Speech 离线语音字幕检视卡（支持关键段/字幕分栏切换、实时高亮当前播放段与台词）
 struct InspectorVideoTimelineCard: View {
+    private enum TimelineTab: String, CaseIterable, Identifiable {
+        case segments = "关键段"
+        case transcript = "字幕"
+        var id: String { rawValue }
+    }
+
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let assetId: String
     let timeline: VideoTimelinePresentation?
     let searchJumps: [VideoSearchMatchedSegment]
     let activeSearchQuery: String
+    let playbackSync: VideoPlaybackSyncState
     let onSeekMilliseconds: (Int) -> Void
     let onCopyTranscript: (String) -> Void
 
+    @ViewState private var selectedTab: TimelineTab = .segments
+
+    private var hasSegments: Bool { !(timeline?.segments.isEmpty ?? true) }
+    private var hasTranscript: Bool {
+        guard let tr = timeline?.transcript else { return false }
+        return tr.hasTranscript || tr.statusHint != nil
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             if !activeSearchQuery.isEmpty && !searchJumps.isEmpty {
                 searchJumpSection
             }
-            if let timeline, !timeline.segments.isEmpty {
+            if hasSegments && hasTranscript {
+                HStack(spacing: 4) {
+                    ForEach(TimelineTab.allCases) { tab in
+                        let isSelected = selectedTab == tab
+                        let count = tab == .segments
+                            ? (timeline?.segments.count ?? 0)
+                            : (timeline?.transcript?.segments.count ?? 0)
+                        Button {
+                            withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                                selectedTab = tab
+                            }
+                        } label: {
+                            Text(count > 0 ? "\(tab.rawValue) (\(count))" : tab.rawValue)
+                                .font(isSelected ? POTagsTheme.fontCaptionSemibold : POTagsTheme.fontCaption)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                        }
+                        .buttonStyle(QuietSegmentButtonStyle(isSelected: isSelected))
+                    }
+                }
+                .padding(3)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06))
+                )
+            }
+            if let timeline, hasSegments, (!hasTranscript || selectedTab == .segments) {
                 timelineSection(timeline)
             }
-            if let transcript = timeline?.transcript, transcript.hasTranscript || transcript.statusHint != nil {
+            if let transcript = timeline?.transcript, hasTranscript, (!hasSegments || selectedTab == .transcript) {
                 transcriptSection(transcript)
             }
+        }
+        .onChange(of: assetId) { _, _ in
+            selectedTab = hasSegments ? .segments : .transcript
         }
     }
 
@@ -85,14 +131,16 @@ struct InspectorVideoTimelineCard: View {
                         .help(timeline.hasAudio ? "包含音频轨" : "无音频轨")
                 }
 
+                let activeSegIdx = playbackSync.activeSegmentIndex(in: timeline, for: assetId)
                 VStack(spacing: 6) {
                     ForEach(timeline.segments) { segment in
+                        let isPlayingHere = activeSegIdx == segment.segmentIndex
                         Button {
                             onSeekMilliseconds(segment.keyframeMs)
                         } label: {
-                            segmentRow(segment)
+                            segmentRow(segment, isPlayingHere: isPlayingHere)
                         }
-                        .buttonStyle(SubtleCardButtonStyle(cornerRadius: 10, fillWhenIdle: false))
+                        .buttonStyle(SubtleCardButtonStyle(cornerRadius: 10, isSelected: isPlayingHere, fillWhenIdle: false))
                         .help("点击跳转至 \(segment.keyframeLabel)")
                     }
                 }
@@ -130,8 +178,10 @@ struct InspectorVideoTimelineCard: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 if !transcript.segments.isEmpty {
+                    let activeCaptionId = playbackSync.activeTranscriptSegment(in: timeline, for: assetId)?.id
                     ForEach(transcript.segments) { seg in
                         let isQueryHit = !lowerQuery.isEmpty && seg.text.lowercased().contains(lowerQuery)
+                        let isSpeakingNow = activeCaptionId == seg.id
                         Button {
                             onSeekMilliseconds(seg.startMs)
                         } label: {
@@ -139,7 +189,7 @@ struct InspectorVideoTimelineCard: View {
                                 Text(seg.timestampLabel)
                                     .font(POTagsTheme.fontMicro)
                                     .monospacedDigit()
-                                    .foregroundStyle(isQueryHit ? POTagsTheme.searchHighlightInk : .secondary)
+                                    .foregroundStyle(isQueryHit ? POTagsTheme.searchHighlightInk : (isSpeakingNow ? Color.accentColor : .secondary))
                                     .padding(.horizontal, isQueryHit ? 5 : 0)
                                     .padding(.vertical, isQueryHit ? 1 : 0)
                                     .background(
@@ -148,7 +198,7 @@ struct InspectorVideoTimelineCard: View {
                                             : nil
                                     )
                                 Text(seg.text)
-                                    .font(POTagsTheme.fontCaption)
+                                    .font(isSpeakingNow ? POTagsTheme.fontCaptionSemibold : POTagsTheme.fontCaption)
                                     .foregroundStyle(.primary)
                                     .multilineTextAlignment(.leading)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -156,7 +206,7 @@ struct InspectorVideoTimelineCard: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 6)
                         }
-                        .buttonStyle(SubtleCardButtonStyle(cornerRadius: 8, isSelected: isQueryHit, fillWhenIdle: false))
+                        .buttonStyle(SubtleCardButtonStyle(cornerRadius: 8, isSelected: isQueryHit || isSpeakingNow, fillWhenIdle: false))
                         .help("点击跳转至 \(seg.timestampLabel)")
                     }
                 } else if !transcript.fullText.isEmpty {
@@ -179,20 +229,21 @@ struct InspectorVideoTimelineCard: View {
         }
     }
 
-    private func segmentRow(_ segment: VideoTimelineSegmentPresentation) -> some View {
+    private func segmentRow(_ segment: VideoTimelineSegmentPresentation, isPlayingHere: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Image(systemName: "play.circle.fill")
+                Image(systemName: isPlayingHere ? "waveform.circle.fill" : "play.circle.fill")
                     .font(POTagsTheme.iconSmall)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(isPlayingHere ? Color.accentColor : .secondary)
                 Text(segment.rangeLabel)
                     .font(POTagsTheme.fontFootnoteMedium)
+                    .foregroundStyle(isPlayingHere ? Color.accentColor : .primary)
                     .monospacedDigit()
                 Spacer()
                 if segment.hasAudioActivity {
                     Image(systemName: "waveform")
                         .font(POTagsTheme.iconMicro)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isPlayingHere ? Color.accentColor : .secondary)
                 }
             }
 

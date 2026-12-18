@@ -13,6 +13,8 @@ public struct AssetInspectorView: View {
 
     @ViewState private var exifDetail: PhotoEXIFDetail?
     @ViewState private var showAnalysisDetails: Bool = false
+    @ViewState private var showCustomizePopover: Bool = false
+    @ViewState private var highlightedSectionId: String? = nil
 
     public init(store: AppStore) {
         self.store = store
@@ -20,10 +22,23 @@ public struct AssetInspectorView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 6) {
                 Text("信息")
                     .font(POTagsTheme.fontBodyStrong)
                 Spacer()
+                Button {
+                    showCustomizePopover.toggle()
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(POTagsTheme.iconSmall)
+                        .foregroundStyle(showCustomizePopover ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(GhostIconButtonStyle(size: 26))
+                .help("自定义检视器模块与排序")
+                .popover(isPresented: $showCustomizePopover, arrowEdge: .bottom) {
+                    InspectorCustomizePopover(layout: store.preferences.inspectorLayout)
+                }
+
                 Button {
                     withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) {
                         store.showInspector = false
@@ -59,70 +74,62 @@ public struct AssetInspectorView: View {
                     let hasTechnicalDetails = (backend.duplicate?.isDuplicate == true)
                         || (backend.quality?.shouldDisplayCard == true)
                         || backend.shouldDisplayObjectsCard
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            headerSection(asset)
-                            if let privacyGuard, privacyGuard.shouldDisplayInspectorCard {
-                                InspectorPrivacyGuardCard(
-                                    info: privacyGuard,
-                                    onMoveToVault: { Task { await store.requestMoveAssetsToVault([asset.assetId]) } },
-                                    onMarkSafe: { Task { await store.markAssetsPrivacySafe([asset.assetId]) } },
-                                    onTapDocumentTag: { store.searchByTag($0) }
-                                )
+                    let layout = store.preferences.inspectorLayout
+                    let visibleSections = layout.orderedSections.filter { layout.isVisible($0) }
+                    ScrollViewReader { scrollProxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 16) {
+                                headerSection(asset)
+                                if let privacyGuard, privacyGuard.shouldDisplayInspectorCard {
+                                    InspectorPrivacyGuardCard(
+                                        info: privacyGuard,
+                                        onMoveToVault: { Task { await store.requestMoveAssetsToVault([asset.assetId]) } },
+                                        onMarkSafe: { Task { await store.markAssetsPrivacySafe([asset.assetId]) } },
+                                        onTapDocumentTag: { store.searchByTag($0) }
+                                    )
+                                }
+                                ForEach(visibleSections) { section in
+                                    inspectorSectionView(
+                                        section,
+                                        asset: asset,
+                                        presentation: presentation,
+                                        backend: backend,
+                                        videoTimeline: videoTimeline,
+                                        hasTechnicalDetails: hasTechnicalDetails
+                                    )
+                                    .id(section.rawValue)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(
+                                                highlightedSectionId == section.rawValue ? POTagsTheme.searchHighlightYellow : Color.clear,
+                                                lineWidth: 2
+                                            )
+                                            .allowsHitTesting(false)
+                                    )
+                                }
                             }
-                            if let exif = exifDetail, exif.hasCameraSpecs {
-                                InspectorCameraSpecsCard(exif: exif)
-                            }
-                            // Search timestamps can arrive before the full timeline or transcript.
-                            let jumps = store.searchHighlightState.activeQuery.isEmpty ? [] : asset.videoSearchJumps
-                            if videoTimeline != nil || !jumps.isEmpty {
-                                InspectorVideoTimelineCard(
-                                    timeline: videoTimeline,
-                                    searchJumps: jumps,
-                                    activeSearchQuery: store.searchHighlightState.activeQuery,
-                                    onSeekMilliseconds: { ms in
-                                        if store.lightboxAssetId != asset.assetId {
-                                            store.openLightbox(assetId: asset.assetId)
-                                        }
-                                        guard store.lightboxAssetId == asset.assetId else { return }
-                                        store.dispatchVideoSeek(assetId: asset.assetId, milliseconds: ms)
-                                    },
-                                    onCopyTranscript: { _ in store.showToast("已拷贝语音字幕") }
-                                )
-                            }
-                            InspectorPersonalTagsCard(
-                                store: store,
-                                asset: asset,
-                                autoTags: backend.autoTags,
-                                userTags: backend.userTags
-                            )
-                            if presentation.aiProvenance.shouldDisplayCard {
-                                InspectorAIProvenanceCard(info: presentation.aiProvenance)
-                            }
-                            infoSection(asset, aiProvenance: presentation.aiProvenance, hideDuplicateCamera: exifDetail?.hasCameraSpecs == true && exifDetail?.camera != nil)
-                            InspectorPeopleAndSceneCard(
-                                store: store,
-                                asset: asset,
-                                personNames: backend.mergedPersonNames,
-                                sceneTags: presentation.sceneTags
-                            )
-                            if asset.mediaKind != .video || presentation.ocrText != nil {
-                                ocrSection(asset: asset, ocrText: presentation.ocrText)
-                            }
-                            if hasTechnicalDetails {
-                                InspectorTechnicalDisclosureSection(
-                                    backend: backend,
-                                    isExpanded: $showAnalysisDetails,
-                                    onTapTag: { store.searchByTag($0) }
-                                )
-                            }
-                            filesSection(asset: asset, files: presentation.files)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 14)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 14)
+                        .nativeSoftTopEdgeBlur()
+                        .forceOverlayScrollbars()
+                        .onChange(of: store.searchHighlightState.inspectorFocusNonce, initial: true) { _, _ in
+                            guard let target = store.searchHighlightState.inspectorFocusSectionId else { return }
+                            Task { @MainActor in
+                                await Task.yield()
+                                withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                                    scrollProxy.scrollTo(target, anchor: .center)
+                                    highlightedSectionId = target
+                                }
+                                try? await Task.sleep(for: .seconds(2.2))
+                                if highlightedSectionId == target {
+                                    withAnimation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion)) {
+                                        highlightedSectionId = nil
+                                    }
+                                }
+                            }
+                        }
                     }
-                    .nativeSoftTopEdgeBlur()
-                    .forceOverlayScrollbars()
                     .task(id: asset.assetId) {
                         exifDetail = nil
                         let autoExpand = store.selection == .album("smart-duplicates") || store.selection == .album("smart-blurry")
@@ -142,6 +149,52 @@ public struct AssetInspectorView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .foregroundStyle(.primary)
+    }
+
+    @ViewBuilder
+    private func inspectorSectionView(
+        _ section: InspectorSectionKind,
+        asset: AssetSummary,
+        presentation: AssetDetailPresentation,
+        backend: BackendAnalysisPresentation,
+        videoTimeline: VideoTimelinePresentation?,
+        hasTechnicalDetails: Bool
+    ) -> some View {
+        switch section {
+        case .cameraSpecs:
+            if let exif = exifDetail, exif.hasCameraSpecs { InspectorCameraSpecsCard(exif: exif) }
+        case .videoTimeline:
+            let jumps = store.searchHighlightState.activeQuery.isEmpty ? [] : asset.videoSearchJumps
+            if videoTimeline != nil || !jumps.isEmpty {
+                InspectorVideoTimelineCard(
+                    assetId: asset.assetId, timeline: videoTimeline, searchJumps: jumps,
+                    activeSearchQuery: store.searchHighlightState.activeQuery,
+                    playbackSync: store.daemonBridge.videoPlaybackSync,
+                    onSeekMilliseconds: { ms in
+                        if store.lightboxAssetId != asset.assetId { store.openLightbox(assetId: asset.assetId) }
+                        guard store.lightboxAssetId == asset.assetId else { return }
+                        store.dispatchVideoSeek(assetId: asset.assetId, milliseconds: ms)
+                    },
+                    onCopyTranscript: { _ in store.showToast("已拷贝语音字幕") }
+                )
+            }
+        case .personalTags:
+            InspectorPersonalTagsCard(store: store, asset: asset, autoTags: backend.autoTags, userTags: backend.userTags)
+        case .aiProvenance:
+            if presentation.aiProvenance.shouldDisplayCard { InspectorAIProvenanceCard(info: presentation.aiProvenance) }
+        case .basicInfo:
+            infoSection(asset, aiProvenance: presentation.aiProvenance, hideDuplicateCamera: exifDetail?.hasCameraSpecs == true && exifDetail?.camera != nil)
+        case .peopleAndScene:
+            InspectorPeopleAndSceneCard(store: store, asset: asset, personNames: backend.mergedPersonNames, sceneTags: presentation.sceneTags)
+        case .ocrText:
+            if asset.mediaKind != .video || presentation.ocrText != nil { ocrSection(asset: asset, ocrText: presentation.ocrText) }
+        case .technicalDetails:
+            if hasTechnicalDetails {
+                InspectorTechnicalDisclosureSection(backend: backend, isExpanded: $showAnalysisDetails, onTapTag: { store.searchByTag($0) })
+            }
+        case .files:
+            filesSection(asset: asset, files: presentation.files)
+        }
     }
 
     private func headerSection(_ asset: AssetSummary) -> some View {

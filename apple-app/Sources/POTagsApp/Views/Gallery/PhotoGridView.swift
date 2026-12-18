@@ -7,6 +7,7 @@ import POTagsCore
 /// - 支持 Ctrl/⌘ + 滚轮与双指捏合实时缩放网格密度；消除初始加载从左下角弹出的布局动画。
 public struct PhotoGridView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var store: AppStore
     let onBackFromPerson: (() -> Void)?
     let leadingSafeInset: CGFloat
@@ -14,6 +15,7 @@ public struct PhotoGridView: View {
     @ViewState private var estimatedColumns: Int = 5
     @ViewState private var containerWidth: CGFloat = 1040
     @ViewState private var pinchStartSize: Double?
+    @ViewState private var isZoomAnimating: Bool = false
     @ViewState private var filterFadeOpacity: Double = 1.0
     @ViewState private var layoutMetrics = PhotoGridLayoutMetrics()
     @ViewState private var marqueeOverlay = MarqueeOverlayState()
@@ -189,13 +191,15 @@ public struct PhotoGridView: View {
                                         layoutMetrics.columnCount = max(2, Int((rect.width + 2) / (store.gridItemSize + 2)))
                                     }
                                 }
-                                .transaction { $0.animation = nil }
+                                .transaction { if !isZoomAnimating { $0.animation = nil } }
+                                .animation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion), value: gridCols.count)
                                 .opacity(filterFadeOpacity)
                                 .padding(.horizontal, 10)
                                 .padding(.top, hasTopBanner ? 0 : 72)
                                 .padding(.bottom, 76)
                                 .transition(.opacity)
                             }
+                            PhotoGridScopedSearchFooter(store: store)
                         }
                         .animation(POTagsTheme.springSelect, value: store.preferences.groupByMonth)
                         .overlay {
@@ -209,7 +213,9 @@ public struct PhotoGridView: View {
                     .background(
                         GridCtrlScrollZoomMonitor(isActive: !store.isLightboxOpen) { delta in
                             let next = max(72, min(280, store.gridItemSize + delta))
-                            if abs(next - store.gridItemSize) > 0.5 {
+                            guard abs(next - store.gridItemSize) > 0.5 else { return }
+                            isZoomAnimating = true
+                            withAnimation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion)) {
                                 store.gridItemSize = next
                             }
                         }
@@ -364,12 +370,11 @@ public struct PhotoGridView: View {
         MagnifyGesture()
             .onChanged { value in
                 let start = pinchStartSize ?? store.gridItemSize
-                if pinchStartSize == nil { pinchStartSize = start }
-                store.gridItemSize = max(72, min(280, start * value.magnification))
+                if pinchStartSize == nil { pinchStartSize = start; isZoomAnimating = true }
+                let next = max(72, min(280, start * value.magnification))
+                withAnimation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion)) { store.gridItemSize = next }
             }
-            .onEnded { _ in
-                pinchStartSize = nil
-            }
+            .onEnded { _ in pinchStartSize = nil; isZoomAnimating = false }
     }
 
     private func handlePrimaryTap(assetId: String) {

@@ -22,6 +22,9 @@ struct LightboxMediaStage: View {
     let isSearchHighlightVisible: Bool
     let onToggleSearchHighlight: () -> Void
     let zoomCommand: LightboxZoomCommand
+    let videoTimeline: VideoTimelinePresentation?
+    let videoSearchJumps: [VideoSearchMatchedSegment]
+    let videoPlaybackSync: VideoPlaybackSyncState
     let videoSeekCommand: VideoSeekCommand
     let takeVideoSeek: (VideoSeekCommand) -> VideoSeekCommand?
     let onZoomStateChange: (CGFloat, Bool) -> Void
@@ -39,9 +42,9 @@ struct LightboxMediaStage: View {
         let raw = baseZoomScale * pinchFactor
         if isPinching {
             // Subtle rubber-banding at limits during active pinch
-            return max(0.92, min(5.4, raw))
+            return max(0.92, min(8.6, raw))
         }
-        return max(1.0, min(5.0, raw))
+        return max(1.0, min(8.0, raw))
     }
 
     private var isZoomedIn: Bool {
@@ -64,6 +67,9 @@ struct LightboxMediaStage: View {
                     assetId: asset.assetId,
                     posterImage: displayedImage,
                     isImmersive: isImmersive,
+                    timeline: videoTimeline,
+                    searchJumps: videoSearchJumps,
+                    playbackSync: videoPlaybackSync,
                     seekCommand: videoSeekCommand,
                     takeVideoSeek: takeVideoSeek,
                     onZoomStateChange: onZoomStateChange,
@@ -199,7 +205,7 @@ struct LightboxMediaStage: View {
                 onZoomStateChange(effectiveZoom, true)
             }
             .onEnded { value in
-                let finalZoom = max(1.0, min(5.0, baseZoomScale * value.magnification))
+                let finalZoom = max(1.0, min(8.0, baseZoomScale * value.magnification))
                 withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
                     isPinching = false
                     if finalZoom < 1.12 {
@@ -249,21 +255,35 @@ struct LightboxMediaStage: View {
 
     private func applyZoomCommand(_ action: LightboxZoomAction) {
         let target: CGFloat
+        let animate: Bool
         switch action {
         case .zoomIn:
-            target = min(5.0, baseZoomScale * 1.45)
+            target = min(8.0, baseZoomScale * 1.45)
+            animate = true
         case .zoomOut:
             let reduced = baseZoomScale / 1.45
             target = reduced < 1.12 ? 1.0 : reduced
+            animate = true
+        case .setScale(let requested):
+            target = requested < 1.06 ? 1.0 : max(1.0, min(8.0, requested))
+            animate = false
         case .reset:
             target = 1.0
+            animate = true
         }
-        withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+        let applyUpdate = {
             baseZoomScale = target
             pinchFactor = 1.0
             isPinching = false
             dragDelta = .zero
             baseOffset = target <= 1.01 ? .zero : clampedOffset(baseOffset, for: target)
+        }
+        if animate {
+            withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                applyUpdate()
+            }
+        } else {
+            applyUpdate()
         }
         onZoomStateChange(target, false)
     }
@@ -273,7 +293,7 @@ struct LightboxMediaStage: View {
     }
 
     private func toggleDoubleClickZoom() {
-        let target: CGFloat = isZoomedIn ? 1.0 : 2.25
+        let target: CGFloat = isZoomedIn ? 1.0 : 2.5
         withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
             baseZoomScale = target
             pinchFactor = 1.0

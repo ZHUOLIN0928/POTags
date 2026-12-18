@@ -102,7 +102,13 @@ pub(crate) fn scan_selected(
         files.push(item);
     }
     snapshot.check_online(root)?;
-    files.sort_by(|a, b| role_priority(&a.role).cmp(&role_priority(&b.role)).then_with(|| a.rel_path.cmp(&b.rel_path)));
+    files.sort_by(|a, b| {
+        role_priority(&a.role)
+            .cmp(&role_priority(&b.role))
+            .then_with(|| b.captured_at.cmp(&a.captured_at))
+            .then_with(|| b.mtime_ns.cmp(&a.mtime_ns))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
     Ok((files, present_rels))
 }
 

@@ -21,7 +21,7 @@ const THUMB_PENDING_SQL: &str = "SELECT a.asset_id, r.abs_path, f.rel_path FROM 
     JOIN watch_roots r ON r.root_id = f.watch_root_id
     WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
       AND a.vault_state = 'none' AND a.is_deleted = 0 AND a.thumb_rel_path IS NULL
-    ORDER BY f.created_at LIMIT ?2";
+    ORDER BY COALESCE(a.captured_at, f.created_at) DESC, f.created_at ASC LIMIT ?2";
 
 impl Engine {
     pub fn run_hash_batch(&self, library_id: &str, max: usize) -> Result<usize> {

@@ -119,6 +119,12 @@ public struct LightboxDetailView: View {
         let slideStride = max(600, fixedSlideWidth) + 24
         let effectivePage = hasInitializedPageIndex ? animatedPageIndex : CGFloat(currentIndex)
         let activeDetail = store.selectionState.validDetail(for: asset.assetId)
+        let activeVideoTimeline = asset.mediaKind == .video
+            ? VideoTimelinePresentation.parse(from: activeDetail?.signals ?? asset.signals ?? [])
+            : nil
+        let activeVideoJumps: [VideoSearchMatchedSegment] = (asset.mediaKind == .video && !store.searchHighlightState.activeQuery.isEmpty)
+            ? asset.videoSearchJumps
+            : []
         let privacyGuard = PrivacyGuardPresentation.parse(asset: asset, detail: activeDetail)
         let isSensitiveAsset = PrivacyGuardPresentation.requiresSensitiveBlur(for: asset, detail: activeDetail)
         let isSensitiveProtected = store.isSensitiveContentProtected(for: asset, detail: activeDetail)
@@ -149,6 +155,9 @@ public struct LightboxDetailView: View {
                                     }
                                 },
                                 zoomCommand: store.lightboxZoomCommand,
+                                videoTimeline: activeVideoTimeline,
+                                videoSearchJumps: activeVideoJumps,
+                                videoPlaybackSync: store.daemonBridge.videoPlaybackSync,
                                 videoSeekCommand: store.daemonBridge.videoSeekCommand,
                                 takeVideoSeek: { observed in
                                     guard store.lightboxAssetId == item.assetId else { return nil }
@@ -277,18 +286,16 @@ public struct LightboxDetailView: View {
                 if currentZoomScale > 1.05 && !isActivelyZooming {
                     VStack {
                         Spacer()
-                        Button {
-                            store.dispatchLightboxZoom(.reset)
-                        } label: {
-                            Text(String(format: "%.1f× · 还原", currentZoomScale))
-                                .font(POTagsTheme.fontFootnoteMedium)
-                                .monospacedDigit()
-                                .padding(.horizontal, 14)
-                        }
-                        .buttonStyle(FloatingGlassControlButtonStyle(size: 34))
+                        LightboxZoomCapsule(
+                            zoomScale: currentZoomScale,
+                            onSetScale: { store.dispatchLightboxZoom(.setScale($0)) },
+                            onZoomOut: { store.dispatchLightboxZoom(.zoomOut) },
+                            onZoomIn: { store.dispatchLightboxZoom(.zoomIn) },
+                            onReset: { store.dispatchLightboxZoom(.reset) }
+                        )
                         .padding(.bottom, 22)
                     }
-                    .transition(.opacity)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
                 }
 
                 if showChrome && isHoveringCanvas {
