@@ -464,9 +464,20 @@ pub fn models_status_json() -> serde_json::Value {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        // 非 macOS 构建没有这些推理后端。保留开关偏好与 RPC 字段，但不能声称可运行。
+        let cfg = runtime_performance_config();
+        let unsupported = |enabled: bool| serde_json::json!({
+            "enabled": enabled, "installed": false,
+            "available": false, "loaded": false
+        });
         serde_json::json!({
             "model_dir": model_dir_override().map(|p| p.to_string_lossy().into_owned()),
-            "packs": {}
+            "packs": {
+                "yolox": unsupported(cfg.enable_yolox),
+                "faces": unsupported(cfg.enable_faces),
+                "siglip2": unsupported(cfg.enable_siglip2),
+                "nsfw": unsupported(cfg.enable_nsfw)
+            }
         })
     }
 }

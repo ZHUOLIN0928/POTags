@@ -6,6 +6,11 @@ import POTagsCore
 @MainActor
 public extension AppStore {
     func cancelBackgroundWorkers() {
+        jobsState.refreshOrder.invalidate()
+        jobsState.pendingJobIDs.removeAll()
+        jobsState.statusUnavailable = false
+        jobsState.logs = []
+        jobsState.status = JobsState().status
         placesState.resetForLibrarySwitch()
         autoOCRTask?.cancel()
         autoOCRTask = nil
@@ -20,14 +25,18 @@ public extension AppStore {
     }
 
     func setJobPolicy(_ policy: JobPolicy) async {
+        let scope = jobScope
         do {
             _ = try await activeClient.jobsSetPolicy(
                 JobsSetPolicyParams(libraryId: activeLibraryId, policy: policy)
             )
+            guard !Task.isCancelled, scope == jobScope else { return }
             if dataSourceMode == .localFolder {
                 await syncJobPolicyToDaemon(policy)
             }
+            guard !Task.isCancelled, scope == jobScope else { return }
             await refreshJobs()
+            guard !Task.isCancelled, scope == jobScope else { return }
             if policy == .paused {
                 jobTickerTask?.cancel()
                 jobTickerTask = nil
@@ -36,102 +45,49 @@ public extension AppStore {
             }
             showToast("调度模式：\(policy.shortLabel)")
         } catch {
+            guard !Task.isCancelled, scope == jobScope else { return }
             showToast(error.localizedDescription, isError: true)
         }
     }
 
-    func toggleJobPause(jobId: String) async {
-        if dataSourceMode == .unixSocketRPC {
-            do {
-                _ = try await rpcBackend.jobsTogglePause(JobIdParams(jobId: jobId))
-                await refreshJobs()
-            } catch {
-                showToast(error.localizedDescription, isError: true)
-            }
-            return
-        }
-        if jobId == "job-semantic" || jobId == "job-video-timeline" || jobId == "job-thumbnail-gen" {
-            let job = jobsState.status.jobs.first(where: { $0.jobId == jobId })
-            let nextPolicy: JobPolicy
-            if job?.status == .paused {
-                nextPolicy = .immediate
-            } else if job?.schedulePolicy == .idleOnly {
-                nextPolicy = .immediate
-            } else {
-                nextPolicy = .paused
-            }
-            await setJobPolicy(nextPolicy)
-            return
-        }
-        await localBackend.toggleJobPause(jobId: jobId)
-        await refreshJobs()
-        ensureJobTickerRunning()
-    }
-
-    func retryJob(jobId: String) async {
-        if dataSourceMode == .unixSocketRPC {
-            do {
-                _ = try await rpcBackend.jobsRetry(JobIdParams(jobId: jobId))
-                await refreshJobs()
-            } catch {
-                showToast(error.localizedDescription, isError: true)
-            }
-            return
-        }
-        await localBackend.retryJob(jobId: jobId)
-        await refreshJobs()
-        ensureJobTickerRunning()
-    }
-
     func refreshJobs() async {
-        let requestedLibrary = activeLibraryId
-        let requestedBackend = rpcBackend
+        let scope = jobScope
+        let ticket = jobsState.refreshOrder.begin()
         do {
-            let baseStatus = try await activeClient.jobsStatus(JobsStatusParams(libraryId: activeLibraryId))
-            guard !Task.isCancelled, requestedLibrary == activeLibraryId, requestedBackend === rpcBackend else { return }
-            let status = await mergeDaemonJobsIntoLocalStatus(baseStatus)
-            guard !Task.isCancelled, requestedLibrary == activeLibraryId, requestedBackend === rpcBackend else { return }
-            let running = status.jobs.first(where: { $0.status == .running })
-            let queued = status.jobs.first(where: { $0.status == .queued })
-            let paused = status.jobs.first(where: { $0.status == .paused })
-            let failed = status.jobs.first(where: { $0.status == .failed })
-
-            let summary: String
-            let progress: Double
-            if let running {
-                summary = "\(running.title) · \(running.processedItems)/\(running.totalItems)"
-                progress = running.progress
-            } else if let queued, status.globalPolicy != .paused {
-                summary = "排队中 · \(queued.title)"
-                progress = queued.progress
-            } else if status.globalPolicy == .paused, let paused {
-                summary = "已暂停 · \(paused.title)"
-                progress = paused.progress
-            } else if let failed {
-                summary = "需重试 · \(failed.title)"
-                progress = failed.progress
-            } else if let paused {
-                summary = "已暂停 · \(paused.title)"
-                progress = paused.progress
+            let base = try await activeClient.jobsStatus(JobsStatusParams(libraryId: activeLibraryId))
+            guard !Task.isCancelled, scope == jobScope else { return }
+            let daemonStatus: JobsStatusResult?
+            var daemonUnavailable = false
+            if dataSourceMode == .localFolder, rpcConnected, let libID = daemonBridge.daemonLibraryId {
+                // Local workers still need the actual pause policy if the daemon goes away.
+                daemonStatus = try? await rpcBackend.jobsStatus(JobsStatusParams(libraryId: libID))
+                daemonUnavailable = daemonStatus == nil
             } else {
-                summary = "已就绪"
-                progress = 1.0
+                daemonStatus = nil
             }
+            guard !Task.isCancelled, scope == jobScope else { return }
+            let logs: [TaskLogEntry] = dataSourceMode == .unixSocketRPC ? [] : await localBackend.recentLogs()
+            guard !Task.isCancelled, scope == jobScope, jobsState.refreshOrder.accept(ticket) else { return }
 
+            // No suspension between validation and publishing the entire snapshot.
+            let status = mergeDaemonJobsIntoLocalStatus(base, daemonStatus: daemonStatus)
+            let summary = JobQueuePresentation.summary(for: status)
+            jobsState.statusUnavailable = daemonUnavailable
+            jobsState.logs = logs
             jobsState.status = JobsStatusResult(
                 globalPolicy: status.globalPolicy,
-                overallProgress: progress,
-                activeSummary: summary,
+                overallProgress: summary.progress,
+                activeSummary: summary.label,
                 resourceBudget: status.resourceBudget,
+                modelsStatus: status.modelsStatus,
                 jobs: status.jobs
             )
             BackgroundResidencyController.shared.updateStatusItemDisplay()
             if dataSourceMode == .unixSocketRPC { ensureJobTickerRunning() }
         } catch {
-            // Preserve last known status
-        }
-        if dataSourceMode != .unixSocketRPC {
-            jobsState.logs = await localBackend.recentLogs()
+            // Keep the last successful snapshot and make stale data explicit.
+            guard !Task.isCancelled, scope == jobScope, jobsState.refreshOrder.accept(ticket) else { return }
+            jobsState.statusUnavailable = true
         }
     }
 

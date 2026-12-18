@@ -197,21 +197,37 @@ impl Engine {
     /// 单任务级别暂停/恢复（匹配前端左下角任务卡片单条控制按钮）。
     pub fn jobs_toggle_pause(&self, p: Value) -> Result<Value> {
         let job_id = req_str(&p, "job_id")?;
-        let db = self.db.lock().unwrap();
-        let status: String = db
-            .conn
-            .query_row("SELECT status FROM background_jobs WHERE job_id = ?1", [job_id], |r| r.get(0))
+        let mut db = self.db.lock().unwrap();
+        let tx = db.tx()?;
+        let (status, library_id, job_type): (String, String, String) = tx
+            .query_row(
+                "SELECT status, library_id, job_type FROM background_jobs WHERE job_id = ?1",
+                [job_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .optional()?
             .ok_or_else(|| anyhow!("ASSET_NOT_FOUND"))?;
+        if status == "failed" && job_type == "quick_scan" {
+            let paused: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM analysis_library_policy WHERE library_id = ?1 AND policy = 'paused')",
+                [&library_id],
+                |r| r.get(0),
+            )?;
+            let next = if paused { "paused" } else { "queued" };
+            crate::job_checkpoints::retry_scan(&tx, &library_id, job_id, next, &Database::now())?;
+            tx.commit()?;
+            return Ok(json!({ "job_id": job_id, "status": next }));
+        }
         let next = match status.as_str() {
             "running" | "queued" => "paused",
             "paused" | "failed" => "queued",
             other => other,
         };
-        db.conn.execute(
+        tx.execute(
             "UPDATE background_jobs SET status = ?1, updated_at = ?2 WHERE job_id = ?3",
             params![next, Database::now(), job_id],
         )?;
+        tx.commit()?;
         Ok(json!({ "job_id": job_id, "status": next }))
     }
 
@@ -219,23 +235,19 @@ impl Engine {
     pub fn jobs_retry(&self, p: Value) -> Result<Value> {
         let job_id = req_str(&p, "job_id")?;
         let force_all = p.get("force_all").and_then(Value::as_bool).unwrap_or(false);
-        let (library_id, job_type): (String, String) = {
-            let db = self.db.lock().unwrap();
-            db.conn
-                .query_row(
-                    "SELECT library_id, job_type FROM background_jobs WHERE job_id = ?1",
-                    [job_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-                .ok_or_else(|| anyhow!("ASSET_NOT_FOUND"))?
-        };
-        let mut res = self.requeue_library_job(&library_id, &job_type, Some(job_id), force_all)?;
-        if let Some(obj) = res.as_object_mut() {
-            obj.insert("job_id".into(), json!(job_id));
-            obj.insert("status".into(), json!("queued"));
-        }
-        Ok(res)
+        let mut db = self.db.lock().unwrap();
+        let tx = db.tx()?;
+        let (library_id, job_type): (String, String) = tx
+            .query_row(
+                "SELECT library_id, job_type FROM background_jobs WHERE job_id = ?1",
+                [job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("ASSET_NOT_FOUND"))?;
+        let result = Self::requeue_library_job(&tx, &library_id, &job_type, Some(job_id), force_all)?;
+        tx.commit()?;
+        Ok(result)
     }
 
     /// 手动触发全库或指定任务重新识别（支持 `semantic_embed` / `ocr_extract` / `ai_provenance` / `thumbnail_gen` / `all`）。
@@ -248,19 +260,53 @@ impl Engine {
             .filter(|s| !s.is_empty())
             .unwrap_or("semantic_embed");
         let force_all = p.get("force_all").and_then(Value::as_bool).unwrap_or(true);
-        self.requeue_library_job(library_id, job_type, None, force_all)
+        let mut db = self.db.lock().unwrap();
+        let tx = db.tx()?;
+        let result = Self::requeue_library_job(&tx, library_id, job_type, None, force_all)?;
+        tx.commit()?;
+        Ok(result)
     }
 
     fn requeue_library_job(
-        &self,
+        tx: &rusqlite::Transaction<'_>,
         library_id: &str,
         job_type: &str,
         target_job_id: Option<&str>,
         force_all: bool,
     ) -> Result<Value> {
-        let mut db = self.db.lock().unwrap();
         let now = Database::now();
-        let tx = db.tx()?;
+        // 单项重试不等于切换全库策略。保持暂停，直到用户显式恢复后台处理。
+        let paused: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM analysis_library_policy WHERE library_id = ?1 AND policy = 'paused')",
+            [library_id],
+            |r| r.get(0),
+        )?;
+        // 仅显式的全量重新识别延续原有“立即启动”约定，其他已暂停的任务仍保持暂停。
+        let resume = paused && target_job_id.is_none() && force_all;
+        if resume {
+            tx.execute(
+                "UPDATE analysis_library_policy SET policy = 'immediate', updated_at = ?1 WHERE library_id = ?2",
+                params![now, library_id],
+            )?;
+            if matches!(job_type, "semantic_embed" | "ocr_extract" | "ai_provenance" | "all") {
+                // Analysis only accepts verified files. A forced resume must not
+                // leave its required hash work paused; unrelated jobs stay paused.
+                tx.execute(
+                    "UPDATE background_jobs SET status = 'queued', updated_at = ?1
+                     WHERE library_id = ?2 AND job_type = 'blake3_hash' AND status = 'paused'
+                       AND EXISTS (
+                           SELECT 1 FROM file_instances f
+                           JOIN watch_roots r ON r.root_id = f.watch_root_id
+                           JOIN logical_assets a ON a.asset_id = f.asset_id
+                           WHERE r.library_id = ?2 AND r.is_online = 1
+                             AND f.role = 'primary' AND f.hash_state = 'pending'
+                             AND a.vault_state = 'none' AND a.is_deleted = 0
+                       )",
+                    params![now, library_id],
+                )?;
+            }
+        }
+        let status = if paused && !resume { "paused" } else { "queued" };
         let online_total: i64 = tx.query_row(
             "SELECT COUNT(DISTINCT a.asset_id)
              FROM logical_assets a
@@ -271,6 +317,15 @@ impl Engine {
             [library_id],
             |r| r.get(0),
         )?;
+        if job_type == "quick_scan" {
+            let job_id = target_job_id.ok_or_else(|| anyhow!("INVALID_PARAMS"))?;
+            ensure!(!force_all, "INVALID_PARAMS");
+            crate::job_checkpoints::retry_scan(tx, library_id, job_id, status, &now)?;
+            return Ok(json!({
+                "job_id":job_id, "job_type":job_type, "force_all":false,
+                "online_total":online_total, "cleared_capabilities":0, "status":status
+            }));
+        }
         let asset_scope_sql = "SELECT DISTINCT a.asset_id
              FROM logical_assets a
              JOIN file_instances f ON f.asset_id = a.asset_id
@@ -285,7 +340,7 @@ impl Engine {
                         &format!(
                             "DELETE FROM analysis_capability_state
                              WHERE asset_id IN ({asset_scope_sql})
-                               AND capability IN ('siglip2', 'auto_tags', 'yolox', 'video_timeline')"
+                               AND capability IN ('siglip2', 'auto_tags', 'yolox', 'video_timeline', 'video_siglip2')"
                         ),
                         [library_id],
                     )?;
@@ -311,14 +366,14 @@ impl Engine {
                         &format!(
                             "DELETE FROM analysis_capability_state
                              WHERE asset_id IN ({asset_scope_sql})
-                               AND capability IN ('siglip2', 'auto_tags', 'yolox', 'video_timeline')
+                               AND capability IN ('siglip2', 'auto_tags', 'yolox', 'video_timeline', 'video_siglip2')
                                AND (status != 'done'
-                                    OR (capability = 'siglip2' AND NOT EXISTS (
+                                    OR (capability IN ('siglip2', 'video_siglip2') AND NOT EXISTS (
                                         SELECT 1 FROM analysis_semantic_vectors v
-                                        WHERE v.asset_id = analysis_capability_state.asset_id
+                                        WHERE v.asset_id = analysis_capability_state.asset_id AND v.model_name = ?2
                                     )))"
                         ),
-                        [library_id],
+                        params![library_id, crate::siglip2::SIGLIP2_MODEL_NAME],
                     )?;
                     n1
                 }
@@ -387,71 +442,45 @@ impl Engine {
             other => vec![(other, other)],
         };
 
-        let mut last_job_id = target_job_id.unwrap_or("").to_string();
+        let mut last_job_id = String::new();
         for (kind, title) in target_kinds {
-            let updated = if let Some(jid) = target_job_id.filter(|_| kind == job_type) {
-                tx.execute(
+            let updated_id: Option<String> = tx
+                .query_row(
                     "UPDATE background_jobs
-                     SET status = 'queued', failed_items = 0,
-                         total_items = MAX(?1, 0),
-                         processed_items = CASE WHEN ?2 = 1 OR processed_items >= MAX(?1, 1) THEN 0 ELSE processed_items END,
-                         updated_at = ?3
-                     WHERE job_id = ?4",
-                    params![online_total, i64::from(force_all), now, jid],
-                )?
-            } else {
-                tx.execute(
-                    "UPDATE background_jobs
-                     SET status = 'queued', failed_items = 0,
-                         total_items = MAX(?1, 0),
-                         processed_items = CASE WHEN ?2 = 1 OR processed_items >= MAX(?1, 1) THEN 0 ELSE processed_items END,
-                         updated_at = ?3
-                     WHERE job_id = (
+                     SET status = ?1, failed_items = 0, error_message = NULL,
+                         total_items = MAX(?2, 0),
+                         processed_items = CASE WHEN ?3 = 1 OR processed_items >= MAX(?2, 1) THEN 0 ELSE processed_items END,
+                         updated_at = ?4
+                     WHERE job_id = COALESCE(?5, (
                          SELECT job_id FROM background_jobs
-                         WHERE library_id = ?4 AND job_type = ?5
-                         ORDER BY created_at LIMIT 1
-                     )",
-                    params![online_total, i64::from(force_all), now, library_id, kind],
-                )?
-            };
-            if updated == 0 {
+                         WHERE library_id = ?6 AND job_type = ?7
+                         ORDER BY created_at, job_id LIMIT 1
+                     )) AND library_id = ?6 AND job_type = ?7
+                     RETURNING job_id",
+                    params![status, online_total, i64::from(force_all), now, target_job_id, library_id, kind],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = updated_id {
+                last_job_id = id;
+            } else {
+                ensure!(target_job_id.is_none(), "ASSET_NOT_FOUND");
                 let new_id = format!("job-{}", crate::engine::uuid());
                 tx.execute(
                     "INSERT INTO background_jobs(job_id, library_id, job_type, title, status, schedule_policy, total_items, processed_items, failed_items, current_item_label, created_at, updated_at)
-                     VALUES(?1, ?2, ?3, ?4, 'queued', 'immediate', ?5, 0, 0, ?4, ?6, ?6)",
-                    params![new_id, library_id, kind, title, online_total, now],
+                     VALUES(?1, ?2, ?3, ?4, ?5, 'immediate', ?6, 0, 0, ?4, ?7, ?7)",
+                    params![new_id, library_id, kind, title, status, online_total, now],
                 )?;
                 last_job_id = new_id;
             }
         }
-
-        // 若此前全局为 paused，手动触发重新识别时自动恢复为 immediate 以便立刻推进
-        let cur_policy: Option<String> = tx
-            .query_row(
-                "SELECT policy FROM analysis_library_policy WHERE library_id = ?1",
-                [library_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if cur_policy.as_deref() == Some("paused") {
-            tx.execute(
-                "INSERT OR REPLACE INTO analysis_library_policy(library_id, policy, updated_at) VALUES(?1, 'immediate', ?2)",
-                params![library_id, now],
-            )?;
-            let _ = tx.execute(
-                "UPDATE background_jobs SET status = 'queued', updated_at = ?1 WHERE library_id = ?2 AND status = 'paused'",
-                params![now, library_id],
-            );
-        }
-
-        tx.commit()?;
         Ok(json!({
             "job_id": last_job_id,
             "job_type": job_type,
             "force_all": force_all,
             "online_total": online_total,
             "cleared_capabilities": cleared_assets,
-            "status": "queued"
+            "status": status
         }))
     }
 }

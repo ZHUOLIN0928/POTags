@@ -3,7 +3,8 @@ import POTagsCore
 
 public enum TaskStatusFilter: String, CaseIterable, Identifiable {
     case all = "全部"
-    case active = "进行中"
+    case active = "队列"
+    case attention = "需重试"
     case completed = "已完成"
 
     public var id: String { rawValue }
@@ -20,16 +21,12 @@ public struct BackgroundTasksDetailView: View {
 
     @ViewState private var statusFilter: TaskStatusFilter = .all
     @ViewState private var showCompletedSection: Bool = false
+    @ViewState private var confirmLibraryRerun = false
+    @ViewState private var libraryRerunScope: AppStore.JobScope?
 
     public init(store: AppStore, leadingSafeInset: CGFloat = 0) {
         self.store = store
         self.leadingSafeInset = leadingSafeInset
-    }
-
-    private func isReanalyzable(_ job: BackgroundJob) -> Bool {
-        let ids: Set<String> = ["job-semantic", "job-video-timeline", "job-ocr", "job-quality-dedup", "job-faces", "job-face-detect", "job-thumbnail-gen"]
-        let types: Set<String> = ["semantic_embed", "ocr_extract", "ai_provenance", "thumbnail_gen", "video_timeline", "face_cluster", "faces_sface"]
-        return ids.contains(job.jobId) || types.contains(job.jobType)
     }
 
     private var activeJobs: [BackgroundJob] {
@@ -45,7 +42,9 @@ public struct BackgroundTasksDetailView: View {
         case .all:
             return activeJobs + completedJobs
         case .active:
-            return activeJobs
+            return activeJobs.filter { !$0.isTerminalFailure }
+        case .attention:
+            return activeJobs.filter { $0.isTerminalFailure }
         case .completed:
             return completedJobs
         }
@@ -74,6 +73,22 @@ public struct BackgroundTasksDetailView: View {
                             }
                             policyPicker
                         }
+                    }
+
+                    if store.jobsState.statusUnavailable {
+                        HStack {
+                            Label("暂时无法更新全部任务状态", systemImage: "exclamationmark.triangle")
+                            Spacer()
+                            Button("重新加载") { Task { await store.refreshJobs() } }
+                                .buttonStyle(InlineTextButtonStyle(prominent: true))
+                                .keyboardShortcut("r", modifiers: .command)
+                        }
+                        .font(POTagsTheme.fontFootnote)
+                    } else if store.videoCount > 0, store.dataSourceMode != .goldenFixtures,
+                              !status.jobs.contains(where: { $0.jobType == "video_timeline" }) {
+                        Label("引擎未单独报告视频时间轴进度", systemImage: "info.circle")
+                            .font(POTagsTheme.fontFootnote)
+                            .foregroundStyle(.secondary)
                     }
 
                     if let budget = status.resourceBudget {
@@ -148,7 +163,7 @@ public struct BackgroundTasksDetailView: View {
                         Text("后台活动")
                             .font(POTagsTheme.fontTitle2)
                             .tracking(-0.4)
-                        Text(status.activeSummary)
+                        Text(store.jobsState.statusUnavailable ? "状态未更新" : status.activeSummary)
                             .font(POTagsTheme.fontFootnote)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -162,6 +177,7 @@ public struct BackgroundTasksDetailView: View {
                             .padding(.horizontal, 16)
                     }
                     .buttonStyle(FloatingGlassControlButtonStyle(size: 40))
+                    .keyboardShortcut("[", modifiers: .command)
                 }
                 .padding(.leading, 24 + leadingSafeInset)
                 .padding(.trailing, 24)
@@ -185,7 +201,8 @@ public struct BackgroundTasksDetailView: View {
                 Label("仅补做缺失与失败项", systemImage: "arrow.triangle.2.circlepath")
             }
             Button {
-                Task { await store.reanalyzeSemanticIndex(forceAll: true) }
+                libraryRerunScope = store.jobScope
+                confirmLibraryRerun = true
             } label: {
                 Label("重新识别全库", systemImage: "sparkles")
             }
@@ -202,6 +219,20 @@ public struct BackgroundTasksDetailView: View {
                 .fill(POTagsTheme.elevatedSurface(for: colorScheme))
         )
         .help("手动补跑缺失项，或清空旧向量后重新识别全库")
+        .disabled(store.jobsState.statusUnavailable || store.dataSourceMode == .goldenFixtures
+                  || store.jobsState.status.globalPolicy == .paused)
+        .confirmationDialog("重新识别整个图库？", isPresented: $confirmLibraryRerun) {
+            Button("重新识别全库", role: .destructive) {
+                let scope = libraryRerunScope
+                Task {
+                    guard scope == store.jobScope else { return }
+                    await store.reanalyzeSemanticIndex(forceAll: true)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("已有语义向量将被清空并重建，不会修改原片。")
+        }
     }
 
     private var statusFilterBar: some View {
@@ -275,7 +306,7 @@ public struct BackgroundTasksDetailView: View {
                     HStack(spacing: 8) {
                         Text(job.title)
                             .font(POTagsTheme.fontBodyStrong)
-                        Text(done ? "已完成" : (job.needsAttention ? "需重试" : job.status.displayName))
+                        Text(job.isTerminalFailure ? "需重试" : job.status.displayName)
                             .font(POTagsTheme.fontMicro)
                             .foregroundStyle(job.needsAttention ? Color.red : (done ? Color.green : POTagsTheme.secondaryText(for: colorScheme)))
                             .padding(.horizontal, 8)
@@ -297,38 +328,14 @@ public struct BackgroundTasksDetailView: View {
                     .monospacedDigit()
                     .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
 
-                if !done && job.status != .failed && job.status != .completed {
-                    Button {
-                        Task { await store.toggleJobPause(jobId: job.jobId) }
-                    } label: {
-                        Image(systemName: (job.status == .running || job.status == .queued) ? "pause.fill" : "play.fill")
-                            .font(POTagsTheme.iconSmall)
-                    }
-                    .buttonStyle(GhostIconButtonStyle(size: 30, filledBackground: true))
-                    .help((job.status == .running || job.status == .queued) ? "暂停任务" : "继续任务")
-                }
-
-                if job.needsAttention || isReanalyzable(job) {
-                    Button {
-                        Task {
-                            if job.status == .failed {
-                                await store.retryJob(jobId: job.jobId)
-                            } else {
-                                await store.reanalyzeJob(job, forceAll: done)
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(POTagsTheme.iconSmall)
-                    }
-                    .buttonStyle(GhostIconButtonStyle(size: 30, filledBackground: true))
-                    .help(done ? "重新识别全部项目" : "重试缺失与失败项")
-                }
+                JobRowControls(store: store, job: job)
             }
 
             if !done {
                 ProgressView(value: job.progress)
                     .progressViewStyle(.linear)
+                    .accessibilityLabel("\(job.title)进度")
+                    .accessibilityValue(job.spokenProgress)
                     .tint(job.needsAttention ? Color.red : POTagsTheme.primaryText(for: colorScheme))
             }
         }

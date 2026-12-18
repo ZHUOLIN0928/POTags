@@ -169,6 +169,7 @@ impl Engine {
                AND NOT EXISTS (SELECT 1 FROM analysis_face_observations o WHERE o.identity_id = analysis_face_identities.identity_id)",
             [lib_id],
         )?;
+        crate::job_checkpoints::cancel_scans_for_detached_root(&tx, lib_id, root_id)?;
         tx.execute("DELETE FROM watch_roots WHERE root_id = ?1", [root_id])?;
         tx.commit()?;
         Ok(json!({ "removed_root_id": root_id, "removed_assets": removed_assets }))
@@ -275,10 +276,23 @@ impl Engine {
         let mut events = self.sync_watch_roots_online_state(None)?;
         let auto_roots: Vec<(String, String, String)> = self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT r.library_id, r.root_id, r.abs_path
+                "WITH pending_scans AS MATERIALIZED (
+                     SELECT c.library_id, json_extract(c.cursor_json, '$.root_id') AS root_id,
+                            json_extract(c.cursor_json, '$.abs_path') AS abs_path
+                     FROM job_checkpoints c
+                     JOIN background_jobs j ON j.library_id = c.library_id AND j.job_type = 'quick_scan'
+                       AND j.job_id = CASE WHEN json_valid(c.cursor_json)
+                                      THEN json_extract(c.cursor_json, '$.scan_job_id') END
+                     WHERE c.job_type IN ('quick_scan', 'quick_scan:' || j.job_id)
+                       AND c.phase = 'scanning' AND j.status IN ('queued', 'running', 'paused')
+                 )
+                 SELECT r.library_id, r.root_id, r.abs_path
                  FROM watch_roots r
                  JOIN libraries l ON l.library_id = r.library_id
-                 WHERE r.is_online = 1 AND r.auto_ingest_new = 1 AND l.merge_state = 'active'",
+                 LEFT JOIN pending_scans p ON p.library_id = r.library_id AND p.root_id = r.root_id
+                    AND p.abs_path = r.abs_path
+                 WHERE r.is_online = 1 AND r.auto_ingest_new = 1 AND l.merge_state = 'active'
+                    AND p.root_id IS NULL",
             )?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?

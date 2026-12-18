@@ -9,6 +9,9 @@ use anyhow::{anyhow, Result};
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
+mod pagination;
+use pagination::{indexed_catalog_page, single_library_count};
+
 pub(crate) const ASSET_COLS: &str = "a.asset_id, a.origin_library_id, a.media_kind, a.primary_filename,
     a.captured_at, a.imported_at, a.width, a.height, a.duration_ms, a.location_label,
     a.camera_make, a.camera_model, a.thumb_rel_path, a.is_favorite, a.rating, a.ai_provenance_kind,
@@ -141,31 +144,56 @@ pub(crate) fn resolve_alias(conn: &Connection, asset_id: &str) -> Result<String>
         .unwrap_or_else(|| asset_id.to_string()))
 }
 
+const ASSET_FROM: &str = "FROM logical_assets a";
+const VISIBLE_ASSET: &str = "a.is_deleted = 0 AND a.vault_state = 'none'";
+
 fn query_assets_page(
     conn: &Connection,
     duplicate_signals: bool,
     from_sql: &str,
     clauses: &[String],
-    order_sql: &str,
+    sort_key: &str,
     mut values: Vec<SqlValue>,
     limit: i64,
     offset: Option<i64>,
 ) -> Result<(Vec<Value>, i64)> {
-    let where_sql = clauses.join(" AND ");
-    let count_sql = format!("SELECT COUNT(*) {from_sql} WHERE {where_sql}");
-    let total: i64 = conn.query_row(&count_sql, params_from_iter(values.iter()), |r| r.get(0))?;
-    if total == 0 {
-        return Ok((Vec::new(), 0));
+    let mut where_sql = format!("{VISIBLE_ASSET} AND {LIBRARY_SCOPE}");
+    if !clauses.is_empty() {
+        where_sql.push_str(" AND ");
+        where_sql.push_str(&clauses.join(" AND "));
     }
-    let limit_bind = push_param(&mut values, SqlValue::Integer(limit));
-    let offset_sql = offset.map_or_else(String::new, |o| {
-        format!(" OFFSET {}", push_param(&mut values, SqlValue::Integer(o)))
+    let order_sql = format!("{sort_key} DESC, a.asset_id DESC");
+    let count_sql = format!("SELECT COUNT(*) {from_sql} WHERE {where_sql}");
+    let catalog = from_sql == ASSET_FROM && clauses.is_empty() && values.len() == 1;
+    let fast_count = if catalog && offset.is_some() {
+        single_library_count(conn, &values[0])?
+    } else {
+        None
+    };
+    let total = match fast_count {
+        Some(n) => n,
+        None => conn.query_row(&count_sql, params_from_iter(values.iter()), |r| r.get(0))?,
+    };
+    if offset.unwrap_or(0) >= total {
+        return Ok((Vec::new(), total));
+    }
+    // Selective filters and album joins can have much cheaper access paths.
+    let indexed = match offset {
+        Some(start) if catalog => {
+            indexed_catalog_page(conn, sort_key, &mut values, total, start, limit)?
+        }
+        _ => None,
+    };
+    let page_sql = indexed.unwrap_or_else(|| {
+        let limit_bind = push_param(&mut values, SqlValue::Integer(limit));
+        let offset_sql = offset.map_or_else(String::new, |o| {
+            format!(" OFFSET {}", push_param(&mut values, SqlValue::Integer(o)))
+        });
+        format!("SELECT a.asset_id {from_sql} WHERE {where_sql} ORDER BY {order_sql} LIMIT {limit_bind}{offset_sql}")
     });
     // 延迟回表优化：先仅在 logical_assets 上完成分页切片（不 JOIN file_instances），再只对当前页 <=limit 行聚合文件在线态
     let list_sql = format!(
-        "WITH page AS (
-             SELECT a.asset_id {from_sql} WHERE {where_sql} ORDER BY {order_sql} LIMIT {limit_bind}{offset_sql}
-         )
+        "WITH page AS ({page_sql})
          SELECT {ASSET_COLS} FROM page
          JOIN logical_assets a ON a.asset_id = page.asset_id
          {ASSET_JOIN}
@@ -191,15 +219,14 @@ fn query_assets_page(
 impl Engine {
     pub fn assets_list(&self, p: AssetsListParams) -> Result<Value> {
         self.with_read_conn(|conn| {
+            // The scope, count (used for reverse offsets) and rows must see one WAL snapshot.
+            let snapshot = conn.unchecked_transaction()?;
+            let conn: &Connection = &snapshot;
             ensure_library_conn(conn, &p.library_id)?;
             let limit = p.limit.clamp(1, 1000);
             let offset = p.cursor.as_deref().unwrap_or("0").parse::<i64>().unwrap_or(0).max(0);
             let mut values = vec![SqlValue::Text(p.library_id.clone())];
-            let mut clauses = vec![
-                "a.is_deleted = 0".to_string(),
-                "a.vault_state = 'none'".to_string(),
-                LIBRARY_SCOPE.to_string(),
-            ];
+            let mut clauses = Vec::new();
 
             push_clause(
                 &mut clauses,
@@ -210,8 +237,9 @@ impl Engine {
             if p.online_only == Some(true) {
                 clauses.push(ONLINE_SQL.to_string());
             }
-            let mut from_sql = "FROM logical_assets a";
-            if let Some(album_id) = p.album_id.as_deref().filter(|s| !s.is_empty()) {
+            let mut from_sql = ASSET_FROM;
+            let recent = p.album_id.as_deref() == Some("smart-recent");
+            if let Some(album_id) = p.album_id.as_deref().filter(|s| !s.is_empty() && !recent) {
                 if album_id == "smart-duplicates" || album_id == "smart-blurry" {
                     let has_fp: i64 = conn
                         .query_row(
@@ -239,21 +267,18 @@ impl Engine {
                 }
             }
 
-            let order_sql = if p.album_id.as_deref() == Some("smart-recent") {
-                "a.imported_at DESC, a.asset_id DESC".to_string()
-            } else {
-                format!("{INSTANT_SQL} DESC, a.asset_id DESC")
-            };
+            let sort_key = if recent { "a.imported_at" } else { INSTANT_SQL };
             let (items, total_count) = query_assets_page(
                 conn,
                 p.album_id.as_deref() == Some("smart-duplicates"),
                 from_sql,
                 &clauses,
-                &order_sql,
+                sort_key,
                 values,
                 limit,
                 Some(offset),
             )?;
+            snapshot.commit()?;
             let next_cursor = (!items.is_empty() && offset + (items.len() as i64) < total_count)
                 .then(|| (offset + items.len() as i64).to_string());
             Ok(json!({ "items": items, "next_cursor": next_cursor, "total_count": total_count }))
@@ -402,12 +427,8 @@ impl Engine {
                 return Err(anyhow!("LIBRARY_NOT_FOUND"));
             }
             let mut values = vec![SqlValue::Text(p.library_id)];
-            let mut clauses = vec![
-                "a.is_deleted = 0".to_string(),
-                "a.vault_state = 'none'".to_string(),
-                LIBRARY_SCOPE.to_string(),
-            ];
-            let from_sql = "FROM logical_assets a";
+            let mut clauses = Vec::new();
+            let from_sql = ASSET_FROM;
 
             push_clause(
                 &mut clauses,
@@ -421,7 +442,7 @@ impl Engine {
             }
             apply_date_bounds(&mut clauses, &mut values, &filters);
 
-            if clauses.len() == 3 {
+            if clauses.is_empty() {
                 return Ok(json!({
                     "items": [],
                     "total_matched": 0,
@@ -429,13 +450,12 @@ impl Engine {
                     "has_more_phases": false
                 }));
             }
-            let order_sql = format!("{INSTANT_SQL} DESC, a.asset_id DESC");
             let (items, total_matched) = query_assets_page(
                 conn,
                 false,
                 from_sql,
                 &clauses,
-                &order_sql,
+                INSTANT_SQL,
                 values,
                 p.limit.clamp(1, 500),
                 None,
