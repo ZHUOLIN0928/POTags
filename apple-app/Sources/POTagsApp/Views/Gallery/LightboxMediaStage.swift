@@ -76,8 +76,14 @@ struct LightboxMediaStage: View {
                     onTapCanvas: onSingleTap
                 )
             } else if let img = displayedImage {
+                let useImmersivePortal = isImmersive && asset.mediaKind != .video && !isPlayingLivePhoto && !isZoomedIn && !isLiveTextLocked
                 ZStack {
-                    if let analysis = liveTextAnalysis, !isPlayingLivePhoto {
+                    if useImmersivePortal {
+                        // Continuous C-infinity native Metal optical portal (still photos in immersive mode only)
+                        ImmersiveBorderlessPortalView(cgImage: img)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .transition(.opacity)
+                    } else if let analysis = liveTextAnalysis, !isPlayingLivePhoto {
                         // 原生 VisionKit 实况文本承载层：100% 原生跨行拖选/翻译/拷贝，由外层右下角液态玻璃按钮控制高亮
                         NativeVisionKitLiveTextView(
                             cgImage: img,
@@ -100,7 +106,8 @@ struct LightboxMediaStage: View {
                     }
 
                     // Apple Photos 风格搜索命中黄色高亮层（GeometryReader 自适应尺寸，绝不反向撑爆父容器）
-                    if isSearchHighlightVisible,
+                    if !useImmersivePortal,
+                       isSearchHighlightVisible,
                        let match = searchMatch,
                        (!match.matchedTextBlocks.isEmpty || !match.matchedFaces.isEmpty || !match.matchedObjects.isEmpty),
                        !isPlayingLivePhoto {

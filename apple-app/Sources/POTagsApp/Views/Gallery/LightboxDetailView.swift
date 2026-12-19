@@ -16,6 +16,7 @@ public struct LightboxDetailView: View {
     let fixedSlideWidth: CGFloat
     let isImmersiveOverlay: Bool
     let isSystemFullScreen: Bool
+    let onRequestClose: (() -> Void)?
 
     @ViewState var loadedAssetId: String = ""
     @ViewState var previewImage: CGImage?
@@ -48,7 +49,8 @@ public struct LightboxDetailView: View {
         leadingSafeInset: CGFloat = 0,
         fixedSlideWidth: CGFloat = 1000,
         isImmersiveOverlay: Bool = false,
-        isSystemFullScreen: Bool = false
+        isSystemFullScreen: Bool = false,
+        onRequestClose: (() -> Void)? = nil
     ) {
         self.store = store
         self.asset = asset
@@ -56,6 +58,7 @@ public struct LightboxDetailView: View {
         self.fixedSlideWidth = fixedSlideWidth
         self.isImmersiveOverlay = isImmersiveOverlay
         self.isSystemFullScreen = isSystemFullScreen
+        self.onRequestClose = onRequestClose
     }
 
     var currentIndex: Int {
@@ -244,7 +247,7 @@ public struct LightboxDetailView: View {
                             searchMatch: store.searchHighlightState.isOverlayVisible ? store.searchHighlightState.match(for: asset.assetId) : nil,
                             onClose: {
                                 stopAllPlayers()
-                                store.closeLightbox()
+                                if let onRequestClose { onRequestClose() } else { store.closeLightbox() }
                             },
                             onToggleImmersive: { store.toggleSystemFullscreenPreview() },
                             onResetZoom: { store.dispatchLightboxZoom(.reset) },
@@ -269,7 +272,7 @@ public struct LightboxDetailView: View {
                     LightboxHiddenShortcutBridge(
                         canGoPrev: currentIndex > 0,
                         canGoNext: currentIndex < store.assets.count - 1,
-                        onEscape: { handleEscapeAction() },
+                        onEscape: { handleCloseOrExitEscape() },
                         onPrev: { performSlideNavigation(delta: -1) },
                         onNext: { performSlideNavigation(delta: 1) },
                         onSpace: handleSpaceAction
@@ -353,7 +356,7 @@ public struct LightboxDetailView: View {
                 onSpace: { handleSpaceAction() },
                 onLeft: { performSlideNavigation(delta: -1) },
                 onRight: { performSlideNavigation(delta: 1) },
-                onEscape: { handleEscapeAction() }
+                onEscape: { handleCloseOrExitEscape() }
             )
             .allowsHitTesting(false)
         )
@@ -380,6 +383,15 @@ public struct LightboxDetailView: View {
         }
         .onDisappear {
             stopAllPlayers()
+        }
+    }
+
+    private func handleCloseOrExitEscape() {
+        if isSystemFullScreen || isImmersiveOverlay {
+            handleEscapeAction()
+        } else {
+            stopAllPlayers()
+            if let onRequestClose { onRequestClose() } else { store.closeLightbox() }
         }
     }
 }
