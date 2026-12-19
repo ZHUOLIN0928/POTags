@@ -20,10 +20,16 @@ public final class GridStickyHeaderState {
     public init() {}
 
     public func syncBuckets(_ buckets: [(id: String, title: String)]) {
-        let newOrder = buckets.map(\.id)
-        guard newOrder != bucketOrder else { return }
+        var newOrder: [String] = []
+        newOrder.reserveCapacity(buckets.count)
+        var newTitles: [String: String] = Dictionary(minimumCapacity: buckets.count)
+        for bucket in buckets where newTitles[bucket.id] == nil {
+            newOrder.append(bucket.id)
+            newTitles[bucket.id] = bucket.title
+        }
+        guard newOrder != bucketOrder || newTitles != bucketTitles else { return }
         bucketOrder = newOrder
-        bucketTitles = Dictionary(uniqueKeysWithValues: buckets.map { ($0.id, $0.title) })
+        bucketTitles = newTitles
         let validIds = Set(newOrder)
         bucketMinYs = bucketMinYs.filter { validIds.contains($0.key) }
         recomputeActiveTitle()
