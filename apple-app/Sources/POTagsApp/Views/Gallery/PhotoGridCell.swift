@@ -7,6 +7,8 @@ import POTagsCore
 /// - 严格同心外描边选中环（内图 6pt + 2pt 间距 → 外环 8pt 同心圆角），零逐格 `.shadow()`。
 struct PhotoGridCell: View, Equatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(GridScrollActivityState.self) private var scrollActivity: GridScrollActivityState?
+    @Environment(HeroTransitionState.self) private var heroState: HeroTransitionState?
     let item: AssetGridItem
     let thumbnailPixelSize: Int
     let selectionState: SelectionState
@@ -99,6 +101,7 @@ struct PhotoGridCell: View, Equatable {
     }
 
     var body: some View {
+        let shouldHoverZoom = isHovered && !reduceMotion && !(scrollActivity?.isFastScrolling ?? false)
         Color.clear
             .aspectRatio(1, contentMode: .fit)
             .overlay {
@@ -109,6 +112,8 @@ struct PhotoGridCell: View, Equatable {
                     maxPixelSize: thumbnailPixelSize,
                     fallbackPixelSize: thumbnailPixelSize > 360 ? 360 : nil
                 )
+                .scaleEffect(shouldHoverZoom ? 1.018 : 1.0)
+                .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: shouldHoverZoom)
                 .blur(radius: isSensitiveProtected ? (isCompactCell ? 14 : 22) : 0)
             }
             .overlay {
@@ -245,6 +250,14 @@ struct PhotoGridCell: View, Equatable {
                 )
             }
             .contentShape(Rectangle())
+            .onGeometryChange(for: CGRect.self) { geo in
+                geo.frame(in: .named("potagsWindowRoot"))
+            } action: { rect in
+                heroState?.recordCellFrame(rect, for: item.assetId)
+            }
+            .onDisappear {
+                heroState?.removeCellFrame(for: item.assetId)
+            }
             .onHover { isHovered = $0 }
             .onTapGesture(perform: onPrimaryTap)
             .contextMenu {

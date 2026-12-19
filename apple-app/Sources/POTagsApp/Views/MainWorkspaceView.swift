@@ -10,6 +10,20 @@ public struct MainWorkspaceView: View {
     @ViewState private var detailColumnLeadingOffset: CGFloat = 248
     @ViewState private var windowWidth: CGFloat = 1280
     @ViewState private var workspaceFadeOpacity: Double = 1.0
+    @ViewState private var heroState = HeroTransitionState()
+    @ViewState private var scrollActivity = GridScrollActivityState()
+
+    private var isGalleryDestination: Bool {
+        switch store.selection ?? .allPhotos {
+        case .allPhotos, .album, .person: return true
+        case .people, .places, .vault, .backgroundTasks: return false
+        }
+    }
+
+    private var quickLookAsset: AssetSummary? {
+        guard let id = heroState.quickLookAssetId else { return nil }
+        return store.assetIndexById[id].map { store.assets[$0] }
+    }
 
     public init(store: AppStore) {
         self.store = store
@@ -84,11 +98,13 @@ public struct MainWorkspaceView: View {
                             leadingSafeInset: topBarSafeInset,
                             fixedSlideWidth: max(640, windowWidth - effectiveLeading),
                             isImmersiveOverlay: store.isImmersivePreview,
-                            isSystemFullScreen: store.isSystemFullScreen
+                            isSystemFullScreen: store.isSystemFullScreen,
+                            onRequestClose: { heroState.closeLightboxWithHero(store: store, reduceMotion: reduceMotion) }
                         )
                     }
                     .ignoresSafeArea()
                     .padding(.leading, effectiveLeading)
+                    .opacity(heroState.phase == .expanding ? 0 : 1)
                     .transition(.opacity)
                 }
             }
@@ -101,6 +117,28 @@ public struct MainWorkspaceView: View {
                 POTagsTheme.motion(store.isImmersivePreview ? POTagsTheme.springEmerge : POTagsTheme.springRecede, reduceMotion: reduceMotion),
                 value: store.isImmersivePreview
             )
+
+            HeroTransitionOverlayView(heroState: heroState)
+                .zIndex(55)
+
+            ZStack {
+                if store.launchPhase == .workspace, !store.isLightboxOpen, let qlAsset = quickLookAsset {
+                    QuickLookCardOverlay(
+                        store: store,
+                        asset: qlAsset,
+                        onDismiss: {
+                            withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) {
+                                heroState.closeQuickLook()
+                            }
+                        },
+                        onOpenDetail: { assetId in
+                            heroState.openLightboxWithHero(assetId: assetId, store: store, reduceMotion: reduceMotion)
+                        }
+                    )
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
+                }
+            }
+            .zIndex(65)
 
             // 全场景悬浮液态玻璃检视器（网格态与大图态统一可用，⌘I 随时呼出）
             ZStack(alignment: .trailing) {
@@ -145,35 +183,51 @@ public struct MainWorkspaceView: View {
             .allowsHitTesting(store.toastState.message != nil)
             .zIndex(100)
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
-            if w > 300 && abs(windowWidth - w) > 2 {
-                windowWidth = w
-            }
+        .coordinateSpace(name: "potagsWindowRoot")
+        .environment(heroState)
+        .environment(scrollActivity)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("potagsWindowRoot")) } action: { rect in
+            heroState.windowBounds = rect
+            if rect.width > 300 && abs(windowWidth - rect.width) > 2 { windowWidth = rect.width }
         }
         .background(
-            WindowToolbarVisibilityController(
-                isHidden: store.launchPhase == .workspace && (store.isImmersivePreview || store.isSystemFullScreen),
-                onFullScreenChange: { store.handleWindowFullScreenChange(isFullScreen: $0) }
-            )
+            ZStack {
+                WindowToolbarVisibilityController(
+                    isHidden: store.launchPhase == .workspace && (store.isImmersivePreview || store.isSystemFullScreen),
+                    onFullScreenChange: { store.handleWindowFullScreenChange(isFullScreen: $0) }
+                )
+                SpacebarQuickLookMonitor(
+                    isActive: store.launchPhase == .workspace && !store.isLightboxOpen && isGalleryDestination,
+                    activeQuickLookAssetId: heroState.quickLookAssetId,
+                    selectedAssetId: store.selectionState.primarySelectedAssetId,
+                    onOpen: { assetId in
+                        store.selectionState.focusSingle(assetId)
+                        withAnimation(POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion)) {
+                            heroState.openQuickLook(assetId: assetId)
+                        }
+                    },
+                    onClose: {
+                        withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) {
+                            heroState.closeQuickLook()
+                        }
+                    },
+                    onStepSelection: { delta in
+                        store.moveSelection(delta: delta)
+                        if let nextId = store.selectionState.primarySelectedAssetId { heroState.openQuickLook(assetId: nextId) }
+                    }
+                )
+            }
             .allowsHitTesting(false)
         )
+        .onChange(of: store.isLightboxOpen) { _, open in if open { heroState.closeQuickLook() } }
+        .onChange(of: store.selection) { _, _ in heroState.closeQuickLook() }
         .preferredColorScheme(store.preferences.appearanceMode.preferredColorScheme)
         .modifier(LibraryToolPresentation(store: store))
-        .sheet(isPresented: $store.showExportSheet) {
-            ExportSheetView(store: store)
-        }
-        .sheet(isPresented: $store.showMergeSheet) {
-            LibraryMergeSheetView(store: store)
-        }
-        .sheet(isPresented: $store.showRemapSheet) {
-            LibraryRemapSheetView(store: store)
-        }
-        .sheet(isPresented: $store.showNewAlbumSheet) {
-            NewAlbumSheetView(store: store)
-        }
-        .sheet(isPresented: $store.showLibraryManagerSheet) {
-            LibraryManagerSheetView(store: store, isStartupRecovery: false)
-        }
+        .sheet(isPresented: $store.showExportSheet) { ExportSheetView(store: store) }
+        .sheet(isPresented: $store.showMergeSheet) { LibraryMergeSheetView(store: store) }
+        .sheet(isPresented: $store.showRemapSheet) { LibraryRemapSheetView(store: store) }
+        .sheet(isPresented: $store.showNewAlbumSheet) { NewAlbumSheetView(store: store) }
+        .sheet(isPresented: $store.showLibraryManagerSheet) { LibraryManagerSheetView(store: store, isStartupRecovery: false) }
         .sheet(isPresented: $store.showPersonReviewSheet) {
             if let pid = store.personReviewTargetId {
                 PersonConfirmMoreSheetView(store: store, personId: pid)
@@ -210,11 +264,12 @@ public struct MainWorkspaceView: View {
         } detail: {
             WorkspaceDetailContentView(store: store, leadingSafeInset: isSidebarHidden ? dynamicLeadingSafeInset : 0)
                 .ignoresSafeArea(.container, edges: .top)
-                .onGeometryChange(for: CGFloat.self) { geo in
-                    geo.frame(in: .named("potagsWindowRoot")).minX
-                } action: { minX in
-                    if !isSidebarHidden && minX > 120 && abs(detailColumnLeadingOffset - minX) > 1 {
-                        detailColumnLeadingOffset = minX
+                .onGeometryChange(for: CGRect.self) { geo in
+                    geo.frame(in: .named("potagsWindowRoot"))
+                } action: { rect in
+                    heroState.detailContentRect = rect
+                    if !isSidebarHidden && rect.minX > 120 && abs(detailColumnLeadingOffset - rect.minX) > 1 {
+                        detailColumnLeadingOffset = rect.minX
                     }
                 }
                 .background(
@@ -233,7 +288,6 @@ public struct MainWorkspaceView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-        .coordinateSpace(name: "potagsWindowRoot")
         .allowsHitTesting(!store.isImmersivePreview)
     }
 }
