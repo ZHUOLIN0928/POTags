@@ -132,16 +132,17 @@ public extension AppStore {
     }
 
     private func applyInstantAssets(_ fetched: [AssetSummary], paths: [String: String]) {
+        let (visible, offlineRows) = partitionAssetsForCurrentScope(fetched)
         var indexMap: [String: Int] = [:]
-        indexMap.reserveCapacity(fetched.count)
+        indexMap.reserveCapacity(visible.count)
         var pCount = 0
         var vCount = 0
         var projected: [AssetGridItem] = []
-        projected.reserveCapacity(fetched.count)
+        projected.reserveCapacity(visible.count)
         var localPaths: [String: String] = [:]
-        localPaths.reserveCapacity(fetched.count)
+        localPaths.reserveCapacity(visible.count)
 
-        for (idx, item) in fetched.enumerated() {
+        for (idx, item) in visible.enumerated() {
             indexMap[item.assetId] = idx
             if item.mediaKind == .video { vCount += 1 } else { pCount += 1 }
             let path = item.isOnline ? paths[item.assetId] : nil
@@ -151,10 +152,11 @@ public extension AppStore {
 
         localFilePathMap = localPaths
         assetIndexById = indexMap
-        assets = fetched
+        assets = visible
         gridItems = projected
-        rebuildCachedGridBuckets(assets: fetched, gridItems: projected)
-        totalAssetCount = fetched.count
+        offlineItemsInCurrentScope = offlineRows
+        rebuildCachedGridBuckets(assets: visible, gridItems: projected)
+        totalAssetCount = visible.count
         photoCount = pCount
         videoCount = vCount
         mediaCountSubtitle = AppStore.formatMediaSubtitle(photos: pCount, videos: vCount)
@@ -402,7 +404,8 @@ public extension AppStore {
             }
             assetIdByStandardizedPath = reversePaths
         }
-        rebuildPlacesIndex()
+        placesState.rebuild(from: snapshot.assets.filter(\.isOnline), pathMap: snapshot.paths)
+        reconcileSidebarCountsForOnlineOnly()
     }
 
     func rebuildCachedGridBuckets(assets: [AssetSummary], gridItems: [AssetGridItem]) {

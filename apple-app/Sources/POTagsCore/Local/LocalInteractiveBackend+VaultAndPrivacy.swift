@@ -83,6 +83,10 @@ public extension LocalInteractiveBackend {
 
         for id in assetOrder {
             guard !vaultedAssetIds.contains(id), let asset = assetsById[id] else { continue }
+            if !asset.isOnline {
+                offlineCount += 1
+                continue
+            }
             total += 1
             if asset.mediaKind == .video { videoOnlyCount += 1 } else { photoOnlyCount += 1 }
             if asset.aiProvenanceKind == .cameraOriginal || asset.aiProvenanceKind == .c2paVerified {
@@ -91,7 +95,6 @@ public extension LocalInteractiveBackend {
                 aiCount += 1
             }
             if asset.hasOCRText { ocrCount += 1 }
-            if !asset.isOnline { offlineCount += 1 }
             if asset.isFavorite { favCount += 1 }
             if asset.signals?.contains(where: { $0.signalType == "phash" && $0.payloadJson?.objectValue?["is_duplicate"]?.boolValue == true }) == true { dupCount += 1 }
             if asset.signals?.contains(where: { $0.signalType == "quality_score" && $0.payloadJson?.objectValue?["is_blurry"]?.boolValue == true }) == true { blurryCount += 1 }
