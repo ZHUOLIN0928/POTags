@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 mod pagination;
 use pagination::{indexed_catalog_page, single_library_count};
+pub(crate) use review::attach_primary_abs_paths;
 
 pub(crate) const ASSET_COLS: &str = "a.asset_id, a.origin_library_id, a.media_kind, a.primary_filename,
     a.captured_at, a.imported_at, a.width, a.height, a.duration_ms, a.location_label,
@@ -22,7 +23,8 @@ pub(crate) const ASSET_COLS: &str = "a.asset_id, a.origin_library_id, a.media_ki
         WHEN COUNT(f.file_id) > 0
              AND MIN(CASE WHEN f.hash_state = 'missing' THEN 1 ELSE 0 END) = 1 THEN 'missing'
         ELSE 'pending'
-    END";
+    END,
+    a.gps_lat, a.gps_lon";
 
 // Compare absolute instants. Plain EXIF timestamps are floating calendar
 // values; preserve their wall fields until the user confirms an offset.
@@ -54,7 +56,7 @@ pub(crate) const ASSET_JOIN: &str = "LEFT JOIN file_instances f ON f.asset_id = 
 pub(crate) const LIBRARY_SCOPE: &str = "a.origin_library_id IN (SELECT ?1 UNION ALL \
     SELECT l.library_id FROM libraries l WHERE l.merge_state = 'merged_attached' \
     AND EXISTS (SELECT 1 FROM libraries p WHERE p.library_id = ?1 AND p.is_primary = 1))";
-const ONLINE_SQL: &str = "EXISTS (SELECT 1 FROM file_instances fi JOIN watch_roots wr \
+pub(crate) const ONLINE_SQL: &str = "EXISTS (SELECT 1 FROM file_instances fi JOIN watch_roots wr \
     ON wr.root_id = fi.watch_root_id WHERE fi.asset_id = a.asset_id AND wr.is_online = 1)";
 pub(crate) const OCR_SQL: &str = "EXISTS (SELECT 1 FROM asset_signals s WHERE s.asset_id = a.asset_id \
     AND s.signal_type = 'ocr_text' AND length(trim(coalesce(s.text_summary, ''))) > 0)";
@@ -207,8 +209,11 @@ fn query_assets_page(
         None
     };
     let mut items = collect_json(conn, &list_sql, params_from_iter(values.iter()), asset_json_from_row)?;
-    if duplicate_signals && !items.is_empty() {
-        review::hydrate(conn, &mut items)?;
+    if !items.is_empty() {
+        attach_primary_abs_paths(conn, &mut items)?;
+        if duplicate_signals {
+            review::hydrate(conn, &mut items)?;
+        }
     }
     if let Some(tx) = snapshot {
         tx.commit()?;

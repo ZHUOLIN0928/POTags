@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import POTagsCore
 
 /// 隔离的框选矩形浮层：120Hz 拉框仅重绘自身，绝不重算底层照片网格
@@ -38,26 +39,55 @@ struct PhotoGridCellContextMenu: View {
     var body: some View {
         let isItemSelected = selectionState.isSelected(item.assetId)
         let multiCount = isItemSelected ? max(1, selectionState.selectionCount) : 1
-        Button("打开大图", action: onOpenLightbox)
-        Button(item.isFavorite ? "取消收藏" : "收藏", action: onToggleFavorite)
-        Button(isItemSelected ? "取消选择" : "多选此项", action: onToggleSelect)
+        Button(action: onOpenLightbox) {
+            Label("打开大图", systemImage: "arrow.up.left.and.arrow.down.right")
+        }
+        Button(action: onToggleFavorite) {
+            Label(item.isFavorite ? "取消收藏" : "收藏", systemImage: item.isFavorite ? "heart.slash" : "heart")
+        }
+        Button(action: onToggleSelect) {
+            Label(isItemSelected ? "取消选择" : "多选此项", systemImage: isItemSelected ? "checkmark.circle.fill" : "checkmark.circle")
+        }
         Divider()
-        Menu(multiCount > 1 ? "将 \(multiCount) 项添加到相簿" : "添加到相簿") {
+        Menu {
             addToAlbumMenu()
+        } label: {
+            Label(multiCount > 1 ? "将 \(multiCount) 项添加到相簿" : "添加到相簿", systemImage: "rectangle.stack.badge.plus")
         }
         if isViewingUserAlbum {
-            Button(multiCount > 1 ? "从相簿移出 \(multiCount) 项" : "从相簿移出", role: .destructive, action: onRemoveFromAlbum)
+            Button(role: .destructive, action: onRemoveFromAlbum) {
+                Label(multiCount > 1 ? "从相簿移出 \(multiCount) 项" : "从相簿移出", systemImage: "minus.circle")
+            }
         }
         if isViewingPerson, let onRemoveFromPerson {
-            Button("不是此人（移出人物）", role: .destructive, action: onRemoveFromPerson)
+            Button(role: .destructive, action: onRemoveFromPerson) {
+                Label("不是此人（移出人物）", systemImage: "person.crop.circle.badge.minus")
+            }
         }
-        Button(multiCount > 1 ? "将 \(multiCount) 项移入私密保险箱" : "移入私密保险箱", action: onMoveToVault)
+        Button(action: onMoveToVault) {
+            Label(multiCount > 1 ? "将 \(multiCount) 项移入私密保险箱" : "移入私密保险箱", systemImage: "lock.shield")
+        }
         if isViewingPrivacyReview, let onMarkPrivacySafe {
-            Button(multiCount > 1 ? "标记 \(multiCount) 项为安全" : "标记为安全", action: onMarkPrivacySafe)
+            Button(action: onMarkPrivacySafe) {
+                Label(multiCount > 1 ? "标记 \(multiCount) 项为安全" : "标记为安全", systemImage: "checkmark.shield")
+            }
         }
-        Button("在访达中显示", action: onRevealInFinder)
         Divider()
-        Button(multiCount > 1 ? "导出所选 \(multiCount) 项..." : "导出...", action: onExport)
+        if let path = item.filePath, item.isOnline {
+            Button {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.writeObjects([URL(fileURLWithPath: path) as NSURL])
+            } label: {
+                Label("拷贝原文件", systemImage: "doc.on.doc")
+            }
+        }
+        Button(action: onRevealInFinder) {
+            Label("在访达中显示", systemImage: "folder")
+        }
+        Button(action: onExport) {
+            Label(multiCount > 1 ? "导出所选 \(multiCount) 项..." : "导出...", systemImage: "square.and.arrow.up")
+        }
     }
 }
 

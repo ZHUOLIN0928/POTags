@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreServices/CoreServices.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
 #include <string.h>
 #include <dispatch/dispatch.h>
 
@@ -68,4 +69,16 @@ bool potags_volume_id(const char *path, char *uuid) {
         return [url getResourceValue:&volume forKey:NSURLVolumeUUIDStringKey error:nil] &&
                [volume getCString:uuid maxLength:37 encoding:NSASCIIStringEncoding];
     }
+}
+
+bool potags_volume_fs_info(const char *path, char *fstype, size_t fstype_len, char *mnt_on, size_t mnt_on_len) {
+    struct statfs fs;
+    if (statfs(path, &fs) != 0) return false;
+    if (fstype && fstype_len > 0) {
+        strlcpy(fstype, fs.f_fstypename, fstype_len);
+    }
+    if (mnt_on && mnt_on_len > 0) {
+        strlcpy(mnt_on, fs.f_mntonname, mnt_on_len);
+    }
+    return true;
 }

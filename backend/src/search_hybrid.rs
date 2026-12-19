@@ -1,7 +1,7 @@
 use crate::{
     engine::asset_json_from_row,
     models::SearchFilters,
-    query_ops::{push_param, ASSET_COLS, ASSET_JOIN, LIBRARY_SCOPE},
+    query_ops::{attach_primary_abs_paths, push_param, ASSET_COLS, ASSET_JOIN, LIBRARY_SCOPE},
     search_direct::{build_filter_clauses, direct_metadata_and_people_hits, fuzzy_rank_ids},
     search_ranking::{
         adaptive_semantic_floor, classify_query_intent, match_meta_json, QueryIntent,
@@ -369,7 +369,7 @@ fn hydrate_assets_in_order(
             map.insert(id, item);
         }
     }
-    Ok(ranked
+    let mut items: Vec<Value> = ranked
         .iter()
         .filter_map(|(id, cand)| {
             let mut item = map.remove(id)?;
@@ -378,5 +378,7 @@ fn hydrate_assets_in_order(
             }
             Some(item)
         })
-        .collect())
+        .collect();
+    attach_primary_abs_paths(conn, &mut items)?;
+    Ok(items)
 }

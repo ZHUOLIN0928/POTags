@@ -12,6 +12,7 @@ struct DbTruthSnapshot {
     sem_failed: i64,
     hash_done: i64,
     thumb_done: i64,
+    thumb_failed: i64,
     core_done: i64,
     core_failed: i64,
 }
@@ -45,21 +46,22 @@ fn jobs_signature(jobs: &[Value]) -> String {
 }
 
 fn query_db_truth_snapshot(conn: &Connection, library_id: &str) -> DbTruthSnapshot {
-    let (online_total, hash_done, thumb_done): (i64, i64, i64) = conn
+    let (online_total, hash_done, thumb_done, thumb_failed): (i64, i64, i64, i64) = conn
         .query_row(
             "SELECT
                 COUNT(DISTINCT a.asset_id),
                 COUNT(DISTINCT CASE WHEN f.hash_state = 'verified' THEN a.asset_id END),
-                COUNT(DISTINCT CASE WHEN a.thumb_rel_path IS NOT NULL THEN a.asset_id END)
+                COUNT(DISTINCT CASE WHEN a.thumb_rel_path IS NOT NULL AND a.thumb_rel_path != '' THEN a.asset_id END),
+                COUNT(DISTINCT CASE WHEN a.thumb_rel_path = '' THEN a.asset_id END)
              FROM logical_assets a
              JOIN file_instances f ON f.asset_id = a.asset_id
              JOIN watch_roots r ON r.root_id = f.watch_root_id
              WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
                AND a.vault_state = 'none' AND a.is_deleted = 0",
             [library_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
-        .unwrap_or((0, 0, 0));
+        .unwrap_or((0, 0, 0, 0));
 
     if online_total == 0 {
         let has_online_roots: i64 = conn
@@ -76,6 +78,7 @@ fn query_db_truth_snapshot(conn: &Connection, library_id: &str) -> DbTruthSnapsh
             sem_failed: 0,
             hash_done: 0,
             thumb_done: 0,
+            thumb_failed: 0,
             core_done: 0,
             core_failed: 0,
         };
@@ -121,6 +124,7 @@ fn query_db_truth_snapshot(conn: &Connection, library_id: &str) -> DbTruthSnapsh
         sem_failed,
         hash_done,
         thumb_done,
+        thumb_failed,
         core_done,
         core_failed,
     }
@@ -173,16 +177,18 @@ pub(crate) fn reconcile_jobs_with_db_truth(
     };
 
     if snap.online_total == 0 {
-        if snap.has_online_roots == 0 {
-            for job in jobs.iter_mut() {
-                let kind = job["job_type"].as_str().unwrap_or("");
-                if matches!(kind, "semantic_embed" | "ocr_extract" | "ai_provenance" | "blake3_hash" | "thumbnail_gen")
-                    && job["status"].as_str() == Some("completed")
-                {
-                    if let Some(obj) = job.as_object_mut() {
+        for job in jobs.iter_mut() {
+            let kind = job["job_type"].as_str().unwrap_or("");
+            let is_tracked = matches!(kind, "semantic_embed" | "ocr_extract" | "ai_provenance" | "blake3_hash" | "thumbnail_gen");
+            let should_pause = snap.has_online_roots == 0
+                && matches!(job["status"].as_str().unwrap_or(""), "completed" | "running" | "queued");
+            if is_tracked {
+                if let Some(obj) = job.as_object_mut() {
+                    obj.insert("total_items".into(), json!(0));
+                    obj.insert("processed_items".into(), json!(0));
+                    obj.insert("failed_items".into(), json!(0));
+                    if should_pause {
                         obj.insert("status".into(), json!("paused"));
-                        obj.insert("total_items".into(), json!(0));
-                        obj.insert("processed_items".into(), json!(0));
                         obj.insert("current_item_label".into(), json!("暂无在线媒体目录"));
                     }
                 }
@@ -197,6 +203,7 @@ pub(crate) fn reconcile_jobs_with_db_truth(
         sem_failed,
         hash_done,
         thumb_done,
+        thumb_failed,
         core_done,
         core_failed,
         ..
@@ -216,7 +223,7 @@ pub(crate) fn reconcile_jobs_with_db_truth(
         let (done, failed) = match kind.as_str() {
             "semantic_embed" => (sem_done, sem_failed),
             "blake3_hash" => (hash_done, job["failed_items"].as_i64().unwrap_or(0)),
-            "thumbnail_gen" => (thumb_done, job["failed_items"].as_i64().unwrap_or(0)),
+            "thumbnail_gen" => (thumb_done, thumb_failed),
             "ocr_extract" | "ai_provenance" => (core_done, core_failed),
             _ => continue,
         };

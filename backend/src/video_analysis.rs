@@ -108,7 +108,13 @@ fn extract_video_phase1(path: &Path, unloaded_for_vision: &AtomicBool) -> Result
             }
         };
         let ocr_text = ocr_res
-            .map(|ls| ls.into_iter().map(|l| l.text).collect::<Vec<_>>().join(" "))
+            .map(|ls| {
+                ls.into_iter()
+                    .filter(|l| l.confidence >= 0.60)
+                    .map(|l| l.text)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
             .unwrap_or_default();
         if !ocr_text.is_empty() && !all_ocr.contains(&ocr_text) {
             all_ocr.push(ocr_text.clone());
@@ -363,6 +369,10 @@ impl Engine {
         let now = Database::now();
         let mut face_models = None;
         for (asset_id, data) in ok_ids.into_iter().zip(ok_analyzed) {
+            // 离锁分析期间资产可能被卸载或删除，落盘前校验防止 FK 787
+            if !crate::scheduler::asset_is_active(&tx, &asset_id)? {
+                continue;
+            }
             if !data.faces.is_empty() {
                 any_new_faces = true;
             }
@@ -370,6 +380,9 @@ impl Engine {
             processed += 1;
         }
         for asset_id in failed_ids {
+            if !crate::scheduler::asset_is_active(&tx, &asset_id)? {
+                continue;
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at)
                  VALUES(?1, ?2, ?3, 'failed', ?4)",
@@ -388,7 +401,7 @@ impl Engine {
             processed += 1;
         }
         if any_new_faces {
-            let _ = crate::faces::consolidate_fragmented_identities(&tx, library_id);
+            let _ = crate::faces::maybe_consolidate_fragmented_identities(&tx, library_id);
         }
         tx.commit()?;
         Ok(processed)

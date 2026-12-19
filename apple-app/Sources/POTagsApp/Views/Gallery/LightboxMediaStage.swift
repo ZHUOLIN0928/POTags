@@ -16,12 +16,16 @@ struct LightboxMediaStage: View {
     let livePlayer: AVPlayer?
     let isPlayingLivePhoto: Bool
     let isImmersive: Bool
+    let isSensitiveProtected: Bool
     let liveTextAnalysis: ImageAnalysis?
     @Binding var isLiveTextHighlighted: Bool
     let searchMatch: AssetSearchMatch?
     let isSearchHighlightVisible: Bool
     let onToggleSearchHighlight: () -> Void
     let zoomCommand: LightboxZoomCommand
+    let videoTimeline: VideoTimelinePresentation?
+    let videoSearchJumps: [VideoSearchMatchedSegment]
+    let videoPlaybackSync: VideoPlaybackSyncState
     let videoSeekCommand: VideoSeekCommand
     let takeVideoSeek: (VideoSeekCommand) -> VideoSeekCommand?
     let onZoomStateChange: (CGFloat, Bool) -> Void
@@ -34,14 +38,16 @@ struct LightboxMediaStage: View {
     @ViewState private var dragDelta: CGSize = .zero
     @ViewState private var stageSize: CGSize = CGSize(width: 1000, height: 700)
     @ViewState private var isLiveTextLocked: Bool = false
+    @ViewState private var lastReportedZoom: CGFloat = 1.0
+    @ViewState private var lastReportedPinching: Bool = false
 
     private var effectiveZoom: CGFloat {
         let raw = baseZoomScale * pinchFactor
         if isPinching {
             // Subtle rubber-banding at limits during active pinch
-            return max(0.92, min(5.4, raw))
+            return max(0.92, min(8.6, raw))
         }
-        return max(1.0, min(5.0, raw))
+        return max(1.0, min(8.0, raw))
     }
 
     private var isZoomedIn: Bool {
@@ -64,37 +70,54 @@ struct LightboxMediaStage: View {
                     assetId: asset.assetId,
                     posterImage: displayedImage,
                     isImmersive: isImmersive,
+                    isSensitiveProtected: isSensitiveProtected,
+                    timeline: videoTimeline,
+                    searchJumps: videoSearchJumps,
+                    playbackSync: videoPlaybackSync,
                     seekCommand: videoSeekCommand,
                     takeVideoSeek: takeVideoSeek,
                     onZoomStateChange: onZoomStateChange,
                     onTapCanvas: onSingleTap
                 )
             } else if let img = displayedImage {
+                let useImmersivePortal = isImmersive && asset.mediaKind != .video && !isPlayingLivePhoto && !isZoomedIn && !isLiveTextLocked
+                let showLiveTextLayer = !useImmersivePortal && liveTextAnalysis != nil && !isPlayingLivePhoto && !isPinching && !isZoomedIn
                 ZStack {
-                    if let analysis = liveTextAnalysis, !isPlayingLivePhoto {
-                        // 原生 VisionKit 实况文本承载层：100% 原生跨行拖选/翻译/拷贝，由外层右下角液态玻璃按钮控制高亮
-                        NativeVisionKitLiveTextView(
-                            cgImage: img,
-                            analysis: analysis,
-                            isTextHighlighted: $isLiveTextHighlighted,
-                            onLockPhotoChanged: { locked in
-                                isLiveTextLocked = locked
-                            }
-                        )
-                        .scaleEffect(effectiveZoom)
-                        .offset(effectiveOffset)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if useImmersivePortal {
+                        // Continuous C-infinity native Metal optical portal (still photos in immersive mode only)
+                        ImmersiveBorderlessPortalView(assetId: asset.assetId, cgImage: img)
+                            .blur(radius: isSensitiveProtected ? 34 : 0)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .transition(.opacity)
                     } else {
+                        // 常驻纯 GPU Image 承载层：双击 1× ↔ 2.5× 与双指捏合始终连续插值，绝不因切换视图身份导致跳变
                         Image(decorative: img, scale: 1.0)
                             .resizable()
                             .scaledToFit()
+                            .blur(radius: isSensitiveProtected ? 34 : 0)
                             .scaleEffect(effectiveZoom)
                             .offset(effectiveOffset)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        if let analysis = liveTextAnalysis {
+                            NativeVisionKitLiveTextView(
+                                cgImage: img,
+                                analysis: analysis,
+                                isTextHighlighted: $isLiveTextHighlighted,
+                                onLockPhotoChanged: { locked in
+                                    isLiveTextLocked = locked
+                                }
+                            )
+                            .blur(radius: isSensitiveProtected ? 34 : 0)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .opacity(showLiveTextLayer ? 1 : 0)
+                            .allowsHitTesting(showLiveTextLayer)
+                        }
                     }
 
                     // Apple Photos 风格搜索命中黄色高亮层（GeometryReader 自适应尺寸，绝不反向撑爆父容器）
-                    if isSearchHighlightVisible,
+                    if !useImmersivePortal,
+                       isSearchHighlightVisible,
                        let match = searchMatch,
                        (!match.matchedTextBlocks.isEmpty || !match.matchedFaces.isEmpty || !match.matchedObjects.isEmpty),
                        !isPlayingLivePhoto {
@@ -113,6 +136,7 @@ struct LightboxMediaStage: View {
                                 CGSize(width: max(1, img.width), height: max(1, img.height)),
                                 contentMode: .fit
                             )
+                            .blur(radius: isSensitiveProtected ? 34 : 0)
                             .scaleEffect(effectiveZoom)
                             .offset(effectiveOffset)
                             .allowsHitTesting(false)
@@ -155,7 +179,7 @@ struct LightboxMediaStage: View {
                 .clipped()
                 .contentShape(Rectangle())
                 .gesture(isLiveTextLocked ? nil : magnifyGesture)
-                .simultaneousGesture((isZoomedIn && liveTextAnalysis == nil && !isLiveTextLocked) ? panGesture : nil)
+                .simultaneousGesture((isZoomedIn && !isLiveTextLocked) ? panGesture : nil)
                 .onTapGesture(count: 2) {
                     if !isLiveTextLocked { toggleDoubleClickZoom() }
                 }
@@ -191,15 +215,22 @@ struct LightboxMediaStage: View {
         }
     }
 
+    private func reportZoomState(_ zoom: CGFloat, pinching: Bool, force: Bool = false) {
+        guard force || pinching != lastReportedPinching || abs(zoom - lastReportedZoom) >= 0.06 else { return }
+        lastReportedZoom = zoom
+        lastReportedPinching = pinching
+        onZoomStateChange(zoom, pinching)
+    }
+
     private var magnifyGesture: some Gesture {
         MagnifyGesture()
             .onChanged { value in
                 isPinching = true
                 pinchFactor = value.magnification
-                onZoomStateChange(effectiveZoom, true)
+                reportZoomState(effectiveZoom, pinching: true)
             }
             .onEnded { value in
-                let finalZoom = max(1.0, min(5.0, baseZoomScale * value.magnification))
+                let finalZoom = max(1.0, min(8.0, baseZoomScale * value.magnification))
                 withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
                     isPinching = false
                     if finalZoom < 1.12 {
@@ -212,7 +243,7 @@ struct LightboxMediaStage: View {
                     pinchFactor = 1.0
                     dragDelta = .zero
                 }
-                onZoomStateChange(finalZoom < 1.12 ? 1.0 : finalZoom, false)
+                reportZoomState(finalZoom < 1.12 ? 1.0 : finalZoom, pinching: false, force: true)
             }
     }
 
@@ -249,23 +280,37 @@ struct LightboxMediaStage: View {
 
     private func applyZoomCommand(_ action: LightboxZoomAction) {
         let target: CGFloat
+        let animate: Bool
         switch action {
         case .zoomIn:
-            target = min(5.0, baseZoomScale * 1.45)
+            target = min(8.0, baseZoomScale * 1.45)
+            animate = true
         case .zoomOut:
             let reduced = baseZoomScale / 1.45
             target = reduced < 1.12 ? 1.0 : reduced
+            animate = true
+        case .setScale(let requested):
+            target = requested < 1.06 ? 1.0 : max(1.0, min(8.0, requested))
+            animate = false
         case .reset:
             target = 1.0
+            animate = true
         }
-        withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+        let applyUpdate = {
             baseZoomScale = target
             pinchFactor = 1.0
             isPinching = false
             dragDelta = .zero
             baseOffset = target <= 1.01 ? .zero : clampedOffset(baseOffset, for: target)
         }
-        onZoomStateChange(target, false)
+        if animate {
+            withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                applyUpdate()
+            }
+        } else {
+            applyUpdate()
+        }
+        reportZoomState(target, pinching: false, force: true)
     }
 
     private func resetZoom() {
@@ -273,7 +318,7 @@ struct LightboxMediaStage: View {
     }
 
     private func toggleDoubleClickZoom() {
-        let target: CGFloat = isZoomedIn ? 1.0 : 2.25
+        let target: CGFloat = isZoomedIn ? 1.0 : 2.5
         withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
             baseZoomScale = target
             pinchFactor = 1.0
@@ -281,7 +326,7 @@ struct LightboxMediaStage: View {
             dragDelta = .zero
             baseOffset = .zero
         }
-        onZoomStateChange(target, false)
+        reportZoomState(target, pinching: false, force: true)
     }
 }
 

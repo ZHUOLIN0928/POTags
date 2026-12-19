@@ -24,9 +24,20 @@ extension BackgroundJob {
         return status.displayName
     }
 
+    var isHighFailureRate: Bool {
+        totalItems > 0 && Double(failedItems) / Double(totalItems) > 0.05
+    }
+
     var countLabel: String {
-        if failedItems > 0 { return "失败 \(failedItems) 项" }
-        if status == .failed { return "需重试" }
+        if status == .failed { return failedItems > 0 ? "失败 \(failedItems) 项" : "需重试" }
+        if (status == .running || status == .queued), totalItems > 0 {
+            return failedItems > 0
+                ? "\(processedItems) / \(totalItems) · \(failedItems) 跳过/失败"
+                : "\(processedItems) / \(totalItems)"
+        }
+        if failedItems > 0 {
+            return totalItems > 0 ? "\(processedItems) / \(totalItems) · \(failedItems) 跳过/失败" : "失败 \(failedItems) 项"
+        }
         if status == .paused { return "已暂停" }
         if status == .queued { return "排队中" }
         if totalItems == 0 { return isFinishedSuccessfully ? "已完成" : "准备中" }

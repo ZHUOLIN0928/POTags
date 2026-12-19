@@ -125,27 +125,25 @@ public struct PhotoMonthBucket: Identifiable, Equatable, Sendable {
 
     public static func build(assets: [AssetSummary], gridItems: [AssetGridItem]) -> [PhotoMonthBucket] {
         guard assets.count == gridItems.count, !gridItems.isEmpty else { return [] }
-        var buckets: [PhotoMonthBucket] = []
-        var currentKey: String?
-        var currentItems: [AssetGridItem] = []
+        var orderedKeys: [String] = []
+        var indexByKey: [String: Int] = [:]
+        var groupedItems: [[AssetGridItem]] = []
 
         let calendar = Calendar(identifier: .gregorian)
         for idx in gridItems.indices {
             let key = assets[idx].capturedAt.map { CatalogTime.monthKey($0, calendar: calendar) } ?? "unknown"
-            if key == currentKey {
-                currentItems.append(gridItems[idx])
+            if let existingIndex = indexByKey[key] {
+                groupedItems[existingIndex].append(gridItems[idx])
             } else {
-                if let prevKey = currentKey, !currentItems.isEmpty {
-                    buckets.append(PhotoMonthBucket(key: prevKey, title: formatMonthTitle(prevKey), items: currentItems))
-                }
-                currentKey = key
-                currentItems = [gridItems[idx]]
+                indexByKey[key] = orderedKeys.count
+                orderedKeys.append(key)
+                groupedItems.append([gridItems[idx]])
             }
         }
-        if let lastKey = currentKey, !currentItems.isEmpty {
-            buckets.append(PhotoMonthBucket(key: lastKey, title: formatMonthTitle(lastKey), items: currentItems))
+        return orderedKeys.indices.map { i in
+            let key = orderedKeys[i]
+            return PhotoMonthBucket(key: key, title: formatMonthTitle(key), items: groupedItems[i])
         }
-        return buckets
     }
 
     private static func formatMonthTitle(_ key: String) -> String {

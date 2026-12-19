@@ -317,9 +317,10 @@ public final class SelectionState {
     }
 }
 
-public enum LightboxZoomAction: Sendable {
+public enum LightboxZoomAction: Equatable, Sendable {
     case zoomIn
     case zoomOut
+    case setScale(CGFloat)
     case reset
 }
 

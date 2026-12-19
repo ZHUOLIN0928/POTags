@@ -183,48 +183,83 @@ impl Engine {
                 &tx, library_id, phase, &cursor, proc_now, tot_now,
             )?;
         }
+        if count > 0 {
+            let active_total: i64 = tx.query_row(
+                "SELECT COUNT(DISTINCT a.asset_id)
+                 FROM logical_assets a
+                 JOIN file_instances f ON f.asset_id = a.asset_id
+                 JOIN watch_roots r ON r.root_id = f.watch_root_id
+                 WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
+                   AND a.vault_state = 'none' AND a.is_deleted = 0",
+                [library_id],
+                |r| r.get(0),
+            )?;
+            for (kind, title) in [
+                ("blake3_hash", "BLAKE3 指纹校验"),
+                ("thumbnail_gen", "离线缩略图生成"),
+                ("ai_provenance", "AI 来源与 C2PA 识别"),
+                ("ocr_extract", "OCR 文字提取"),
+            ] {
+                Self::enqueue_or_merge_job(&tx, library_id, kind, title, active_total, &now)?;
+            }
+            #[cfg(target_os = "macos")]
+            if crate::siglip2::vision_available() {
+                Self::enqueue_or_merge_job(
+                    &tx,
+                    library_id,
+                    "semantic_embed",
+                    "SigLIP2 开放语义向量",
+                    active_total,
+                    &now,
+                )?;
+            }
+        }
         tx.commit()?;
-        for (kind, title) in [
-            ("blake3_hash", "BLAKE3 指纹校验"),
-            ("thumbnail_gen", "离线缩略图生成"),
-            ("ai_provenance", "AI 来源与 C2PA 识别"),
-            ("ocr_extract", "OCR 文字提取"),
-        ] {
-            self.enqueue_or_merge_job(&db, library_id, kind, title, count)?;
-        }
-        #[cfg(target_os = "macos")]
-        if crate::siglip2::vision_available() {
-            self.enqueue_or_merge_job(&db, library_id, "semantic_embed", "SigLIP2 开放语义向量", count)?;
-        }
         Ok(Some(count))
     }
 
     fn enqueue_or_merge_job(
-        &self,
-        db: &crate::db::Database,
+        tx: &rusqlite::Transaction<'_>,
         library_id: &str,
         kind: &str,
         title: &str,
-        delta: i64,
+        active_total: i64,
+        now: &str,
     ) -> Result<()> {
-        if delta <= 0 {
-            return Ok(());
-        }
-        let now = Database::now();
-        let updated = db.conn.execute(
-            "UPDATE background_jobs
-             SET total_items = total_items + ?1,
-                 status = CASE WHEN status IN ('completed', 'failed') THEN 'queued' ELSE status END,
-                 updated_at = ?2
-             WHERE job_id = (
-                 SELECT job_id FROM background_jobs
-                 WHERE library_id = ?3 AND job_type = ?4 AND status IN ('queued', 'running', 'paused', 'completed', 'failed')
-                 ORDER BY created_at LIMIT 1
-             )",
-            params![delta, now, library_id, kind],
-        )?;
-        if updated == 0 {
-            self.insert_job(db, library_id, kind, title, delta, 0, "queued")?;
+        let keep_id: Option<String> = tx
+            .query_row(
+                "SELECT job_id FROM background_jobs
+                 WHERE library_id = ?1 AND job_type = ?2
+                 ORDER BY created_at DESC, job_id DESC LIMIT 1",
+                params![library_id, kind],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(job_id) = keep_id {
+            tx.execute(
+                "DELETE FROM background_jobs
+                 WHERE library_id = ?1 AND job_type = ?2 AND job_id != ?3",
+                params![library_id, kind, job_id],
+            )?;
+            tx.execute(
+                "UPDATE background_jobs
+                 SET total_items = ?1,
+                     processed_items = MIN(processed_items, ?1),
+                     status = CASE WHEN status IN ('completed', 'failed') THEN 'queued' ELSE status END,
+                     updated_at = ?2
+                 WHERE job_id = ?3",
+                params![active_total.max(0), now, job_id],
+            )?;
+        } else {
+            let id = format!("job-{}", uuid());
+            tx.execute(
+                "INSERT INTO background_jobs(
+                    job_id, library_id, job_type, title, status, schedule_policy,
+                    total_items, processed_items, failed_items, current_item_label,
+                    created_at, updated_at
+                 ) VALUES(?1, ?2, ?3, ?4, 'queued', 'idle_only', ?5, 0, 0, ?4, ?6, ?6)",
+                params![id, library_id, kind, title, active_total.max(0), now],
+            )?;
         }
         Ok(())
     }

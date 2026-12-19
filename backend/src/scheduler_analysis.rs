@@ -143,7 +143,7 @@ impl Engine {
                AND f.hash_state = 'verified' AND a.media_kind != 'video'
                AND a.vault_state = 'none' AND a.is_deleted = 0
                AND {missing}
-             ORDER BY f.created_at LIMIT ?2"
+             ORDER BY COALESCE(a.captured_at, f.created_at) DESC, f.created_at ASC LIMIT ?2"
         );
         let pending = self.with_read_conn(|conn| {
             crate::scheduler::pending_asset_paths(conn, &sql, library_id, max)
@@ -383,15 +383,27 @@ impl Engine {
                 None
             };
             let vision_faces = p1.vision.as_ref().map(|v| v.faces.as_slice()).unwrap_or_default();
-            let yolo_has_person = objects.as_ref().is_some_and(|objs| objs.iter().any(|o| o.label == "person"));
+            let vision_clean = p1.vision.is_some() && !p1.vision_used_fallback;
+            let vision_has_face = vision_faces.iter().any(|f| f.confidence >= 0.45);
+            let yolo_has_person = objects
+                .as_ref()
+                .is_some_and(|objs| objs.iter().any(|o| o.label == "person" && o.confidence >= 0.35));
             let run_sface = work.need_faces
-                && (p1.vision.is_none() || p1.vision_used_fallback || yolo_has_person || vision_faces.iter().any(|f| f.confidence >= 0.35));
+                && if vision_clean {
+                    vision_has_face
+                } else {
+                    vision_has_face || yolo_has_person || objects.is_none()
+                };
             let mut sface_errored = false;
             let embeddings = if run_sface {
                 match p1.preview.as_ref() {
                     Some(img) => match crate::onnx_analysis::detect_faces_and_embed(&work.path, img) {
-                        Ok(v) if !v.is_empty() => Some(v),
-                        Ok(_) => None,
+                        Ok(mut v) => {
+                            if vision_clean && !vision_faces.is_empty() {
+                                v.retain(|f| crate::scheduler_writers::vision_faces_match(f, vision_faces));
+                            }
+                            (!v.is_empty()).then_some(v)
+                        }
                         Err(_) => {
                             sface_errored = true;
                             None
@@ -437,6 +449,10 @@ impl Engine {
             for (item, used_fallback) in computed {
                 let work = item.work;
                 let asset_id = work.asset_id;
+                // 离锁计算期间资产可能被移出目录/软删/移入隐私库，落库前二次核验防止 FK 787
+                if !crate::scheduler::asset_is_active(&tx, &asset_id)? {
+                    continue;
+                }
                 let vision_faces = item.vision.as_ref().map(|v| v.faces.as_slice()).unwrap_or_default();
 
                 ensure_fts_row(&tx, &asset_id)?;
@@ -506,7 +522,7 @@ impl Engine {
             }
             // 批次内有新人脸入库后，在同一写事务尾部批量凝聚碎片簇（3 SQL 批量加载，零 N+1）
             if any_new_faces {
-                let _ = crate::faces::consolidate_fragmented_identities(&tx, library_id);
+                let _ = crate::faces::maybe_consolidate_fragmented_identities(&tx, library_id);
             }
             tx.commit()?;
         }

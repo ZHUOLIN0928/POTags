@@ -16,6 +16,10 @@ public extension UnixSocketRPCBackend {
         try await callRaw(methodName: PackageDRPCMethodName.libraryRemoveRoot.rawValue, params: params)
     }
 
+    func libraryClearIndex(_ params: LibraryClearIndexParams) async throws -> LibraryClearIndexResult {
+        try await callRaw(methodName: "library.clear_index", params: params)
+    }
+
     func libraryRescanRoot(_ params: LibraryRescanRootParams) async throws -> LibraryRescanRootResult {
         try await callRaw(methodName: PackageDRPCMethodName.libraryRescanRoot.rawValue, params: params)
     }
@@ -186,5 +190,31 @@ public struct JobsPerformanceConfigParams: Codable, Sendable, Equatable {
         case enableSiglip2 = "enable_siglip2"
         case enableNsfw = "enable_nsfw"
         case modelsStatus = "models_status"
+    }
+}
+
+public struct LibraryClearIndexParams: Codable, Sendable, Equatable {
+    public let libraryId: String
+
+    enum CodingKeys: String, CodingKey {
+        case libraryId = "library_id"
+    }
+
+    public init(libraryId: String) {
+        self.libraryId = libraryId
+    }
+}
+
+public struct LibraryClearIndexResult: Codable, Sendable, Equatable {
+    public let libraryId: String
+    public let removedRoots: Int
+    public let removedAssets: Int
+    public let clearedJobs: Int
+
+    enum CodingKeys: String, CodingKey {
+        case libraryId = "library_id"
+        case removedRoots = "removed_roots"
+        case removedAssets = "removed_assets"
+        case clearedJobs = "cleared_jobs"
     }
 }

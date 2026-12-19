@@ -16,6 +16,7 @@ public struct LightboxDetailView: View {
     let fixedSlideWidth: CGFloat
     let isImmersiveOverlay: Bool
     let isSystemFullScreen: Bool
+    let onRequestClose: (() -> Void)?
 
     @ViewState var loadedAssetId: String = ""
     @ViewState var previewImage: CGImage?
@@ -48,7 +49,8 @@ public struct LightboxDetailView: View {
         leadingSafeInset: CGFloat = 0,
         fixedSlideWidth: CGFloat = 1000,
         isImmersiveOverlay: Bool = false,
-        isSystemFullScreen: Bool = false
+        isSystemFullScreen: Bool = false,
+        onRequestClose: (() -> Void)? = nil
     ) {
         self.store = store
         self.asset = asset
@@ -56,6 +58,7 @@ public struct LightboxDetailView: View {
         self.fixedSlideWidth = fixedSlideWidth
         self.isImmersiveOverlay = isImmersiveOverlay
         self.isSystemFullScreen = isSystemFullScreen
+        self.onRequestClose = onRequestClose
     }
 
     var currentIndex: Int {
@@ -75,7 +78,7 @@ public struct LightboxDetailView: View {
                 return img
             }
         }
-        if let path = store.localFilePathMap[asset.assetId] ?? store.allFilePathMap[asset.assetId] {
+        if let path = store.fastPreviewPath(for: asset.assetId) {
             return ThumbnailCache.shared.cachedMemoryImage(
                 for: path,
                 maxPixelSize: targetDetailPixels,
@@ -104,7 +107,7 @@ public struct LightboxDetailView: View {
         if item.assetId == asset.assetId {
             return resolvedDisplayedImage
         }
-        if let path = store.localFilePathMap[item.assetId] ?? store.allFilePathMap[item.assetId] {
+        if let path = store.fastPreviewPath(for: item.assetId) {
             let primarySize = item.mediaKind == .video ? 512 : targetDetailPixels
             return ThumbnailCache.shared.cachedMemoryImage(
                 for: path,
@@ -119,6 +122,12 @@ public struct LightboxDetailView: View {
         let slideStride = max(600, fixedSlideWidth) + 24
         let effectivePage = hasInitializedPageIndex ? animatedPageIndex : CGFloat(currentIndex)
         let activeDetail = store.selectionState.validDetail(for: asset.assetId)
+        let activeVideoTimeline = asset.mediaKind == .video
+            ? VideoTimelinePresentation.parse(from: activeDetail?.signals ?? asset.signals ?? [])
+            : nil
+        let activeVideoJumps: [VideoSearchMatchedSegment] = (asset.mediaKind == .video && !store.searchHighlightState.activeQuery.isEmpty)
+            ? asset.videoSearchJumps
+            : []
         let privacyGuard = PrivacyGuardPresentation.parse(asset: asset, detail: activeDetail)
         let isSensitiveAsset = PrivacyGuardPresentation.requiresSensitiveBlur(for: asset, detail: activeDetail)
         let isSensitiveProtected = store.isSensitiveContentProtected(for: asset, detail: activeDetail)
@@ -139,6 +148,7 @@ public struct LightboxDetailView: View {
                                 livePlayer: loadedAssetId == item.assetId ? livePlayer : nil,
                                 isPlayingLivePhoto: isPlayingLivePhoto,
                                 isImmersive: isImmersiveOverlay,
+                                isSensitiveProtected: isSensitiveProtected,
                                 liveTextAnalysis: liveTextAnalysis,
                                 isLiveTextHighlighted: $isLiveTextHighlighted,
                                 searchMatch: store.searchHighlightState.match(for: item.assetId),
@@ -149,6 +159,9 @@ public struct LightboxDetailView: View {
                                     }
                                 },
                                 zoomCommand: store.lightboxZoomCommand,
+                                videoTimeline: activeVideoTimeline,
+                                videoSearchJumps: activeVideoJumps,
+                                videoPlaybackSync: store.daemonBridge.videoPlaybackSync,
                                 videoSeekCommand: store.daemonBridge.videoSeekCommand,
                                 takeVideoSeek: { observed in
                                     guard store.lightboxAssetId == item.assetId else { return nil }
@@ -170,9 +183,11 @@ public struct LightboxDetailView: View {
                             )
                             .transition(.identity)
                         } else if let neighborImg = cachedImageForFilmstrip(asset: item) {
+                            let neighborProtected = store.isSensitiveContentProtected(for: item, detail: nil)
                             Image(decorative: neighborImg, scale: 1.0)
                                 .resizable()
                                 .scaledToFit()
+                                .blur(radius: neighborProtected ? 34 : 0)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .allowsHitTesting(false)
                                 .transition(.identity)
@@ -190,7 +205,6 @@ public struct LightboxDetailView: View {
                 }
             }
             .offset(x: reduceMotion ? (-CGFloat(currentIndex) * slideStride) : (-effectivePage * slideStride))
-            .blur(radius: isSensitiveProtected ? 34 : 0)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
 
@@ -235,7 +249,7 @@ public struct LightboxDetailView: View {
                             searchMatch: store.searchHighlightState.isOverlayVisible ? store.searchHighlightState.match(for: asset.assetId) : nil,
                             onClose: {
                                 stopAllPlayers()
-                                store.closeLightbox()
+                                if let onRequestClose { onRequestClose() } else { store.closeLightbox() }
                             },
                             onToggleImmersive: { store.toggleSystemFullscreenPreview() },
                             onResetZoom: { store.dispatchLightboxZoom(.reset) },
@@ -260,7 +274,7 @@ public struct LightboxDetailView: View {
                     LightboxHiddenShortcutBridge(
                         canGoPrev: currentIndex > 0,
                         canGoNext: currentIndex < store.assets.count - 1,
-                        onEscape: { handleEscapeAction() },
+                        onEscape: { handleCloseOrExitEscape() },
                         onPrev: { performSlideNavigation(delta: -1) },
                         onNext: { performSlideNavigation(delta: 1) },
                         onSpace: handleSpaceAction
@@ -277,18 +291,16 @@ public struct LightboxDetailView: View {
                 if currentZoomScale > 1.05 && !isActivelyZooming {
                     VStack {
                         Spacer()
-                        Button {
-                            store.dispatchLightboxZoom(.reset)
-                        } label: {
-                            Text(String(format: "%.1f× · 还原", currentZoomScale))
-                                .font(POTagsTheme.fontFootnoteMedium)
-                                .monospacedDigit()
-                                .padding(.horizontal, 14)
-                        }
-                        .buttonStyle(FloatingGlassControlButtonStyle(size: 34))
+                        LightboxZoomCapsule(
+                            zoomScale: currentZoomScale,
+                            onSetScale: { store.dispatchLightboxZoom(.setScale($0)) },
+                            onZoomOut: { store.dispatchLightboxZoom(.zoomOut) },
+                            onZoomIn: { store.dispatchLightboxZoom(.zoomIn) },
+                            onReset: { store.dispatchLightboxZoom(.reset) }
+                        )
                         .padding(.bottom, 22)
                     }
-                    .transition(.opacity)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
                 }
 
                 if showChrome && isHoveringCanvas {
@@ -346,7 +358,7 @@ public struct LightboxDetailView: View {
                 onSpace: { handleSpaceAction() },
                 onLeft: { performSlideNavigation(delta: -1) },
                 onRight: { performSlideNavigation(delta: 1) },
-                onEscape: { handleEscapeAction() }
+                onEscape: { handleCloseOrExitEscape() }
             )
             .allowsHitTesting(false)
         )
@@ -373,6 +385,15 @@ public struct LightboxDetailView: View {
         }
         .onDisappear {
             stopAllPlayers()
+        }
+    }
+
+    private func handleCloseOrExitEscape() {
+        if isSystemFullScreen || isImmersiveOverlay {
+            handleEscapeAction()
+        } else {
+            stopAllPlayers()
+            if let onRequestClose { onRequestClose() } else { store.closeLightbox() }
         }
     }
 }

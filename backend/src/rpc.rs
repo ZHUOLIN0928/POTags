@@ -103,6 +103,7 @@ pub fn dispatch(engine: &Engine, request: Request) -> Response {
         "library.list" => engine.library_list(),
         "library.list_roots" => engine.library_list_roots(request.params),
         "library.remove_root" => engine.library_remove_root(request.params),
+        "library.clear_index" => engine.library_clear_index(request.params),
         "library.rescan_root" => engine.library_rescan_root(request.params),
         "jobs.toggle_pause" => engine.jobs_toggle_pause(request.params),
         "jobs.retry" => engine.jobs_retry(request.params),

@@ -397,7 +397,8 @@ public extension AppStore {
         if let result = try? await activeClient.albumsList(AlbumsListParams(libraryId: activeLibraryId)) {
             if smartAlbums != result.smartAlbums { smartAlbums = result.smartAlbums }
         }
-        if dataSourceMode != .unixSocketRPC {
+        reconcileSidebarCountsForOnlineOnly()
+        if dataSourceMode != .unixSocketRPC && !shouldUseDaemonPeopleAuthority {
             let newPeople = await localBackend.listPeople()
             let newHidden = await localBackend.hiddenPeopleCount()
             if people != newPeople { people = newPeople }

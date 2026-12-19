@@ -124,16 +124,39 @@ private struct BackgroundTasksPopoverView: View {
                                         .font(POTagsTheme.fontSubheadlineMedium)
                                         .lineLimit(1)
                                     Spacer()
-                                    Text(job.countLabel)
+                                    if (job.status == .running || job.status == .queued), job.failedItems > 0, job.totalItems > 0 {
+                                        HStack(spacing: 4) {
+                                            Text("\(job.processedItems) / \(job.totalItems)")
+                                                .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
+                                            Text("· \(job.failedItems) 跳过/失败")
+                                                .foregroundStyle(job.isHighFailureRate ? Color.orange : POTagsTheme.secondaryText(for: colorScheme))
+                                        }
                                         .font(POTagsTheme.fontCaption)
                                         .monospacedDigit()
-                                        .foregroundStyle(job.needsAttention ? Color.red : POTagsTheme.secondaryText(for: colorScheme))
+                                    } else {
+                                        Text(job.countLabel)
+                                            .font(POTagsTheme.fontCaption)
+                                            .monospacedDigit()
+                                            .foregroundStyle(
+                                                job.status == .failed
+                                                    ? Color.red
+                                                    : (job.failedItems > 0 && job.isHighFailureRate
+                                                        ? Color.orange
+                                                        : POTagsTheme.secondaryText(for: colorScheme))
+                                            )
+                                    }
                                 }
                                 ProgressView(value: job.progress)
                                     .progressViewStyle(.linear)
                                     .accessibilityLabel("\(job.title)进度")
                                     .accessibilityValue(job.spokenProgress)
-                                    .tint(job.needsAttention ? Color.red : POTagsTheme.primaryText(for: colorScheme))
+                                    .tint(
+                                        job.status == .failed
+                                            ? Color.red
+                                            : (job.failedItems > 0 && job.isHighFailureRate
+                                                ? Color.orange
+                                                : POTagsTheme.primaryText(for: colorScheme))
+                                    )
                             }
                         }
 

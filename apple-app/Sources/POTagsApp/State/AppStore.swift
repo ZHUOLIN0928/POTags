@@ -41,6 +41,8 @@ public final class AppStore {
 
     public var launchPhase: AppLaunchPhase = .onboarding
     public var hasCompletedInitialSetup: Bool = false
+    public var isInitialScanning: Bool = false
+    @ObservationIgnored private var lastStreamScanRefreshAt: CFAbsoluteTime = 0
     public var scanProgress: Double = 0.0
     public var scanStageTitle: String = "准备扫描"
     public var scanFoundPhotos: Int = 0
@@ -79,6 +81,7 @@ public final class AppStore {
 
     public var assets: [AssetSummary] = []
     public var gridItems: [AssetGridItem] = []
+    public var offlineItemsInCurrentScope: [OfflineAssetRowItem] = []
     public var cachedMonthBuckets: [PhotoMonthBucket] = []
     public var cachedDuplicateBuckets: [DuplicateGroupBucket] = []
     public var totalLibraryAssetCount: Int = 0
@@ -245,18 +248,9 @@ public final class AppStore {
         dbDir: String,
         rootPaths: [String]
     ) async {
-        cancelBackgroundWorkers()
-        ThumbnailCache.shared.cancelAllPrefetches()
-
-        // Reset navigation & transient state cleanly
-        selection = .allPhotos
-        previousNonTaskDestination = .allPhotos
-        gridFilter.reset()
-        searchText = ""
-        lightboxAssetId = nil
-        selectionState.clear()
-        jobsState.ocrCheckedEmptyAssetIds.removeAll()
-        daemonBridge.resetForNewLibrary()
+        clearPreviousLibraryForRPC()
+        isLoadingAssets = true
+        defer { isLoadingAssets = false }
 
         let effectiveName = libraryName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "我的图库"
@@ -264,12 +258,29 @@ public final class AppStore {
 
         activeLibraryName = effectiveName
         activeLibraryDbDir = dbDir
-        dataSourceMode = .localFolder
 
         scanProgress = 0.0
-        scanStageTitle = "正在读取目录"
+        scanStageTitle = "正在连接本地引擎"
         scanFoundPhotos = 0
         scanFoundVideos = 0
+
+        // 默认单一事实源：优先启动并绑定 Rust potagsd（.unixSocketRPC），避免双写与重复全盘扫描
+        if await tryConnectAndBindDaemonForWorkspace(
+            libraryName: effectiveName,
+            dbDir: dbDir,
+            rootPaths: rootPaths
+        ) {
+            scanFoundPhotos = photoCount
+            scanFoundVideos = videoCount
+            scanProgress = 1.0
+            scanStageTitle = "完成"
+            isInitialScanning = false
+            return
+        }
+
+        // 回退路径：仅在 potagsd 不可用或启动失败时启用本地预览引擎
+        dataSourceMode = .localFolder
+        scanStageTitle = "正在读取目录"
 
         if rootPaths.isEmpty {
             _ = await localBackend.loadLocalDirectories(libraryName: effectiveName, dbDir: dbDir, rootPaths: [])
@@ -279,16 +290,31 @@ public final class AppStore {
             scanProgress = 1.0
             scanStageTitle = "准备就绪"
         } else {
-            withAnimation(POTagsTheme.springPage) {
-                launchPhase = .scanning
-            }
+            // 零等待建库：立刻进入图库主界面，边扫边看（最新拍摄优先流式呈现）
+            isInitialScanning = true
+            hasCompletedInitialSetup = true
             scanStageTitle = "正在扫描媒体文件"
+            lastStreamScanRefreshAt = 0
+            withAnimation(POTagsTheme.springPage) {
+                launchPhase = .workspace
+            }
             _ = await localBackend.loadLocalDirectories(
                 libraryName: effectiveName,
                 dbDir: dbDir,
                 rootPaths: rootPaths,
+                onBatchReady: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isInitialScanning else { return }
+                        let now = CFAbsoluteTimeGetCurrent()
+                        guard now - self.lastStreamScanRefreshAt >= 0.45 else { return }
+                        self.lastStreamScanRefreshAt = now
+                        let meta = await self.localBackend.currentLibraryMetadata()
+                        self.activeLibraryId = meta.id
+                        await self.refreshAll()
+                    }
+                },
                 onProgress: { [weak self] done, total, photos, videos in
-                    let ratio = min(0.92, Double(done) / Double(max(1, total)) * 0.92)
+                    let ratio = min(0.95, Double(done) / Double(max(1, total)) * 0.95)
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.scanProgress = max(self.scanProgress, ratio)
@@ -297,7 +323,10 @@ public final class AppStore {
                     }
                 }
             )
-            if Task.isCancelled { return }
+            if Task.isCancelled {
+                isInitialScanning = false
+                return
+            }
 
             let meta = await localBackend.currentLibraryMetadata()
             activeLibraryId = meta.id
@@ -306,21 +335,22 @@ public final class AppStore {
 
             scanStageTitle = "正在建立图库索引"
             await refreshAll()
-            if Task.isCancelled { return }
+            if Task.isCancelled {
+                isInitialScanning = false
+                return
+            }
 
             scanFoundPhotos = photoCount
             scanFoundVideos = videoCount
-            scanProgress = 0.96
+            scanProgress = 1.0
+            scanStageTitle = "完成"
+            isInitialScanning = false
 
             let warmTargets = gridItems.prefix(12).compactMap { item -> (String, MediaKind)? in
                 guard let path = item.filePath, item.mediaKind != .video else { return nil }
                 return (path, item.mediaKind)
             }
             ThumbnailCache.shared.prefetch(items: warmTargets, maxPixelSize: thumbnailBucketPixelSize)
-
-            scanProgress = 1.0
-            scanStageTitle = "完成"
-            try? await Task.sleep(for: .milliseconds(120))
         }
 
         if Task.isCancelled { return }
@@ -422,10 +452,20 @@ public final class AppStore {
                     searchHighlightState.isDeepSearching = false
                     searchHighlightState.semanticMatchedAssetIds.removeAll()
                     searchHighlightState.matchMetaByAssetId.removeAll()
-                    let fetched = try await fetchAllAssets(libraryId: activeLibraryId, albumId: albumFilterId)
-                    guard isCurrent() else { return }
-                    let filtered = applyGridFiltersAndScope(fetched, allowedAlbumIds: nil, trimmedQuery: "")
-                    await commitProjectedAssets(filtered, trimmedQuery: "", isCurrent: isCurrent, bumpGridNonce: true)
+                    if dataSourceMode == .unixSocketRPC {
+                        try await fetchAssetsProgressiveRPC(
+                            libraryId: activeLibraryId,
+                            albumId: albumFilterId,
+                            requestToken: request,
+                            source: source,
+                            isCurrent: isCurrent
+                        )
+                    } else {
+                        let fetched = try await fetchAllAssets(libraryId: activeLibraryId, albumId: albumFilterId)
+                        guard isCurrent() else { return }
+                        let filtered = applyGridFiltersAndScope(fetched, allowedAlbumIds: nil, trimmedQuery: "")
+                        await commitProjectedAssets(filtered, trimmedQuery: "", isCurrent: isCurrent, bumpGridNonce: true)
+                    }
                 }
             }
         } catch {

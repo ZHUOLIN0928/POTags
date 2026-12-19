@@ -369,6 +369,7 @@ public struct AssetSummary: Codable, Sendable, Identifiable, Hashable {
     public let cameraMake: String?
     public let cameraModel: String?
     public let thumbRelPath: String?
+    public var primaryAbsPath: String? = nil
     public var isFavorite: Bool
     public var rating: Int
     public var isOnline: Bool
@@ -398,6 +399,7 @@ public struct AssetSummary: Codable, Sendable, Identifiable, Hashable {
         case cameraMake = "camera_make"
         case cameraModel = "camera_model"
         case thumbRelPath = "thumb_rel_path"
+        case primaryAbsPath = "primary_abs_path"
         case isFavorite = "is_favorite"
         case rating
         case isOnline = "is_online"
@@ -426,6 +428,7 @@ public struct AssetSummary: Codable, Sendable, Identifiable, Hashable {
         cameraMake: String?,
         cameraModel: String?,
         thumbRelPath: String?,
+        primaryAbsPath: String? = nil,
         isFavorite: Bool,
         rating: Int,
         isOnline: Bool,
@@ -452,6 +455,7 @@ public struct AssetSummary: Codable, Sendable, Identifiable, Hashable {
         self.cameraMake = cameraMake
         self.cameraModel = cameraModel
         self.thumbRelPath = thumbRelPath
+        self.primaryAbsPath = primaryAbsPath
         self.isFavorite = isFavorite
         self.rating = rating
         self.isOnline = isOnline

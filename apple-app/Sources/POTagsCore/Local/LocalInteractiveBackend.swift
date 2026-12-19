@@ -34,33 +34,35 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
     }()
 
     private let startedAt = Date()
-    private let scanner = LocalMediaScanner()
+    let scanner = LocalMediaScanner()
 
-    private var activeLibraryId: String = "lib-0001-main"
+    var activeLibraryId: String = "lib-0001-main"
     private var activeLibraryName: String = "主记忆库"
-    private var activeLibraryDbDir: String = LocalAnalysisCacheStore.defaultDirectoryPath
+    var activeLibraryDbDir: String = LocalAnalysisCacheStore.defaultDirectoryPath
 
     var assetsById: [String: AssetSummary] = [:]
     var assetOrder: [String] = []
     var searchCorpusByAssetId: [String: String] = [:]
     var assetFileURLById: [String: String] = [:]
-    private var assetLiveVideoURLById: [String: String] = [:]
-    private var assetRootById: [String: String] = [:]
+    var assetLiveVideoURLById: [String: String] = [:]
+    var assetRootById: [String: String] = [:]
     var people: [PersonCluster] = []
 
-    private var watchRoots: [WatchRootInfo] = []
-    private var attachedLibraries: [AttachedLibraryInfo] = []
+    var watchRoots: [WatchRootInfo] = []
+    var removedRootIds: Set<String> = []
+    var activeMountTasks: [String: Task<Void, Never>] = [:]
+    var attachedLibraries: [AttachedLibraryInfo] = []
     var userAlbums: [AlbumSummary] = []
-    private var albumMembers: [String: Set<String>] = [:]
+    var albumMembers: [String: Set<String>] = [:]
 
     private var globalPolicy: JobPolicy = .idleOnly
     var jobs: [BackgroundJob] = []
     private var resourceBudget = ResourceBudget(memoryFootprintMb: 118, externalCacheUsedMb: 42, onAcPower: true)
-    private var taskLogs: [TaskLogEntry] = []
+    var taskLogs: [TaskLogEntry] = []
 
     private var sequenceCounter: Int = 100
-    private var pendingHashCursor: Int = 0
-    private var personNameOverrides: [String: String] = [:]
+    var pendingHashCursor: Int = 0
+    var personNameOverrides: [String: String] = [:]
     var hiddenPersonIds: Set<String> = []
     var favoritePersonIds: Set<String> = []
     var vaultedAssetIds: Set<String> = []
@@ -190,6 +192,7 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
         libraryName: String,
         dbDir: String,
         rootPaths: [String],
+        onBatchReady: (@Sendable () -> Void)? = nil,
         onProgress: (@Sendable (Int, Int, Int, Int) -> Void)? = nil
     ) async -> LibraryCreateResult {
         activeLibraryId = "lib-local-\(nextSeq())"
@@ -230,19 +233,27 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
             guard seen.insert(url.path).inserted else { continue }
             let rootId = "root-\(nextSeq())"
             let scanned = await scanner.scanDirectoryReadOnly(
-                rootURL: url, rootId: rootId, libraryId: loading, indexDirectory: dbDir, onProgress: onProgress
+                rootURL: url,
+                rootId: rootId,
+                libraryId: loading,
+                indexDirectory: dbDir,
+                onBatch: makeStreamingBatchHandler(rootId: rootId, expectedLibraryId: loading, onBatchReady: onBatchReady),
+                onProgress: onProgress
             )
             guard loading == activeLibraryId, !Task.isCancelled else {
                 return LibraryCreateResult(libraryId: loading, watchRootIds: [], initialScanJobId: "job-quick-scan")
             }
             rootIds.append(rootId)
             let added = registerScanned(scanned, rootId: rootId)
-            assetOrder.append(contentsOf: added)
+            if !added.isEmpty {
+                assetOrder.append(contentsOf: added)
+            }
+            let rootAssetCount = assetRootById.values.filter { $0 == rootId }.count
             watchRoots.append(WatchRootInfo(
                 rootId: rootId, originLibraryId: loading, displayName: url.lastPathComponent, absPath: url.path,
-                isOnline: FileManager.default.fileExists(atPath: url.path), assetCount: added.count, autoIngestNew: true
+                isOnline: FileManager.default.fileExists(atPath: url.path), assetCount: rootAssetCount, autoIngestNew: true
             ))
-            appendLog("只读索引：\(url.lastPathComponent) 共 \(added.count) 项媒体资产", jobId: "job-scan")
+            appendLog("只读索引：\(url.lastPathComponent) 共 \(rootAssetCount) 项媒体资产", jobId: "job-scan")
         }
         rebuildPeopleClusters()
 
@@ -300,7 +311,7 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
         )
     }
 
-    private func registerScanned(_ scanned: [LocalMediaScanner.ScannedAsset], rootId: String) -> [String] {
+    func registerScanned(_ scanned: [LocalMediaScanner.ScannedAsset], rootId: String) -> [String] {
         var inserted: [String] = []
         inserted.reserveCapacity(scanned.count)
         let registeredPaths = Set(assetFileURLById.values)
@@ -1106,7 +1117,7 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
         asset.signals = sigs
     }
 
-    private func rebuildPeopleClusters() {
+    func rebuildPeopleClusters() {
         var bucket: [String: [String]] = [:]
         var peopleCountByAsset: [String: Int] = [:]
         for id in assetOrder {
@@ -1224,6 +1235,7 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
         for aid in albumMembers.keys {
             albumMembers[aid]?.subtract(removedIds)
         }
+        finalizeWatchRootRemoval(rootId: rootId, removedIds: removedIds)
         syncUserAlbumCounts()
         rebuildPeopleClusters()
         if let name {
@@ -1302,7 +1314,7 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
 
         for idx in jobs.indices {
             var job = jobs[idx]
-            if job.status == .completed || job.status == .paused || job.status == .failed {
+            if job.status == .completed || job.status == .paused || job.status == .failed || job.totalItems <= 0 {
                 continue
             }
             if hasRealLocalFiles && (
@@ -1402,17 +1414,19 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
     func syncUserAlbumCounts() {
         for idx in userAlbums.indices {
             let aid = userAlbums[idx].albumId
-            let visibleCount = (albumMembers[aid] ?? []).filter { !vaultedAssetIds.contains($0) }.count
+            let visibleCount = (albumMembers[aid] ?? []).filter { memberId in
+                !vaultedAssetIds.contains(memberId) && assetsById[memberId]?.isOnline == true
+            }.count
             userAlbums[idx].assetCount = visibleCount
         }
     }
 
-    private func nextSeq() -> Int {
+    func nextSeq() -> Int {
         sequenceCounter += 1
         return sequenceCounter
     }
 
-    private func isoNow() -> String {
+    func isoNow() -> String {
         cachedISOFormatter.string(from: Date())
     }
 

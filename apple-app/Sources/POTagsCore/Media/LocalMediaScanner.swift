@@ -30,6 +30,7 @@ public struct LocalMediaScanner: Sendable {
         libraryId: String,
         maxItems: Int = 200_000,
         indexDirectory: String? = nil,
+        onBatch: (@Sendable ([ScannedAsset]) -> Void)? = nil,
         onProgress: (@Sendable (Int, Int, Int, Int) -> Void)? = nil
     ) async -> [ScannedAsset] {
         await Task.detached(priority: .userInitiated) {
@@ -41,7 +42,7 @@ public struct LocalMediaScanner: Sendable {
                 onProgress?(cached.count, max(1, cached.count), cached.count - videos, videos)
                 return cached
             }
-            return Self.scanSync(rootURL: root, rootId: rootId, libraryId: libraryId, maxItems: maxItems, onProgress: onProgress)
+            return Self.scanSync(rootURL: root, rootId: rootId, libraryId: libraryId, maxItems: maxItems, onBatch: onBatch, onProgress: onProgress)
         }.value
     }
 
@@ -50,6 +51,7 @@ public struct LocalMediaScanner: Sendable {
         rootId: String,
         libraryId: String,
         maxItems: Int,
+        onBatch: (@Sendable ([ScannedAsset]) -> Void)? = nil,
         onProgress: (@Sendable (Int, Int, Int, Int) -> Void)?
     ) -> [ScannedAsset] {
         let fm = FileManager.default
@@ -89,6 +91,7 @@ public struct LocalMediaScanner: Sendable {
 
         var seen = Set<String>()
         for case let url as URL in enumerator {
+            if Task.isCancelled { return [] }
             var st = stat()
             guard lstat(url.path, &st) == 0, st.st_mode & mode_t(S_IFMT) != mode_t(S_IFLNK) else {
                 enumerator.skipDescendants()
@@ -145,27 +148,47 @@ public struct LocalMediaScanner: Sendable {
         var photoCount = 0
         var videoCount = 0
         var lastReportTime = CFAbsoluteTimeGetCurrent()
+        var pendingBatch: [ScannedAsset] = []
+        pendingBatch.reserveCapacity(48)
+        let flushBatch: (Bool) -> Void = { force in
+            guard let onBatch, !pendingBatch.isEmpty else { return }
+            if force || pendingBatch.count >= 48 {
+                onBatch(pendingBatch)
+                pendingBatch.removeAll(keepingCapacity: true)
+            }
+        }
         let reportProgress: (Bool) -> Void = { force in
             let now = CFAbsoluteTimeGetCurrent()
-            if force || processedWork == totalWork || (now - lastReportTime >= 3.0) {
+            if force || processedWork == totalWork || (now - lastReportTime >= 0.35) {
                 lastReportTime = now
                 onProgress?(processedWork, max(totalWork, 1), photoCount, videoCount)
+                flushBatch(force)
             }
         }
         reportProgress(true)
 
-        for pvt in pvtBundles {
+        let sortedPvtBundles = pvtBundles.sorted { ($0.modDate ?? .distantPast) > ($1.modDate ?? .distantPast) }
+        for pvt in sortedPvtBundles {
+            if Task.isCancelled { return [] }
             if results.count >= maxItems { break }
             if let asset = buildPVTAsset(pvtURL: pvt.url, relPath: pvt.relPath, rootId: rootId, libraryId: libraryId, importedAt: nowString, modDate: pvt.modDate, isoFormatter: isoFormatter) {
                 results.append(asset)
+                pendingBatch.append(asset)
                 photoCount += 1
             }
             processedWork += 1
             reportProgress(false)
         }
 
-        let sortedKeys = groupedByStem.keys.sorted()
+        // 优先按最新修改/拍摄时间倒序扫盘，让最新照片秒出首屏
+        let sortedKeys = groupedByStem.keys.sorted { lhs, rhs in
+            let lDate = groupedByStem[lhs]?.compactMap(\.modDate).max() ?? .distantPast
+            let rDate = groupedByStem[rhs]?.compactMap(\.modDate).max() ?? .distantPast
+            if lDate != rDate { return lDate > rDate }
+            return lhs < rhs
+        }
         for key in sortedKeys {
+            if Task.isCancelled { return [] }
             if results.count >= maxItems { break }
             guard let group = groupedByStem[key], !group.isEmpty else { continue }
             defer {
@@ -253,23 +276,26 @@ public struct LocalMediaScanner: Sendable {
                     files: instances,
                     signals: meta.signals
                 )
-                results.append(ScannedAsset(summary: summary, primaryAbsPath: primaryPhoto.url.path, liveVideoAbsPath: isLivePhoto ? videos.first?.url.path : nil, rootId: rootId))
+                let built = ScannedAsset(summary: summary, primaryAbsPath: primaryPhoto.url.path, liveVideoAbsPath: isLivePhoto ? videos.first?.url.path : nil, rootId: rootId)
+                results.append(built)
+                pendingBatch.append(built)
                 photoCount += 1
                 if !isLivePhoto {
                     for vid in videos {
                         if results.count >= maxItems { break }
-                        results.append(buildVideoAsset(url: vid.url, relPath: vid.relPath, ext: vid.ext, size: vid.size, modDate: vid.modDate, rootId: rootId, libraryId: libraryId, importedAt: nowString, isoFormatter: isoFormatter))
-                        videoCount += 1
+                        let v = buildVideoAsset(url: vid.url, relPath: vid.relPath, ext: vid.ext, size: vid.size, modDate: vid.modDate, rootId: rootId, libraryId: libraryId, importedAt: nowString, isoFormatter: isoFormatter)
+                        results.append(v); pendingBatch.append(v); videoCount += 1
                     }
                 }
             } else {
                 for vid in videos {
                     if results.count >= maxItems { break }
-                    results.append(buildVideoAsset(url: vid.url, relPath: vid.relPath, ext: vid.ext, size: vid.size, modDate: vid.modDate, rootId: rootId, libraryId: libraryId, importedAt: nowString, isoFormatter: isoFormatter))
-                    videoCount += 1
+                    let v = buildVideoAsset(url: vid.url, relPath: vid.relPath, ext: vid.ext, size: vid.size, modDate: vid.modDate, rootId: rootId, libraryId: libraryId, importedAt: nowString, isoFormatter: isoFormatter)
+                    results.append(v); pendingBatch.append(v); videoCount += 1
                 }
             }
         }
+        flushBatch(true)
 
         // Sort newest captured first
         results.sort { lhs, rhs in

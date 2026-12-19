@@ -126,11 +126,17 @@ extension AppStore {
                 allowedAlbumIds: capturedAllowed,
                 trimmedQuery: trimmedQuery
             )
-            // 深度检索可补回同一视频的时间点，即使顺序完全没有变。
-            if filteredFinal.elementsEqual(self.assets, by: { new, old in
+            // 深度检索可补回同一视频的时间点或新的脱机条目，即使可见顺序完全没有变。
+            let partitionedFinal = OfflineAssetPartitioner.partition(
+                filteredFinal,
+                isolateOffline: self.shouldIsolateOfflineInCurrentView
+            )
+            let visibleUnchanged = partitionedFinal.online.elementsEqual(self.assets, by: { new, old in
                 new.assetId == old.assetId && new.matchedSegments == old.matchedSegments
                     && new.matchedSegment == old.matchedSegment
-            }) {
+            })
+            let offlineUnchanged = partitionedFinal.offline.elementsEqual(self.offlineItemsInCurrentScope, by: { $0.assetId == $1.assetId })
+            if visibleUnchanged && offlineUnchanged {
                 return
             }
             await self.commitProjectedAssets(
@@ -312,56 +318,218 @@ extension AppStore {
         _ fetched: [AssetSummary],
         trimmedQuery: String,
         isCurrent: @escaping @MainActor () -> Bool,
-        bumpGridNonce: Bool
+        bumpGridNonce: Bool,
+        reportedTotalCount: Int? = nil
     ) async {
+        AppStore.ensureMonthGroupingObserver(for: self)
+
+        let isRPC = dataSourceMode == .unixSocketRPC
+        let isolateOffline = shouldIsolateOfflineInCurrentView
+        let previewDirectory = isRPC ? activeLibraryDbDir : nil
+        let wantsMonthBuckets = preferences.groupByMonth
+        let wantsDuplicateBuckets = selection == .album("smart-duplicates")
+        let needsSelectionPrune = !selectionState.selectedAssetIds.isEmpty || selectionState.primarySelectedAssetId != nil
+
+        let visible: [AssetSummary]
+        let offlineRows: [OfflineAssetRowItem]
         let resolvedPaths: [String: String]
-        if dataSourceMode != .unixSocketRPC {
-            resolvedPaths = await localBackend.resolveOnlineFilePaths(for: fetched.map(\.assetId))
+        let newDaemonPaths: [(assetId: String, raw: String, std: String)]
+        let indexMap: [String: Int]
+        let pCount: Int
+        let vCount: Int
+        let projected: [AssetGridItem]
+        let monthBuckets: [PhotoMonthBucket]
+        let duplicateBuckets: [DuplicateGroupBucket]
+        let validIds: Set<String>?
+
+        if fetched.count > 500 {
+            let capturedWatchRoots = watchRoots
+            let capturedDaemonRoots = daemonBridge.daemonRoots
+            let cachedDaemonPaths = isRPC ? daemonBridge.daemonAbsPathByAssetId : [:]
+
+            let partitionOutput = await Task.detached(priority: .userInitiated) { () -> (
+                visible: [AssetSummary],
+                offlineRows: [OfflineAssetRowItem],
+                resolvedPaths: [String: String],
+                newDaemonPaths: [(assetId: String, raw: String, std: String)]
+            ) in
+                let part = OfflineAssetPartitioner.partition(fetched, isolateOffline: isolateOffline)
+                let rows = part.offline.isEmpty ? [] : part.offline.map { asset in
+                    OfflineAssetPartitioner.makeRowItem(
+                        from: asset,
+                        watchRoots: capturedWatchRoots,
+                        daemonRoots: capturedDaemonRoots,
+                        previewDirectory: previewDirectory
+                    )
+                }
+                var paths: [String: String] = [:]
+                var deltas: [(assetId: String, raw: String, std: String)] = []
+                if isRPC {
+                    paths.reserveCapacity(part.online.count)
+                    for item in part.online where item.isOnline {
+                        if let raw = item.primaryAbsPath, !raw.isEmpty {
+                            let std = POTagsDaemonPaths.standardizeFile(raw)
+                            paths[item.assetId] = std
+                            if cachedDaemonPaths[item.assetId] != std {
+                                deltas.append((item.assetId, raw, std))
+                            }
+                        } else if let cached = cachedDaemonPaths[item.assetId] {
+                            paths[item.assetId] = cached
+                        }
+                    }
+                }
+                return (part.online, rows, paths, deltas)
+            }.value
+            guard isCurrent() else { return }
+
+            visible = partitionOutput.visible
+            offlineRows = partitionOutput.offlineRows
+            if isRPC {
+                resolvedPaths = partitionOutput.resolvedPaths
+                newDaemonPaths = partitionOutput.newDaemonPaths
+            } else {
+                resolvedPaths = await localBackend.resolveOnlineFilePaths(for: visible.map(\.assetId))
+                newDaemonPaths = []
+                guard isCurrent() else { return }
+            }
+
+            let projection = await Task.detached(priority: .userInitiated) { () -> (
+                indexMap: [String: Int],
+                pCount: Int,
+                vCount: Int,
+                projected: [AssetGridItem],
+                monthBuckets: [PhotoMonthBucket],
+                duplicateBuckets: [DuplicateGroupBucket],
+                validIds: Set<String>?
+            ) in
+                var map: [String: Int] = [:]
+                map.reserveCapacity(visible.count)
+                var photos = 0
+                var videos = 0
+                var items: [AssetGridItem] = []
+                items.reserveCapacity(visible.count)
+                var idSet: Set<String>? = needsSelectionPrune ? Set<String>(minimumCapacity: visible.count) : nil
+                for (idx, item) in visible.enumerated() {
+                    map[item.assetId] = idx
+                    idSet?.insert(item.assetId)
+                    if item.mediaKind == .video { videos += 1 } else { photos += 1 }
+                    items.append(AssetGridItem(asset: item, filePath: resolvedPaths[item.assetId], previewDirectory: previewDirectory))
+                }
+                let months = wantsMonthBuckets ? PhotoMonthBucket.build(assets: visible, gridItems: items) : []
+                let dupes = wantsDuplicateBuckets ? DuplicateGroupBucket.build(from: visible, gridItems: items) : []
+                return (map, photos, videos, items, months, dupes, idSet)
+            }.value
+            guard isCurrent() else { return }
+
+            indexMap = projection.indexMap
+            pCount = projection.pCount
+            vCount = projection.vCount
+            projected = projection.projected
+            monthBuckets = projection.monthBuckets
+            duplicateBuckets = projection.duplicateBuckets
+            validIds = projection.validIds
         } else {
-            resolvedPaths = [:]
+            let partitioned = partitionAssetsForCurrentScope(fetched)
+            visible = partitioned.visible
+            offlineRows = partitioned.offlineRows
+            if !isRPC {
+                resolvedPaths = await localBackend.resolveOnlineFilePaths(for: visible.map(\.assetId))
+                newDaemonPaths = []
+            } else {
+                recordPrimaryAbsPaths(from: visible)
+                var paths: [String: String] = [:]
+                paths.reserveCapacity(visible.count)
+                for item in visible where item.isOnline {
+                    if let raw = item.primaryAbsPath, !raw.isEmpty {
+                        paths[item.assetId] = POTagsDaemonPaths.standardizeFile(raw)
+                    } else if let cached = daemonBridge.daemonAbsPathByAssetId[item.assetId] {
+                        paths[item.assetId] = cached
+                    }
+                }
+                resolvedPaths = paths
+                newDaemonPaths = []
+            }
+            guard isCurrent() else { return }
+
+            var map: [String: Int] = [:]
+            map.reserveCapacity(visible.count)
+            var photos = 0
+            var videos = 0
+            var items: [AssetGridItem] = []
+            items.reserveCapacity(visible.count)
+            var idSet: Set<String>? = needsSelectionPrune ? Set<String>(minimumCapacity: visible.count) : nil
+            for (idx, item) in visible.enumerated() {
+                map[item.assetId] = idx
+                idSet?.insert(item.assetId)
+                if item.mediaKind == .video { videos += 1 } else { photos += 1 }
+                items.append(AssetGridItem(asset: item, filePath: resolvedPaths[item.assetId], previewDirectory: previewDirectory))
+            }
+            indexMap = map
+            pCount = photos
+            vCount = videos
+            projected = items
+            monthBuckets = wantsMonthBuckets ? PhotoMonthBucket.build(assets: visible, gridItems: items) : []
+            duplicateBuckets = wantsDuplicateBuckets ? DuplicateGroupBucket.build(from: visible, gridItems: items) : []
+            validIds = idSet
         }
-        guard isCurrent() else { return }
 
-        var indexMap: [String: Int] = [:]
-        indexMap.reserveCapacity(fetched.count)
-        var pCount = 0
-        var vCount = 0
-        var projected: [AssetGridItem] = []
-        projected.reserveCapacity(fetched.count)
-
-        let previewDirectory = dataSourceMode == .unixSocketRPC ? activeLibraryDbDir : nil
-        for (idx, item) in fetched.enumerated() {
-            indexMap[item.assetId] = idx
-            if item.mediaKind == .video { vCount += 1 } else { pCount += 1 }
-            projected.append(AssetGridItem(asset: item, filePath: resolvedPaths[item.assetId], previewDirectory: previewDirectory))
+        if !newDaemonPaths.isEmpty {
+            for entry in newDaemonPaths {
+                daemonBridge.daemonAbsPathByAssetId[entry.assetId] = entry.std
+                daemonBridge.daemonAssetIdByAbsPath[entry.std] = entry.assetId
+                assetIdByStandardizedPath[entry.std] = entry.assetId
+                if entry.raw != entry.std {
+                    assetIdByStandardizedPath[entry.raw] = entry.assetId
+                }
+            }
         }
 
         localFilePathMap = resolvedPaths
         assetIndexById = indexMap
-        assets = fetched
+        assets = visible
         gridItems = projected
-        rebuildCachedGridBuckets(assets: fetched, gridItems: projected)
+        offlineItemsInCurrentScope = offlineRows
+
+        if wantsMonthBuckets {
+            cachedMonthBuckets = monthBuckets
+        } else if !cachedMonthBuckets.isEmpty {
+            cachedMonthBuckets = []
+        }
+        if wantsDuplicateBuckets {
+            cachedDuplicateBuckets = duplicateBuckets
+        } else if !cachedDuplicateBuckets.isEmpty {
+            cachedDuplicateBuckets = []
+        }
+
         if bumpGridNonce {
             gridRefreshNonce &+= 1
             if !trimmedQuery.isEmpty || gridFilter.isActive {
                 filterFadeNonce &+= 1
             }
         }
-        totalAssetCount = fetched.count
+        totalAssetCount = visible.count
         if selection == .allPhotos && trimmedQuery.isEmpty && !gridFilter.isActive {
-            totalLibraryAssetCount = fetched.count
-            if dataSourceMode == .unixSocketRPC {
-                applyAllAssetsSnapshot((assets: fetched, paths: [:], albumMembers: [:]))
+            let newTotal = max(visible.count, reportedTotalCount ?? 0)
+            if totalLibraryAssetCount != newTotal {
+                totalLibraryAssetCount = newTotal
+            }
+            if isRPC,
+               fetched.count != cachedAllAssets.count || fetched.first?.assetId != cachedAllAssets.first?.assetId {
+                applyAllAssetsSnapshot((assets: fetched, paths: resolvedPaths, albumMembers: [:]))
             }
         }
         photoCount = pCount
         videoCount = vCount
         mediaCountSubtitle = Self.formatMediaSubtitle(photos: pCount, videos: vCount)
         lastPrefetchRange = 0..<0
-        rebuildSearchHighlights(query: trimmedQuery, assets: fetched)
+        rebuildSearchHighlights(query: trimmedQuery, assets: visible)
         if let lbId = lightboxAssetId, indexMap[lbId] == nil { lightboxAssetId = nil }
 
-        selectionState.prune(validIds: Set(indexMap.keys))
+        if let validIds {
+            selectionState.prune(validIds: validIds)
+        } else if !selectionState.selectedAssetIds.isEmpty || selectionState.primarySelectedAssetId != nil {
+            selectionState.prune(validIds: Set(indexMap.keys))
+        }
         if showInspector {
             triggerSelectedAssetDetailRefresh()
         }

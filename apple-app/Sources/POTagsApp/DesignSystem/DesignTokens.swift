@@ -46,7 +46,9 @@ public enum POTagsTheme {
     public static let fontSubheadlineSemibold = Font.system(size: 13.5, weight: .semibold)
     public static let fontBody = Font.system(size: 14, weight: .regular)
     public static let fontBodyMedium = Font.system(size: 14, weight: .medium)
-    public static let fontSidebarHeader = Font.system(size: 14.5, weight: .semibold)
+    public static let fontSidebarItem = Font.system(size: 14.5, weight: .medium)
+    public static let fontSidebarCount = Font.system(size: 13, weight: .medium)
+    public static let fontSidebarHeader = Font.system(size: 15, weight: .semibold)
     public static let fontBodyStrong = Font.system(size: 15, weight: .semibold)
     public static let fontTitle3 = Font.system(size: 19, weight: .semibold)
     public static let fontTitle2 = Font.system(size: 24, weight: .semibold)
@@ -76,6 +78,7 @@ public enum POTagsTheme {
     public static let springPage = Animation.spring(duration: 0.36, bounce: 0.0)
     public static let springHover = Animation.spring(duration: 0.18, bounce: 0.0)
     public static let springQuickFade = Animation.easeOut(duration: 0.16)
+    public static let gridZoomCurve = Animation.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.28)
 
     public static func motion(_ animation: Animation, reduceMotion: Bool) -> Animation {
         reduceMotion ? .easeInOut(duration: 0.14) : animation
@@ -132,19 +135,10 @@ private struct NativeLiquidGlassCapsuleModifier: ViewModifier {
 }
 
 private struct NativeLiquidGlassPanelModifier: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
     let cornerRadius: CGFloat
 
     func body(content: Content) -> some View {
         content
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(
-                        colorScheme == .dark
-                            ? Color(hex: 0x161618).opacity(0.76)
-                            : Color.white.opacity(0.80)
-                    )
-            )
             .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
     }
 }
@@ -159,6 +153,30 @@ private struct QuietSurfaceCardModifier: ViewModifier {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(POTagsTheme.surface(for: colorScheme))
             )
+    }
+}
+
+private struct PotagsFieldChromeModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    let isFocused: Bool
+    let cornerRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(POTagsTheme.canvas(for: colorScheme))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        isFocused
+                            ? Color.accentColor.opacity(0.82)
+                            : Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.14),
+                        lineWidth: isFocused ? 1.5 : 1.0
+                    )
+            )
+            .animation(POTagsTheme.springHover, value: isFocused)
     }
 }
 
@@ -197,14 +215,8 @@ public extension View {
         modifier(QuietSurfaceCardModifier(cornerRadius: cornerRadius))
     }
 
-    /// 聚焦描边修饰器，用于自定义 `.plain` 文本输入框
+    /// 聚焦描边修饰器，用于自定义 `.plain` 文本输入框（未聚焦时保持清晰灰框轮廓与底层卡片区隔）
     func potagsFieldChrome(isFocused: Bool, cornerRadius: CGFloat = 12) -> some View {
-        self
-            .quietSurfaceCard(cornerRadius: cornerRadius)
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(isFocused ? Color.accentColor.opacity(0.78) : Color.clear, lineWidth: 1.5)
-            )
-            .animation(POTagsTheme.springHover, value: isFocused)
+        modifier(PotagsFieldChromeModifier(isFocused: isFocused, cornerRadius: cornerRadius))
     }
 }

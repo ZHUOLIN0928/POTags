@@ -15,21 +15,15 @@ public extension AppStore {
         }
 
         // P0-1 & P0-3: always clear Lightbox, Immersive mode, Inspector & hidden filters on destination switch
-        let isPeopleDrillTransition: Bool = {
-            switch (selection, destination) {
-            case (.people, .person), (.person, .people), (.person, .person):
-                return true
-            default:
-                return false
-            }
-        }()
         lightboxAssetId = nil
         isImmersivePreview = false
         showInspector = false
         gridFilter.reset()
         searchText = ""
         searchHighlightState.clearMatches()
+        applyDefaultSearchScope(for: destination)
         searchDebounceTask?.cancel()
+        cancelProgressiveRPCHydration()
         ThumbnailCache.shared.cancelAllPrefetches()
         selectionState.clear()
         vaultState.clearSensitiveReveals()
@@ -39,19 +33,10 @@ public extension AppStore {
             ? projectAssetsLocally(for: destination)
             : nil
 
-        if isPeopleDrillTransition {
-            // Single animation owner in PeopleView — never stack nested withAnimation!
-            selection = destination
-            if let instantList {
-                applyInstantAssets(instantList, paths: allFilePathMap)
-            }
-        } else {
-            withAnimation(POTagsTheme.springEmerge) {
-                selection = destination
-                if let instantList {
-                    applyInstantAssets(instantList, paths: allFilePathMap)
-                }
-            }
+        // Native Finder / Apple Photos sidebar switch is immediate (0ms, no implicit spring tearing down 400 grid cells).
+        selection = destination
+        if let instantList {
+            applyInstantAssets(instantList, paths: allFilePathMap)
         }
 
         if destination == .vault {
@@ -131,29 +116,36 @@ public extension AppStore {
     }
 
     private func applyInstantAssets(_ fetched: [AssetSummary], paths: [String: String]) {
+        let (visible, offlineRows) = partitionAssetsForCurrentScope(fetched)
         var indexMap: [String: Int] = [:]
-        indexMap.reserveCapacity(fetched.count)
+        indexMap.reserveCapacity(visible.count)
         var pCount = 0
         var vCount = 0
         var projected: [AssetGridItem] = []
-        projected.reserveCapacity(fetched.count)
+        projected.reserveCapacity(visible.count)
         var localPaths: [String: String] = [:]
-        localPaths.reserveCapacity(fetched.count)
+        localPaths.reserveCapacity(visible.count)
 
-        for (idx, item) in fetched.enumerated() {
+        let previewDirectory = dataSourceMode == .unixSocketRPC ? activeLibraryDbDir : nil
+        for (idx, item) in visible.enumerated() {
             indexMap[item.assetId] = idx
             if item.mediaKind == .video { vCount += 1 } else { pCount += 1 }
-            let path = item.isOnline ? paths[item.assetId] : nil
+            let path: String? = item.isOnline
+                ? (paths[item.assetId]
+                    ?? item.primaryAbsPath.map { POTagsDaemonPaths.standardizeFile($0) }
+                    ?? daemonBridge.daemonAbsPathByAssetId[item.assetId])
+                : nil
             if let path { localPaths[item.assetId] = path }
-            projected.append(AssetGridItem(asset: item, filePath: path))
+            projected.append(AssetGridItem(asset: item, filePath: path, previewDirectory: previewDirectory))
         }
 
         localFilePathMap = localPaths
         assetIndexById = indexMap
-        assets = fetched
+        assets = visible
         gridItems = projected
-        rebuildCachedGridBuckets(assets: fetched, gridItems: projected)
-        totalAssetCount = fetched.count
+        offlineItemsInCurrentScope = offlineRows
+        rebuildCachedGridBuckets(assets: visible, gridItems: projected)
+        totalAssetCount = visible.count
         photoCount = pCount
         videoCount = vCount
         mediaCountSubtitle = AppStore.formatMediaSubtitle(photos: pCount, videos: vCount)
@@ -238,6 +230,7 @@ public extension AppStore {
         }
         // Focus for inspector AFTER setting lightboxAssetId (no grid scroll jump, no multi-select checkbox!)
         selectionState.focusSingle(assetId)
+        autoFocusInspectorIfSearchMatchedSidebar(assetId: assetId)
         if showInspector {
             triggerSelectedAssetDetailRefresh()
         }
@@ -313,6 +306,7 @@ public extension AppStore {
         lightboxAssetId = nextId
         selectionState.focusSingle(nextId)
         prefetchLightboxNeighbors(around: nextId)
+        autoFocusInspectorIfSearchMatchedSidebar(assetId: nextId)
         if showInspector {
             triggerSelectedAssetDetailRefresh()
         }
@@ -346,7 +340,7 @@ public extension AppStore {
         batch.reserveCapacity(end - start)
         for i in start..<end where !oldRange.contains(i) {
             let item = gridItems[i]
-            if let path = item.filePath {
+            if let path = item.thumbnailPath ?? item.filePath ?? fastPreviewPath(for: item.assetId) {
                 batch.append((path, item.mediaKind))
             }
         }
@@ -361,7 +355,7 @@ public extension AppStore {
         var videoBatch: [(String, MediaKind)] = []
         for nIdx in neighborIndices {
             let item = gridItems[nIdx]
-            guard let path = item.filePath else { continue }
+            guard let path = item.filePath ?? item.thumbnailPath ?? fastPreviewPath(for: item.assetId) else { continue }
             if item.mediaKind == .video {
                 videoBatch.append((path, item.mediaKind))
             } else {
@@ -399,16 +393,26 @@ public extension AppStore {
             }
             assetIdByStandardizedPath = reversePaths
         }
-        rebuildPlacesIndex()
+        placesState.rebuild(from: snapshot.assets.filter(\.isOnline), pathMap: snapshot.paths)
+        reconcileSidebarCountsForOnlineOnly()
     }
 
     func rebuildCachedGridBuckets(assets: [AssetSummary], gridItems: [AssetGridItem]) {
-        cachedMonthBuckets = PhotoMonthBucket.build(assets: assets, gridItems: gridItems)
+        AppStore.ensureMonthGroupingObserver(for: self)
+        if preferences.groupByMonth {
+            cachedMonthBuckets = PhotoMonthBucket.build(assets: assets, gridItems: gridItems)
+        } else if !cachedMonthBuckets.isEmpty {
+            cachedMonthBuckets = []
+        }
         if selection == .album("smart-duplicates") {
             cachedDuplicateBuckets = DuplicateGroupBucket.build(from: assets, gridItems: gridItems)
         } else if !cachedDuplicateBuckets.isEmpty {
             cachedDuplicateBuckets = []
         }
+    }
+
+    static func ensureMonthGroupingObserver(for store: AppStore) {
+        MonthGroupingObserverRegistry.ensureObserving(store)
     }
 
     func triggerSelectedAssetDetailRefresh() {
@@ -432,6 +436,36 @@ public extension AppStore {
                 guard !Task.isCancelled, self.selectionState.primarySelectedAssetId == targetId else { return }
                 self.selectionState.selectedAssetDetail = nil
                 self.selectionState.detailLoadingAssetId = nil
+            }
+        }
+    }
+}
+
+@MainActor
+private enum MonthGroupingObserverRegistry {
+    private final class WeakStoreBox {
+        weak var store: AppStore?
+        init(_ store: AppStore) { self.store = store }
+    }
+
+    private static var observedStores: [ObjectIdentifier: WeakStoreBox] = [:]
+
+    static func ensureObserving(_ store: AppStore) {
+        let key = ObjectIdentifier(store)
+        if observedStores[key]?.store === store { return }
+        observedStores = observedStores.filter { $0.value.store != nil }
+        observedStores[key] = WeakStoreBox(store)
+        register(store)
+    }
+
+    private static func register(_ store: AppStore) {
+        withObservationTracking {
+            _ = store.preferences.groupByMonth
+        } onChange: { [weak store] in
+            Task { @MainActor [weak store] in
+                guard let store else { return }
+                store.rebuildCachedGridBuckets(assets: store.assets, gridItems: store.gridItems)
+                register(store)
             }
         }
     }

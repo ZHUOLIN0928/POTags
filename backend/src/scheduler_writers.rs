@@ -91,6 +91,27 @@ pub(crate) fn write_ocr(
     Ok(())
 }
 
+pub(crate) fn vision_faces_match(
+    face: &crate::onnx_analysis::FaceEmbedding,
+    vision_faces: &[crate::vision_ocr::DetectedFace],
+) -> bool {
+    let fa = face.width * face.height;
+    if fa <= 0.0 {
+        return false;
+    }
+    vision_faces.iter().filter(|vf| vf.confidence >= 0.45).any(|vf| {
+        let va = vf.width * vf.height;
+        if va <= 0.0 {
+            return false;
+        }
+        let iw = ((face.x + face.width).min(vf.x + vf.width) - face.x.max(vf.x)).max(0.0);
+        let ih = ((face.y + face.height).min(vf.y + vf.height) - face.y.max(vf.y)).max(0.0);
+        let inter = iw * ih;
+        let union = fa + va - inter;
+        (union > 0.0 && inter / union >= 0.10) || (inter / fa.min(va) >= 0.20)
+    })
+}
+
 pub(crate) fn write_faces(
     tx: &Transaction<'_>,
     library_id: &str,

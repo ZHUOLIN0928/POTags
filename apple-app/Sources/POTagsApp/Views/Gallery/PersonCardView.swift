@@ -147,6 +147,14 @@ struct PersonAvatarCircle: View {
     let isHighlighted: Bool
     let isMergeTarget: Bool
 
+    private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "mkv", "avi", "webm", "mts", "m2ts", "3gp"]
+
+    private var resolvedMediaKind: MediaKind {
+        guard let coverFilePath else { return .photo }
+        let ext = URL(fileURLWithPath: coverFilePath).pathExtension.lowercased()
+        return Self.videoExtensions.contains(ext) ? .video : .photo
+    }
+
     var body: some View {
         Color.clear
             .aspectRatio(1, contentMode: .fit)
@@ -154,7 +162,7 @@ struct PersonAvatarCircle: View {
                 if let coverFilePath {
                     AsyncThumbnailView(
                         filePath: coverFilePath,
-                        mediaKind: .photo,
+                        mediaKind: resolvedMediaKind,
                         isOnline: isCoverOnline,
                         maxPixelSize: 360,
                         faceRect: faceRect

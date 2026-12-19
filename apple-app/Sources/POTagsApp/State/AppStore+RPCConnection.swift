@@ -34,7 +34,6 @@ public extension AppStore {
             let newHiddenPeople = await localBackend.hiddenPeopleCount()
             let snapshot = await localBackend.allAssetSnapshot()
             guard currentSource == source, !Task.isCancelled else { return }
-            applyAllAssetsSnapshot(snapshot)
             if watchRoots != newRoots { watchRoots = newRoots }
             if attachedLibraries != newAttached { attachedLibraries = newAttached }
             let usedDaemonPeople = shouldUseDaemonPeopleAuthority ? await syncDaemonPeopleToWorkspace() : false
@@ -42,9 +41,10 @@ public extension AppStore {
                 if people != newPeople { people = newPeople }
                 if hiddenPeopleCount != newHiddenPeople { hiddenPeopleCount = newHiddenPeople }
             }
-            let totalFromRoots = newRoots.reduce(0) { $0 + $1.assetCount }
-            if totalFromRoots > 0 || totalLibraryAssetCount != snapshot.assets.count {
-                totalLibraryAssetCount = max(totalFromRoots, snapshot.assets.count)
+            applyAllAssetsSnapshot(snapshot)
+            let onlineTotal = OfflineAssetPartitioner.onlineOnlyLibraryCount(roots: newRoots, snapshotAssets: snapshot.assets)
+            if totalLibraryAssetCount != onlineTotal {
+                totalLibraryAssetCount = onlineTotal
             }
         } else {
             await refreshRPCRootsAndPeople()
@@ -98,7 +98,7 @@ public extension AppStore {
 
     /// Clear derived state before the first await of the new session. In
     /// particular, never let an old original path take precedence over RPC.
-    private func clearPreviousLibraryForRPC() {
+    func clearPreviousLibraryForRPC() {
         cancelBackgroundWorkers()
         searchDebounceTask?.cancel()
         refreshAssetsTask?.cancel()
@@ -123,6 +123,7 @@ public extension AppStore {
         learnedFaceMergeGroups = []
         assets = []
         gridItems = []
+        offlineItemsInCurrentScope = []
         localFilePathMap = [:]
         assetIndexById = [:]
         cachedMonthBuckets = []

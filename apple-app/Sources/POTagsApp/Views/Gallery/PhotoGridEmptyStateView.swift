@@ -9,20 +9,44 @@ struct PhotoGridEmptyStateView: View {
     let onBackFromPerson: (() -> Void)?
 
     var body: some View {
-        if !store.searchText.isEmpty || store.gridFilter.isActive {
+        if store.isInitialScanning {
+            POTagsEmptyStateView(
+                symbol: "sparkle.magnifyingglass",
+                title: "正在扫描媒体目录…",
+                subtitle: store.scanFoundPhotos + store.scanFoundVideos > 0
+                    ? "已发现 \(store.scanFoundPhotos) 张照片 · \(store.scanFoundVideos) 个视频，发现后立即呈现，无需等待。"
+                    : "正在按最新拍摄优先读取目录，首批照片将很快出现。"
+            )
+        } else if !store.searchText.isEmpty || store.gridFilter.isActive {
+            let scopeBanner = store.activeSearchScopeBannerLabel
             POTagsEmptyStateView(
                 symbol: "magnifyingglass",
                 title: !store.searchText.isEmpty ? "未找到匹配照片" : "当前筛选下暂无照片",
-                subtitle: "清除搜索或重置筛选条件以查看全部内容。",
-                primaryActionTitle: "重置筛选",
+                subtitle: scopeBanner != nil
+                    ? "当前已限定在\(scopeBanner!)内搜索，可一键切换至全部图库查找。"
+                    : "清除搜索或重置筛选条件以查看全部内容。",
+                primaryActionTitle: scopeBanner != nil ? "搜索全部图库" : "重置筛选",
                 primaryAction: {
+                    if scopeBanner != nil {
+                        store.switchToFullLibrarySearch()
+                    } else {
+                        withAnimation(POTagsTheme.springSelect) {
+                            store.searchText = ""
+                            store.searchHighlightState.clearMatches()
+                            store.gridFilter.reset()
+                        }
+                        store.triggerAssetsRefresh()
+                    }
+                },
+                secondaryActionTitle: scopeBanner != nil ? "清空搜索" : nil,
+                secondaryAction: scopeBanner != nil ? {
                     withAnimation(POTagsTheme.springSelect) {
                         store.searchText = ""
                         store.searchHighlightState.clearMatches()
                         store.gridFilter.reset()
                     }
                     store.triggerAssetsRefresh()
-                }
+                } : nil
             )
         } else if store.selection == .album("smart-favorites") {
             POTagsEmptyStateView(

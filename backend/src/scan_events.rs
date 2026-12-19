@@ -88,3 +88,38 @@ pub fn volume_id(path: &Path) -> Option<String> {
     }
     Some(unsafe { CStr::from_ptr(uuid.as_ptr()) }.to_str().ok()?.to_owned())
 }
+
+#[cfg(target_os = "macos")]
+pub fn volume_fs_info(path: &Path) -> Option<(String, String)> {
+    use std::{
+        ffi::{c_char, CStr, CString},
+        os::unix::ffi::OsStrExt,
+    };
+    extern "C" {
+        fn potags_volume_fs_info(
+            path: *const c_char,
+            fstype: *mut c_char,
+            fstype_len: usize,
+            mnt_on: *mut c_char,
+            mnt_on_len: usize,
+        ) -> bool;
+    }
+    let p = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut fstype = [0 as c_char; 32];
+    let mut mnt_on = [0 as c_char; 1024];
+    // SAFETY: p is NUL-terminated and both output buffers live across the call.
+    if !unsafe {
+        potags_volume_fs_info(
+            p.as_ptr(),
+            fstype.as_mut_ptr(),
+            fstype.len(),
+            mnt_on.as_mut_ptr(),
+            mnt_on.len(),
+        )
+    } {
+        return None;
+    }
+    let fs = unsafe { CStr::from_ptr(fstype.as_ptr()) }.to_str().ok()?.to_ascii_lowercase();
+    let mnt = unsafe { CStr::from_ptr(mnt_on.as_ptr()) }.to_str().ok()?.to_owned();
+    Some((fs, mnt))
+}

@@ -65,6 +65,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>POTags 使用本机离线语音识别为你的本地视频生成字幕与时间轴索引，所有音频均不上传云端。</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
 </dict>

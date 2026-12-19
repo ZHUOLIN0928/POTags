@@ -57,32 +57,44 @@ public enum PhotoSortOrder: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum GridDensityPreset: String, CaseIterable, Identifiable, Sendable {
+    case dense = "dense"
     case compact = "compact"
     case standard = "standard"
-    case large = "large"
+    case spacious = "spacious"
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
+        case .dense: return "密集"
         case .compact: return "紧凑"
         case .standard: return "标准"
-        case .large: return "大预览"
+        case .spacious: return "宽松"
         }
     }
 
     public var itemSize: Double {
         switch self {
-        case .compact: return 132
-        case .standard: return 180
-        case .large: return 240
+        case .dense: return 92
+        case .compact: return 128
+        case .standard: return 176
+        case .spacious: return 244
         }
     }
 
     public static func nearest(for size: Double) -> GridDensityPreset {
-        if size <= 150 { return .compact }
-        if size >= 215 { return .large }
-        return .standard
+        if size <= 108 { return .dense }
+        if size <= 152 { return .compact }
+        if size < 216 { return .standard }
+        return .spacious
+    }
+
+    public static func step(from size: Double, zoomIn: Bool) -> GridDensityPreset {
+        let all = Self.allCases
+        let current = nearest(for: size)
+        guard let idx = all.firstIndex(of: current) else { return .standard }
+        let targetIdx = zoomIn ? min(all.count - 1, idx + 1) : max(0, idx - 1)
+        return all[targetIdx]
     }
 }
 
@@ -142,6 +154,7 @@ public final class AppPreferences {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var gridSizePersistTask: Task<Void, Never>?
     @ObservationIgnored private var faceThresholdPersistTask: Task<Void, Never>?
+    public let inspectorLayout: InspectorLayoutPreferences
 
     public var appearanceMode: AppAppearanceMode {
         didSet { defaults.set(appearanceMode.rawValue, forKey: Key.appearanceMode) }
@@ -274,6 +287,7 @@ public final class AppPreferences {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.inspectorLayout = InspectorLayoutPreferences(defaults: defaults)
         self.appearanceMode = defaults.string(forKey: Key.appearanceMode).flatMap(AppAppearanceMode.init(rawValue:)) ?? .system
         self.photoSortOrder = defaults.string(forKey: Key.photoSortOrder).flatMap(PhotoSortOrder.init(rawValue:)) ?? .newestFirst
         let savedSize = defaults.double(forKey: Key.gridItemSize)

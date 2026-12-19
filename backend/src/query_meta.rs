@@ -2,7 +2,7 @@ use crate::{
     db::Database,
     engine::{uuid, Engine},
     models::{AlbumsListParams, JobsParams, SetPolicyParams},
-    query_ops::{collect_json, ensure_library, ensure_library_conn, job_progress, resolve_alias, LIBRARY_SCOPE, SMART_ALBUMS},
+    query_ops::{collect_json, ensure_library, ensure_library_conn, job_progress, resolve_alias, LIBRARY_SCOPE, ONLINE_SQL, SMART_ALBUMS},
 };
 use anyhow::{anyhow, Result};
 use rusqlite::{params, OptionalExtension};
@@ -21,7 +21,7 @@ impl Engine {
                     COALESCE(SUM(CASE WHEN a.ai_provenance_kind IN ('camera_original', 'c2pa_verified') THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN a.ai_provenance_kind IN ('ai_generated', 'ai_assisted') THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN a.is_favorite = 1 THEN 1 ELSE 0 END), 0)
-                 FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}"
+                 FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {ONLINE_SQL}"
             );
             let (c_photos, c_videos, c_recent, c_cam, c_ai, c_fav): (i64, i64, i64, i64, i64, i64) =
                 conn.query_row(&core_sql, [&p.library_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
@@ -35,13 +35,13 @@ impl Engine {
                     &format!("SELECT COALESCE(SUM(CASE WHEN fp.dup_group_id IS NOT NULL THEN 1 ELSE 0 END), 0),
                                      COALESCE(SUM(CASE WHEN fp.is_blurry = 1 THEN 1 ELSE 0 END), 0)
                               FROM analysis_media_fingerprints fp JOIN logical_assets a ON a.asset_id = fp.asset_id
-                              WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}"),
+                              WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {ONLINE_SQL}"),
                     [&p.library_id], |r| Ok((r.get(0)?, r.get(1)?)),
                 )?
             } else {
                 let count_pred = |pred: &str| -> Result<i64> {
                     Ok(conn.query_row(
-                        &format!("SELECT COUNT(*) FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND ({pred})"),
+                        &format!("SELECT COUNT(*) FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {ONLINE_SQL} AND ({pred})"),
                         [&p.library_id], |r| r.get(0),
                     )?)
                 };
@@ -51,13 +51,13 @@ impl Engine {
                 &format!("SELECT COALESCE(SUM(CASE WHEN json_extract(s.payload_json, '$.is_document_or_receipt') = 1 THEN 1 ELSE 0 END), 0),
                                  COALESCE(SUM(CASE WHEN json_extract(s.payload_json, '$.suggest_vault') = 1 THEN 1 ELSE 0 END), 0)
                           FROM asset_signals s JOIN logical_assets a ON a.asset_id = s.asset_id
-                          WHERE s.extractor_name = 'potags_privacy_guard' AND a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}"),
+                          WHERE s.extractor_name = 'potags_privacy_guard' AND a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {ONLINE_SQL}"),
                 [&p.library_id], |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let c_ocr: i64 = conn.query_row(
                 &format!("SELECT COUNT(DISTINCT s.asset_id) FROM asset_signals s JOIN logical_assets a ON a.asset_id = s.asset_id
                           WHERE s.signal_type = 'ocr_text' AND length(trim(coalesce(s.text_summary, ''))) > 0
-                            AND a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}"),
+                            AND a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {ONLINE_SQL}"),
                 [&p.library_id], |r| r.get(0),
             )?;
             let c_offline: i64 = conn.query_row(
@@ -75,6 +75,9 @@ impl Engine {
                  LEFT JOIN album_assets aa ON aa.album_id = a.album_id
                  LEFT JOIN logical_assets la
                    ON la.asset_id = aa.asset_id AND la.is_deleted = 0 AND la.vault_state = 'none'
+                  AND EXISTS (SELECT 1 FROM file_instances fi JOIN watch_roots wr
+                              ON wr.root_id = fi.watch_root_id
+                              WHERE fi.asset_id = la.asset_id AND wr.is_online = 1)
                  WHERE {LIBRARY_SCOPE}
                  GROUP BY a.album_id, a.origin_library_id, a.title, a.album_kind, a.sort_order
                  ORDER BY a.sort_order ASC, a.title ASC"
@@ -106,7 +109,7 @@ impl Engine {
                 conn,
                 "SELECT job_id, job_type, title, status, schedule_policy, total_items,
                         processed_items, failed_items, current_item_label, updated_at
-                 FROM background_jobs WHERE library_id = ?1 ORDER BY created_at DESC",
+                 FROM background_jobs WHERE library_id = ?1 ORDER BY created_at DESC, job_id DESC",
                 [&p.library_id],
                 |r| {
                     Ok(json!({
@@ -144,11 +147,44 @@ impl Engine {
             };
             crate::job_checkpoints::reconcile_jobs_with_db_truth(conn, &p.library_id, &global_policy, &mut jobs);
             let checkpoints = crate::job_checkpoints::list_checkpoints_json(conn, &p.library_id);
-            let progress = if jobs.is_empty() {
+            let mut seen_types = std::collections::HashSet::new();
+            let mut progress_sum = 0.0;
+            let mut progress_cnt = 0usize;
+            for j in &jobs {
+                let kind = j["job_type"].as_str().unwrap_or("");
+                if seen_types.insert(kind) {
+                    progress_sum += job_progress(j);
+                    progress_cnt += 1;
+                }
+            }
+            let progress = if progress_cnt == 0 {
                 0.0
             } else {
-                jobs.iter().map(job_progress).sum::<f64>() / jobs.len() as f64
+                progress_sum / progress_cnt as f64
             };
+            let mut capability_counts = serde_json::Map::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT c.capability,
+                        COUNT(DISTINCT CASE WHEN c.status = 'done' THEN c.asset_id END),
+                        COUNT(DISTINCT CASE WHEN c.status = 'failed' THEN c.asset_id END)
+                 FROM analysis_capability_state c
+                 WHERE c.asset_id IN (
+                     SELECT a.asset_id FROM logical_assets a
+                     JOIN file_instances f ON f.asset_id = a.asset_id
+                     JOIN watch_roots r ON r.root_id = f.watch_root_id
+                     WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
+                       AND a.vault_state = 'none' AND a.is_deleted = 0
+                 )
+                 GROUP BY c.capability",
+            ) {
+                if let Ok(rows) = stmt.query_map([&p.library_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                }) {
+                    for row in rows.flatten() {
+                        capability_counts.insert(row.0, json!({ "done": row.1, "failed": row.2 }));
+                    }
+                }
+            }
             let metrics = crate::model_lifecycle::sample_system_metrics();
             let auto_tier = crate::model_lifecycle::classify_auto_tier(metrics);
             let prefix = match global_policy.as_str() {
@@ -161,6 +197,7 @@ impl Engine {
                 "global_policy": global_policy,
                 "overall_progress": progress,
                 "active_summary": format!("{prefix} · {}%", (progress * 100.0).round() as i64),
+                "capability_counts": capability_counts,
                 "checkpoints": checkpoints,
                 "models_status": crate::model_lifecycle::models_status_json(),
                 "resource_budget": {

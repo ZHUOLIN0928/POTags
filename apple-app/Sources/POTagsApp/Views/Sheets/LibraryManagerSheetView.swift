@@ -9,6 +9,7 @@ import POTagsCore
 public struct LibraryManagerSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
     @Bindable var store: AppStore
 
     let isStartupRecovery: Bool
@@ -17,8 +18,11 @@ public struct LibraryManagerSheetView: View {
     @ViewState private var refreshID = 0
     @ViewState private var selectedDbDir: String?
     @ViewState private var isCreatingNew: Bool = false
-    @ViewState private var bannerMessage: String?
-    @ViewState private var bannerIsError: Bool = false
+    @ViewState private var draftNewName: String = "我的资源库"
+    @ViewState private var pendingClearRecord: KnownLibraryRecord?
+    @ViewState private var toastMessage: String?
+    @ViewState private var toastIsError: Bool = false
+    @ViewState private var toastDismissTask: Task<Void, Never>?
 
     public init(store: AppStore, isStartupRecovery: Bool = false) {
         self.store = store
@@ -38,32 +42,52 @@ public struct LibraryManagerSheetView: View {
     public var body: some View {
         let request = LibraryHealthSnapshot.Request(paths: store.knownLibraries.map(\.dbDir), refreshID: refreshID)
         let workspace = NSWorkspace.shared.notificationCenter
-        VStack(spacing: 0) {
-            if let issue = store.startupLibraryIssue, isStartupRecovery {
-                InlineFeedbackBanner(message: issue, isError: true)
-                    .padding(.horizontal, 18)
-                    .padding(.top, 16)
-                    .padding(.bottom, 8)
-            } else if let bannerMessage {
-                InlineFeedbackBanner(message: bannerMessage, isError: bannerIsError) {
-                    self.bannerMessage = nil
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                if let issue = store.startupLibraryIssue, isStartupRecovery {
+                    InlineFeedbackBanner(message: issue, isError: true)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 16)
+                        .padding(.bottom, 8)
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 14)
-                .padding(.bottom, 6)
+
+                HStack(spacing: 0) {
+                    leftSidebarPane
+                        .frame(width: 264)
+                        .background(POTagsTheme.surface(for: colorScheme))
+
+                    Divider()
+
+                    rightDetailPane
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(POTagsTheme.canvas(for: colorScheme))
+                }
             }
 
-            HStack(spacing: 0) {
-                leftSidebarPane
-                    .frame(width: 264)
-                    .background(POTagsTheme.surface(for: colorScheme))
-
-                Divider()
-
-                rightDetailPane
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(POTagsTheme.canvas(for: colorScheme))
+            if let toastMessage {
+                sheetToastCapsule(message: toastMessage, isError: toastIsError)
+                    .padding(.bottom, 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+        }
+        .animation(POTagsTheme.springQuickFade, value: toastMessage)
+        .confirmationDialog(
+            "清空「\(pendingClearRecord?.name ?? "")」的全部索引？",
+            isPresented: Binding(
+                get: { pendingClearRecord != nil },
+                set: { if !$0 { pendingClearRecord = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("清空索引", role: .destructive) {
+                if let target = pendingClearRecord {
+                    performClearIndex(for: target)
+                }
+                pendingClearRecord = nil
+            }
+            Button("取消", role: .cancel) { pendingClearRecord = nil }
+        } message: {
+            Text("将清空该资源库的索引记录并重置后台任务，绝不会删除或改动磁盘原图。")
         }
         .frame(
             minWidth: isStartupRecovery ? 820 : 860,
@@ -117,14 +141,31 @@ public struct LibraryManagerSheetView: View {
 
             ScrollView {
                 LazyVStack(spacing: 6) {
-                    if store.knownLibraries.isEmpty {
+                    if isCreatingNew {
+                        LibraryManagerDraftSidebarRow(draftName: draftNewName)
+                    }
+                    if store.knownLibraries.isEmpty && !isCreatingNew {
                         Text("暂无已保存的资源库")
                             .font(POTagsTheme.fontFootnote)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 24)
                     } else {
                         ForEach(store.knownLibraries) { rec in
-                            libraryListRow(rec, isSelected: !isCreatingNew && selectedID == rec.id)
+                            let stdRec = POTagsDaemonPaths.standardizeDirectory(rec.dbDir)
+                            let stdActive = POTagsDaemonPaths.standardizeDirectory(store.activeLibraryDbDir)
+                            LibraryManagerSidebarRow(
+                                record: rec,
+                                isSelected: !isCreatingNew && selectedID == rec.id,
+                                isActive: stdRec == stdActive && store.launchPhase == .workspace,
+                                status: health.statuses[rec.dbDir],
+                                onSelect: { isCreatingNew = false; selectedDbDir = rec.dbDir },
+                                onClearIndex: { pendingClearRecord = rec },
+                                onRemove: {
+                                    store.removeLibraryFromRegistry(dbDir: rec.dbDir)
+                                    selectedDbDir = store.knownLibraries.first?.dbDir
+                                    if store.knownLibraries.isEmpty { isCreatingNew = true }
+                                }
+                            )
                         }
                     }
                 }
@@ -135,6 +176,7 @@ public struct LibraryManagerSheetView: View {
 
             VStack(spacing: 8) {
                 Button {
+                    draftNewName = "我的资源库"
                     isCreatingNew = true
                 } label: {
                     Label("新建资源库", systemImage: "plus.circle")
@@ -163,54 +205,25 @@ public struct LibraryManagerSheetView: View {
         }
     }
 
-    private func libraryListRow(_ rec: KnownLibraryRecord, isSelected: Bool) -> some View {
-        let stdRec = POTagsDaemonPaths.standardizeDirectory(rec.dbDir)
-        let stdActive = POTagsDaemonPaths.standardizeDirectory(store.activeLibraryDbDir)
-        let isActive = stdRec == stdActive && store.launchPhase == .workspace
-        let status = health.statuses[rec.dbDir]
-        let dotColor: Color = {
-            switch status {
-            case nil: return .secondary
-            case .healthy: return .green
-            case .volumeOffline: return .orange
-            case .directoryMissing, .databaseMissing: return .red
-            }
-        }()
-
-        return Button {
-            isCreatingNew = false
-            selectedDbDir = rec.dbDir
-        } label: {
-            HStack(spacing: 9) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 7, height: 7)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(rec.name)
-                            .font(POTagsTheme.fontSubheadlineMedium)
-                            .lineLimit(1)
-                        if isActive {
-                            Text("当前")
-                                .font(POTagsTheme.fontMicro)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Text(status?.isHealthy == false ? (status?.badgeTitle ?? "") : POTagsFormatters.shortPathDisplay(rec.dbDir))
-                        .font(POTagsTheme.fontFootnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+    private func performClearIndex(for rec: KnownLibraryRecord) {
+        Task {
+            let stdRec = POTagsDaemonPaths.standardizeDirectory(rec.dbDir)
+            let stdActive = POTagsDaemonPaths.standardizeDirectory(store.activeLibraryDbDir)
+            if stdRec != stdActive {
+                if let err = await store.openExistingLibrary(dbDir: rec.dbDir, fallbackName: rec.name) {
+                    presentSheetToast("无法切换到资源库：\(err)", isError: true)
+                    return
                 }
-                Spacer(minLength: 2)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            let outcome = await store.clearActiveLibraryIndex()
+            switch outcome {
+            case .success(let msg):
+                refreshID &+= 1
+                presentSheetToast(msg, isError: false)
+            case .failure(let err):
+                presentSheetToast(err.localizedDescription, isError: true)
+            }
         }
-        .buttonStyle(SubtleCardButtonStyle(cornerRadius: 10, isSelected: isSelected, fillWhenIdle: false))
-        .help(rec.dbDir)
-        .accessibilityValue(status?.badgeTitle ?? "正在检查")
     }
 
     @ViewBuilder
@@ -218,13 +231,16 @@ public struct LibraryManagerSheetView: View {
         if isCreatingNew {
             LibraryManagerCreatePane(
                 store: store,
+                name: $draftNewName,
                 onCancel: {
                     if !store.knownLibraries.isEmpty {
                         isCreatingNew = false
                     }
                 },
-                onCreated: {
+                onCreated: { newDbDir in
+                    selectedDbDir = newDbDir
                     isCreatingNew = false
+                    refreshID &+= 1
                     if !isStartupRecovery { dismiss() }
                 }
             )
@@ -240,11 +256,19 @@ public struct LibraryManagerSheetView: View {
                     Task {
                         let err = await store.openExistingLibrary(dbDir: rec.dbDir, fallbackName: rec.name)
                         if let err {
-                            bannerIsError = true
-                            bannerMessage = err
+                            presentSheetToast(err, isError: true)
                         } else if !isStartupRecovery {
                             dismiss()
                         }
+                    }
+                },
+                onOpenInNewWindow: {
+                    let stdDir = POTagsDaemonPaths.standardizeDirectory(rec.dbDir)
+                    if LibraryWindowRegistry.shared.isOpenInPrimaryWindow(dbDir: stdDir) {
+                        presentSheetToast("该资源库已在当前窗口打开", isError: false)
+                    } else {
+                        openWindow(id: "library", value: stdDir)
+                        if !isStartupRecovery { dismiss() }
                     }
                 },
                 onRemoveFromList: {
@@ -253,6 +277,9 @@ public struct LibraryManagerSheetView: View {
                     if store.knownLibraries.isEmpty {
                         isCreatingNew = true
                     }
+                },
+                onShowToast: { msg, isErr in
+                    presentSheetToast(msg, isError: isErr)
                 }
             )
             .id(rec.dbDir)
@@ -262,7 +289,7 @@ public struct LibraryManagerSheetView: View {
             POTagsEmptyStateView(
                 symbol: "books.vertical",
                 title: "选择或新建一个资源库",
-                subtitle: "你可以新建独立资源库，或选择任意包含 potags.sqlite 的已有目录直接恢复打开。",
+                subtitle: "",
                 primaryActionTitle: "新建资源库",
                 primaryAction: { isCreatingNew = true },
                 secondaryActionTitle: "打开已有目录",
@@ -271,17 +298,50 @@ public struct LibraryManagerSheetView: View {
         }
     }
 
+    private func presentSheetToast(_ message: String, isError: Bool) {
+        toastDismissTask?.cancel()
+        toastIsError = isError
+        toastMessage = message
+        toastDismissTask = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(2600))
+            } catch {
+                return
+            }
+            toastMessage = nil
+        }
+    }
+
+    private func sheetToastCapsule(message: String, isError: Bool) -> some View {
+        Button {
+            toastDismissTask?.cancel()
+            toastMessage = nil
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                    .font(POTagsTheme.iconRegular)
+                    .foregroundStyle(isError ? Color.red : Color.green)
+                Text(message)
+                    .font(POTagsTheme.fontSubheadlineMedium)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 9)
+        }
+        .buttonStyle(FloatingGlassControlButtonStyle(size: 40))
+    }
+
     private func pickAndOpenExistingLibrary() {
         guard let picked = POTagsFormatters.pickDirectory(
-            title: "选择包含 potags.sqlite 的资源库目录",
+            title: "选择已有资源库目录",
             initialPath: POTagsFormatters.defaultLibraryDirectory()
         ) else { return }
 
         Task {
             let err = await store.openExistingLibrary(dbDir: picked)
             if let err {
-                bannerIsError = true
-                bannerMessage = "无法打开所选目录：\(err)"
+                presentSheetToast("无法打开所选目录：\(err)", isError: true)
             } else {
                 selectedDbDir = picked
                 isCreatingNew = false

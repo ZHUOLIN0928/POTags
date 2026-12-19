@@ -68,12 +68,12 @@ pub fn force_unload() -> bool {
 }
 
 pub fn detect_faces_and_embed(path: &Path, preview: &RgbImage) -> Result<Vec<FaceEmbedding>> {
-    run_yunet_sface(Some(path), preview, 0.72)
+    run_yunet_sface(Some(path), preview, 0.78)
 }
 
 /// 供视频代表帧等内存图像直接执行 YuNet 检测 + 抗混叠 5 点对齐 + SFace 128D 嵌入（零磁盘 I/O）。
 pub fn detect_faces_in_image(image: &RgbImage) -> Result<Vec<FaceEmbedding>> {
-    run_yunet_sface(None, image, 0.72)
+    run_yunet_sface(None, image, 0.78)
 }
 
 fn load_face_models() -> Result<FaceModels> {
@@ -160,6 +160,9 @@ fn run_yunet_sface(
 
     let mut pending = Vec::with_capacity(detections.len());
     for mut face in detections {
+        if !landmarks_sane(&face) {
+            continue;
+        }
         let [ple, pre, _, _, _] = face.landmarks;
         let preview_inter_ocular = ((pre.0 - ple.0).powi(2) + (pre.1 - ple.1).powi(2)).sqrt();
         face.x *= scale_x;
@@ -169,10 +172,6 @@ fn run_yunet_sface(
         face.landmarks
             .iter_mut()
             .for_each(|pt| *pt = (pt.0 * scale_x, pt.1 * scale_y));
-
-        if !landmarks_sane(&face) {
-            continue;
-        }
         let orig = (face.x, face.y, face.width, face.height);
         let (pad_x, pad_y) = (
             (face.width * 0.28).round() as u32,
@@ -292,24 +291,24 @@ fn run_yunet_sface(
 }
 
 fn landmarks_sane(face: &DetectedYuNetFace) -> bool {
-    let [le, re, nose, lm, rm] = face.landmarks;
-    let eye_dx = re.0 - le.0;
-    let eye_dy = re.1 - le.1;
-    let inter_ocular = (eye_dx * eye_dx + eye_dy * eye_dy).sqrt();
-    if !inter_ocular.is_finite() || inter_ocular < 10.0 {
+    let (min_x, max_x) = (face.x - 0.1 * face.width, face.x + 1.1 * face.width);
+    let (min_y, max_y) = (face.y - 0.1 * face.height, face.y + 1.1 * face.height);
+    if !face.landmarks.iter().all(|&(lx, ly)| {
+        lx.is_finite() && ly.is_finite() && (min_x..=max_x).contains(&lx) && (min_y..=max_y).contains(&ly)
+    }) {
         return false;
     }
-    // 排除严重翻转/误检（右眼必须在左眼右侧或合理滚转角内）
+    let [le, re, nose, lm, rm] = face.landmarks;
+    let (eye_dx, eye_dy) = (re.0 - le.0, re.1 - le.1);
+    let inter_ocular = (eye_dx * eye_dx + eye_dy * eye_dy).sqrt();
+    if !inter_ocular.is_finite() || inter_ocular < 10.0 || inter_ocular < 0.18 * face.width {
+        return false;
+    }
     if eye_dx < -inter_ocular * 0.25 {
         return false;
     }
-    let eye_mid_y = (le.1 + re.1) * 0.5;
-    let mouth_mid_y = (lm.1 + rm.1) * 0.5;
-    if mouth_mid_y <= eye_mid_y + inter_ocular * 0.15 {
-        return false;
-    }
-    // 鼻尖应位于眼睛与嘴巴大致纵深带内
-    nose.1 >= eye_mid_y - inter_ocular * 0.35 && nose.1 <= mouth_mid_y + inter_ocular * 0.25
+    let (eye_mid_y, mouth_mid_y) = ((le.1 + re.1) * 0.5, (lm.1 + rm.1) * 0.5);
+    nose.1 > eye_mid_y && mouth_mid_y > nose.1 && mouth_mid_y > eye_mid_y + inter_ocular * 0.15
 }
 
 fn compute_face_quality(face: &DetectedYuNetFace, preview_inter_ocular: f32, aligned: &RgbImage) -> f32 {
@@ -339,7 +338,7 @@ fn compute_face_quality(face: &DetectedYuNetFace, preview_inter_ocular: f32, ali
     // 112x112 对齐脸中心区域（避开黑边）拉普拉斯清晰度
     let sharp = aligned_laplacian_sharpness(aligned);
     let sharp_score = (sharp / 180.0).clamp(0.0, 1.0);
-    let conf_score = ((face.confidence - 0.72) / 0.25).clamp(0.0, 1.0);
+    let conf_score = ((face.confidence - 0.78) / 0.22).clamp(0.0, 1.0);
 
     (0.28 * size_score
         + 0.24 * yaw_score
@@ -416,7 +415,7 @@ fn decode_yunet_detections(
             let y0 = ((cy - h / 2.0 - lb.pad_y) / lb.scale).clamp(0.0, det_h as f32);
             let face_w = (w / lb.scale).min(det_w as f32 - x0);
             let face_h = (h / lb.scale).min(det_h as f32 - y0);
-            if face_w < 18.0 || face_h < 18.0 || !(0.55..=1.55).contains(&(face_w / face_h.max(1.0))) {
+            if face_w < 24.0 || face_h < 24.0 || !(0.60..=1.45).contains(&(face_w / face_h.max(1.0))) {
                 continue;
             }
             let mut landmarks = [(0.0, 0.0); 5];
@@ -541,4 +540,21 @@ fn normalize_embedding(embedding: &mut [f32]) -> Result<()> {
         *value /= norm;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_face(landmarks: [(f32, f32); 5]) -> DetectedYuNetFace {
+        DetectedYuNetFace { confidence: 0.9, x: 100.0, y: 100.0, width: 80.0, height: 100.0, landmarks }
+    }
+
+    #[test]
+    fn landmarks_sane_validates_geometry_and_bounds() {
+        assert!(landmarks_sane(&sample_face([(122.0, 132.0), (156.0, 132.0), (139.0, 152.0), (126.0, 174.0), (152.0, 174.0)])));
+        assert!(!landmarks_sane(&sample_face([(50.0, 132.0), (156.0, 132.0), (139.0, 152.0), (126.0, 174.0), (152.0, 174.0)])));
+        assert!(!landmarks_sane(&sample_face([(134.0, 132.0), (146.0, 132.0), (140.0, 152.0), (126.0, 174.0), (152.0, 174.0)])));
+        assert!(!landmarks_sane(&sample_face([(122.0, 155.0), (156.0, 155.0), (139.0, 145.0), (126.0, 174.0), (152.0, 174.0)])));
+    }
 }

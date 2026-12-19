@@ -1,59 +1,28 @@
 import SwiftUI
 import POTagsCore
 
-/// 网格密度调节弹窗：滑块 + 图标微调 + 四档快捷预设（零换行拥挤）
+/// 网格密度调节弹窗：4 档离散预设（密集 / 紧凑 / 标准 / 宽松），杜绝连续拖拽卡顿
 struct GridDensityPopoverView: View {
     @Bindable var store: AppStore
     @Binding var isPresented: Bool
+    var containerWidth: CGFloat = 1040
+
+    private var activePreset: GridDensityPreset {
+        GridDensityPreset.nearest(for: store.gridItemSize)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("网格大小")
-                    .font(POTagsTheme.fontCaptionSemibold)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("\(Int(store.gridItemSize)) pt")
-                    .font(POTagsTheme.fontMicro)
-                    .monospacedDigit()
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 6)
-            .padding(.top, 2)
-
-            HStack(spacing: 8) {
-                Button {
-                    store.gridItemSize = max(72, store.gridItemSize - 24)
-                } label: {
-                    Image(systemName: "square.grid.3x3")
-                        .font(POTagsTheme.iconSmall)
-                }
-                .buttonStyle(GhostIconButtonStyle(size: 26))
-                .disabled(store.gridItemSize <= 72)
-                .help("缩小 (⌘-)")
-
-                Slider(value: $store.gridItemSize, in: 72...280)
-                    .controlSize(.small)
-
-                Button {
-                    store.gridItemSize = min(280, store.gridItemSize + 24)
-                } label: {
-                    Image(systemName: "square.grid.2x2")
-                        .font(POTagsTheme.iconSmall)
-                }
-                .buttonStyle(GhostIconButtonStyle(size: 26))
-                .disabled(store.gridItemSize >= 280)
-                .help("放大 (⌘+)")
-            }
-            .padding(.horizontal, 4)
-
-            Divider().opacity(0.4).padding(.vertical, 2)
+            Text("网格大小")
+                .font(POTagsTheme.fontCaptionSemibold)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .padding(.top, 2)
 
             VStack(spacing: 2) {
-                densityRow(title: "超紧凑", size: 92, isActive: store.gridItemSize <= 108)
-                densityRow(title: "紧凑", size: 128, isActive: store.gridItemSize > 108 && store.gridItemSize <= 152)
-                densityRow(title: "标准", size: 176, isActive: store.gridItemSize > 152 && store.gridItemSize < 216)
-                densityRow(title: "大预览", size: 244, isActive: store.gridItemSize >= 216)
+                ForEach(GridDensityPreset.allCases) { preset in
+                    densityRow(preset: preset, isActive: activePreset == preset)
+                }
             }
 
             Divider().opacity(0.4).padding(.vertical, 2)
@@ -62,21 +31,23 @@ struct GridDensityPopoverView: View {
                 get: { store.preferences.groupByMonth },
                 set: { store.preferences.groupByMonth = $0 }
             ))
-                .toggleStyle(.switch)
-                .font(POTagsTheme.fontFootnoteMedium)
-                .padding(.horizontal, 6)
+            .toggleStyle(.switch)
+            .font(POTagsTheme.fontFootnoteMedium)
+            .padding(.horizontal, 6)
         }
         .padding(14)
-        .frame(width: 236)
+        .frame(width: 210)
     }
 
-    private func densityRow(title: String, size: Double, isActive: Bool) -> some View {
+    private func densityRow(preset: GridDensityPreset, isActive: Bool) -> some View {
         Button {
-            store.gridItemSize = size
+            if abs(store.gridItemSize - preset.itemSize) > 0.5 {
+                store.gridItemSize = preset.itemSize
+            }
             isPresented = false
         } label: {
             HStack {
-                Text(title).font(POTagsTheme.fontBodyMedium)
+                Text(preset.title).font(POTagsTheme.fontBodyMedium)
                 Spacer()
                 if isActive {
                     Image(systemName: "checkmark")

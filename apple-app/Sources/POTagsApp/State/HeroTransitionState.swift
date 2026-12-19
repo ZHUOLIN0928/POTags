@@ -1,0 +1,246 @@
+import SwiftUI
+import CoreGraphics
+import POTagsCore
+
+/// Isolated scroll-activity state used to suppress subtle hover zoom while the user scrolls quickly.
+/// Only hovered photo cells read `isFastScrolling`, keeping non-hovered cells completely free of invalidations.
+@MainActor
+@Observable
+public final class GridScrollActivityState {
+    public var isFastScrolling: Bool = false
+    @ObservationIgnored private var resetTask: Task<Void, Never>?
+
+    public init() {}
+
+    public func markScrollActivity(debounceMilliseconds: Int = 180) {
+        if !isFastScrolling {
+            isFastScrolling = true
+        }
+        scheduleReset(afterMilliseconds: debounceMilliseconds)
+    }
+
+    public func scheduleReset(afterMilliseconds: Int = 180) {
+        let clamped = debounceMillisecondsClamped(afterMilliseconds)
+        resetTask?.cancel()
+        resetTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(clamped))
+            guard let self, !Task.isCancelled else { return }
+            self.isFastScrolling = false
+        }
+    }
+
+    public func resetImmediately() {
+        resetTask?.cancel()
+        resetTask = nil
+        if isFastScrolling {
+            isFastScrolling = false
+        }
+    }
+
+    private func debounceMillisecondsClamped(_ ms: Int) -> Int {
+        max(60, min(600, ms))
+    }
+}
+
+/// Isolated sub-store coordinating QuickLook card visibility and in-place hero transitions
+/// between gallery cells and the app-filled Lightbox detail stage.
+@MainActor
+@Observable
+public final class HeroTransitionState {
+    public enum Phase: Equatable, Sendable {
+        case idle
+        case expanding
+        case collapsing
+    }
+
+    // MARK: - QuickLook Overlay State
+    public var quickLookAssetId: String?
+
+    // MARK: - Hero Expand / Collapse State
+    public var phase: Phase = .idle
+    public var activeAssetId: String?
+    public var originRect: CGRect?
+    public var targetRect: CGRect?
+    public var heroImage: CGImage?
+    public var progress: CGFloat = 0
+    public var detailContentRect: CGRect = .zero
+    public var windowBounds: CGRect = .zero
+
+    /// Non-observed cell frames in `"potagsWindowRoot"` coordinate space (zero redraw overhead during scroll).
+    @ObservationIgnored private var cellFrames: [String: CGRect] = [:]
+    /// Currently hovered grid cell assetId for hover-to-peek Spacebar QuickLook (non-observed: zero redraw overhead).
+    @ObservationIgnored public var hoveredAssetId: String? = nil
+    @ObservationIgnored private var transitionTask: Task<Void, Never>?
+    @ObservationIgnored private var transitionToken: Int = 0
+
+    public init() {}
+
+    public var isAnimating: Bool {
+        phase != .idle
+    }
+
+    public func recordCellFrame(_ frame: CGRect, for assetId: String) {
+        guard frame.width > 12, frame.height > 12 else { return }
+        cellFrames[assetId] = frame
+    }
+
+    public func removeCellFrame(for assetId: String) {
+        cellFrames.removeValue(forKey: assetId)
+    }
+
+    public func originFrame(for assetId: String) -> CGRect? {
+        guard let rect = cellFrames[assetId], rect.width > 12, rect.height > 12 else { return nil }
+        if windowBounds.width > 100 && windowBounds.height > 100 && !rect.intersects(windowBounds) {
+            return nil
+        }
+        return rect
+    }
+
+    public func openQuickLook(assetId: String, store: AppStore) {
+        guard store.assetIndexById[assetId] != nil else {
+            quickLookAssetId = nil
+            return
+        }
+        quickLookAssetId = assetId
+    }
+
+    public func closeQuickLook() {
+        quickLookAssetId = nil
+    }
+
+    public func openLightboxWithHero(
+        assetId: String,
+        store: AppStore,
+        reduceMotion: Bool
+    ) {
+        closeQuickLook()
+        guard store.assetIndexById[assetId] != nil else { return }
+
+        guard !reduceMotion,
+              let startRect = originFrame(for: assetId),
+              detailContentRect.width > 120,
+              detailContentRect.height > 120,
+              let cachedImg = cachedImage(for: assetId, store: store) else {
+            cancelTransition()
+            store.openLightbox(assetId: assetId)
+            return
+        }
+
+        transitionTask?.cancel()
+        transitionToken &+= 1
+        let token = transitionToken
+
+        var instant = Transaction()
+        instant.disablesAnimations = true
+        withTransaction(instant) {
+            activeAssetId = assetId
+            originRect = startRect
+            targetRect = detailContentRect
+            heroImage = cachedImg
+            progress = 0
+            phase = .expanding
+        }
+
+        store.openLightbox(assetId: assetId)
+
+        withAnimation(POTagsTheme.springEmerge) {
+            progress = 1
+        }
+
+        transitionTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(360))
+            guard let self, !Task.isCancelled, self.transitionToken == token else { return }
+            var finishInstant = Transaction()
+            finishInstant.disablesAnimations = true
+            withTransaction(finishInstant) {
+                self.phase = .idle
+                self.activeAssetId = nil
+                self.heroImage = nil
+                self.originRect = nil
+                self.targetRect = nil
+                self.progress = 0
+            }
+        }
+    }
+
+    public func closeLightboxWithHero(
+        store: AppStore,
+        reduceMotion: Bool
+    ) {
+        guard let assetId = store.lightboxAssetId else {
+            store.closeLightbox()
+            return
+        }
+
+        guard !reduceMotion,
+              !store.isSystemFullScreen,
+              !store.isImmersivePreview,
+              let endRect = originFrame(for: assetId),
+              detailContentRect.width > 120,
+              detailContentRect.height > 120,
+              let cachedImg = cachedImage(for: assetId, store: store) else {
+            cancelTransition()
+            store.closeLightbox()
+            return
+        }
+
+        transitionTask?.cancel()
+        transitionToken &+= 1
+        let token = transitionToken
+
+        var instant = Transaction()
+        instant.disablesAnimations = true
+        withTransaction(instant) {
+            activeAssetId = assetId
+            originRect = endRect
+            targetRect = detailContentRect
+            heroImage = cachedImg
+            progress = 1
+            phase = .collapsing
+        }
+
+        store.closeLightbox()
+
+        withAnimation(POTagsTheme.springRecede) {
+            progress = 0
+        }
+
+        transitionTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled, self.transitionToken == token else { return }
+            var finishInstant = Transaction()
+            finishInstant.disablesAnimations = true
+            withTransaction(finishInstant) {
+                self.phase = .idle
+                self.activeAssetId = nil
+                self.heroImage = nil
+                self.originRect = nil
+                self.targetRect = nil
+                self.progress = 0
+            }
+        }
+    }
+
+    public func cancelTransition() {
+        transitionTask?.cancel()
+        transitionTask = nil
+        transitionToken &+= 1
+        phase = .idle
+        activeAssetId = nil
+        heroImage = nil
+        originRect = nil
+        targetRect = nil
+        progress = 0
+    }
+
+    private func cachedImage(for assetId: String, store: AppStore) -> CGImage? {
+        guard let path = store.fastPreviewPath(for: assetId) else {
+            return nil
+        }
+        return ThumbnailCache.shared.cachedMemoryImage(
+            for: path,
+            maxPixelSize: store.preferences.lightboxQuality.maxPixelSize,
+            fallbackPixelSize: 360
+        )
+    }
+}

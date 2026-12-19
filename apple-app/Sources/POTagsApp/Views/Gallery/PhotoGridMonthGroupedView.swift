@@ -3,6 +3,8 @@ import POTagsCore
 
 /// Apple Photos 极简风格按月份分段照片墙（读取 `AppStore` 缓存分桶，零每帧重复 O(N) 计算）
 struct PhotoGridMonthGroupedView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(HeroTransitionState.self) private var heroState: HeroTransitionState?
     @Bindable var store: AppStore
     let columns: [GridItem]
     let hasTopBanner: Bool
@@ -16,6 +18,8 @@ struct PhotoGridMonthGroupedView: View {
     let onDragWillBegin: () -> Void
     let onPrimaryTap: (String) -> Void
     let onToggleSelect: (String) -> Void
+    var stickyHeaderState: GridStickyHeaderState? = nil
+    var anchorTracker: GridScrollAnchorTracker? = nil
 
     @ViewState private var visibleBucketLimit: Int = 8
 
@@ -31,72 +35,26 @@ struct PhotoGridMonthGroupedView: View {
         let thumbBucket = store.thumbnailBucketPixelSize
         let blurEnabled = store.preferences.enableSensitiveContentBlur
         let vaultState = store.vaultState
+        let bucketSignature = allBuckets.map(\.id)
 
         LazyVStack(alignment: .leading, spacing: 24) {
             ForEach(displayedBuckets) { bucket in
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(bucket.title)
-                            .font(POTagsTheme.fontTitle3)
-                            .tracking(-0.3)
-                            .monospacedDigit()
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        Text("\(bucket.items.count)")
-                            .font(POTagsTheme.fontFootnote)
-                            .monospacedDigit()
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 4)
+                    MonthBucketHeaderRow(
+                        bucketId: bucket.id,
+                        title: bucket.title,
+                        count: bucket.items.count,
+                        stickyHeaderState: stickyHeaderState
+                    )
 
                     LazyVGrid(columns: columns, spacing: 2) {
                         ForEach(bucket.items) { item in
-                            PhotoGridCell(
-                                item: item,
-                                thumbnailPixelSize: thumbBucket,
-                                selectionState: store.selectionState,
-                                preferences: store.preferences,
-                                isViewingUserAlbum: isViewingUserAlbum,
-                                isViewingPerson: currentPersonId != nil,
-                                isViewingPrivacyReview: isViewingPrivacyReview,
-                                isCompactCell: isCompactCell,
-                                isSensitiveProtected: blurEnabled && item.isSensitiveBlurred && !vaultState.isSensitiveRevealed(item.assetId),
-                                searchMatch: activeSearchMatches?[item.assetId],
-                                dragFileURLsProvider: { dragURLsProvider(item) },
-                                onDragInteractionActive: onDragInteractionActive,
-                                onDragWillBegin: onDragWillBegin,
-                                onPrimaryTap: { onPrimaryTap(item.assetId) },
-                                onToggleSelect: { onToggleSelect(item.assetId) },
-                                onToggleFavorite: { Task { await store.toggleFavorite(assetId: item.assetId) } },
-                                onOpenLightbox: { store.openLightbox(assetId: item.assetId) },
-                                onRevealInFinder: { Task { await store.revealInFinder(assetId: item.assetId) } },
-                                onExport: {
-                                    if !store.selectionState.isSelected(item.assetId) {
-                                        store.selectionState.selectSingle(item.assetId)
-                                    }
-                                    store.exportInitialTab = 0
-                                    store.showExportSheet = true
-                                },
-                                onRemoveFromAlbum: {
-                                    Task { await store.removeAssetsFromCurrentAlbum(contextTargets(for: item.assetId)) }
-                                },
-                                onRemoveFromPerson: currentPersonId.map { pid in
-                                    { Task { await store.unassignAssetFromPerson(assetId: item.assetId, personId: pid) } }
-                                },
-                                onMoveToVault: {
-                                    Task { await store.requestMoveAssetsToVault(contextTargets(for: item.assetId)) }
-                                },
-                                onMarkPrivacySafe: isViewingPrivacyReview ? {
-                                    Task { await store.markAssetsPrivacySafe(contextTargets(for: item.assetId)) }
-                                } : nil,
-                                addToAlbumMenu: {
-                                    AnyView(LazyAddToAlbumMenu(store: store, fallbackAssetId: item.assetId))
-                                }
+                            gridCell(
+                                for: item,
+                                thumbBucket: thumbBucket,
+                                blurEnabled: blurEnabled,
+                                vaultState: vaultState
                             )
-                            .equatable()
-                            .onAppear {
-                                store.prefetchAround(assetId: item.assetId)
-                            }
                         }
                     }
                     .transaction { $0.animation = nil }
@@ -110,11 +68,129 @@ struct PhotoGridMonthGroupedView: View {
                 }
             }
         }
+        .onAppear {
+            stickyHeaderState?.syncBuckets(allBuckets.map { ($0.id, $0.title) })
+        }
+        .onChange(of: bucketSignature) { _, _ in
+            stickyHeaderState?.syncBuckets(allBuckets.map { ($0.id, $0.title) })
+        }
         .onChange(of: store.gridRefreshNonce) { _, _ in
             visibleBucketLimit = 8
+            stickyHeaderState?.reset()
         }
         .padding(.horizontal, 10)
         .padding(.top, hasTopBanner ? 4 : 76)
         .padding(.bottom, 84)
+    }
+
+    @ViewBuilder
+    private func gridCell(
+        for item: AssetGridItem,
+        thumbBucket: Int,
+        blurEnabled: Bool,
+        vaultState: VaultState
+    ) -> some View {
+        PhotoGridCell(
+            item: item,
+            thumbnailPixelSize: thumbBucket,
+            selectionState: store.selectionState,
+            preferences: store.preferences,
+            isViewingUserAlbum: isViewingUserAlbum,
+            isViewingPerson: currentPersonId != nil,
+            isViewingPrivacyReview: isViewingPrivacyReview,
+            isCompactCell: isCompactCell,
+            isSensitiveProtected: blurEnabled && item.isSensitiveBlurred && !vaultState.isSensitiveRevealed(item.assetId),
+            searchMatch: activeSearchMatches?[item.assetId],
+            dragFileURLsProvider: { dragURLsProvider(item) },
+            onDragInteractionActive: onDragInteractionActive,
+            onDragWillBegin: onDragWillBegin,
+            onPrimaryTap: { onPrimaryTap(item.assetId) },
+            onToggleSelect: { onToggleSelect(item.assetId) },
+            onToggleFavorite: { Task { await store.toggleFavorite(assetId: item.assetId) } },
+            onOpenLightbox: {
+                if let heroState {
+                    heroState.openLightboxWithHero(assetId: item.assetId, store: store, reduceMotion: reduceMotion)
+                } else {
+                    store.openLightbox(assetId: item.assetId)
+                }
+            },
+            onRevealInFinder: { Task { await store.revealInFinder(assetId: item.assetId) } },
+            onExport: {
+                if !store.selectionState.isSelected(item.assetId) {
+                    store.selectionState.selectSingle(item.assetId)
+                }
+                store.exportInitialTab = 0
+                store.showExportSheet = true
+            },
+            onRemoveFromAlbum: {
+                Task { await store.removeAssetsFromCurrentAlbum(contextTargets(for: item.assetId)) }
+            },
+            onRemoveFromPerson: currentPersonId.map { pid in
+                { Task { await store.unassignAssetFromPerson(assetId: item.assetId, personId: pid) } }
+            },
+            onMoveToVault: {
+                Task { await store.requestMoveAssetsToVault(contextTargets(for: item.assetId)) }
+            },
+            onMarkPrivacySafe: isViewingPrivacyReview ? {
+                Task { await store.markAssetsPrivacySafe(contextTargets(for: item.assetId)) }
+            } : nil,
+            addToAlbumMenu: {
+                AnyView(LazyAddToAlbumMenu(store: store, fallbackAssetId: item.assetId))
+            }
+        )
+        .equatable()
+        .id(item.assetId)
+        .onAppear {
+            anchorTracker?.markAppeared(item.assetId)
+            store.prefetchAround(assetId: item.assetId)
+        }
+        .onDisappear {
+            anchorTracker?.markDisappeared(item.assetId)
+        }
+    }
+}
+
+/// Isolated month section header row so only the tiny header row fades and reports
+/// viewport position as it hands off into the floating top header bar.
+private struct MonthBucketHeaderRow: View {
+    let bucketId: String
+    let title: String
+    let count: Int
+    let stickyHeaderState: GridStickyHeaderState?
+
+    @ViewState private var headerOpacity: Double = 1.0
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title)
+                .font(POTagsTheme.fontTitle3)
+                .tracking(-0.3)
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+            Spacer()
+            Text("\(count)")
+                .font(POTagsTheme.fontFootnote)
+                .monospacedDigit()
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, 4)
+        .opacity(headerOpacity)
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("photoGridViewport")).minY } action: { minY in
+            stickyHeaderState?.updateHeaderMinY(minY, for: bucketId, threshold: 56)
+            let fade: Double
+            if minY >= 90 {
+                fade = 1.0
+            } else if minY <= 62 {
+                fade = 0.0
+            } else {
+                fade = Double((minY - 62) / 28)
+            }
+            if abs(headerOpacity - fade) > 0.02 {
+                headerOpacity = fade
+            }
+        }
+        .onDisappear {
+            stickyHeaderState?.removeHeaderMinY(for: bucketId)
+        }
     }
 }

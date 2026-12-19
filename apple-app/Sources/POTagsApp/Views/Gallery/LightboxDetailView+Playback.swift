@@ -46,7 +46,7 @@ extension LightboxDetailView {
         currentZoomScale = 1.0
         isActivelyZooming = false
 
-        let fastPath = store.localFilePathMap[targetId] ?? store.allFilePathMap[targetId]
+        let fastPath = store.fastPreviewPath(for: targetId)
         if let fastPath {
             let primarySize = asset.mediaKind == .video ? 512 : detailPixels
             let cachedHi = ThumbnailCache.shared.cachedMemoryImage(for: fastPath, maxPixelSize: primarySize)
@@ -58,6 +58,11 @@ extension LightboxDetailView {
             highResImage = nil
             previewImage = nil
             loadedAssetId = targetId
+        }
+
+        if (asset.mediaKind == .video || !store.searchHighlightState.activeQuery.isEmpty),
+           store.selectionState.validDetail(for: targetId) == nil {
+            store.triggerSelectedAssetDetailRefresh()
         }
 
         if asset.mediaKind == .video {

@@ -159,6 +159,68 @@ pub(crate) fn cancel_scans_for_detached_root(
     Ok(())
 }
 
+/// 在移除监听目录或清空索引后收敛库内全部后台任务，防止无目录/无资产时残留 running 僵尸任务。
+pub(crate) fn reconcile_jobs_after_root_detach(
+    tx: &rusqlite::Transaction<'_>,
+    library_id: &str,
+    now: &str,
+    idle_label: &str,
+) -> Result<usize> {
+    let remaining_roots: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM watch_roots WHERE library_id = ?1",
+        [library_id],
+        |r| r.get(0),
+    )?;
+    let remaining_active_assets: i64 = tx.query_row(
+        "SELECT COUNT(DISTINCT a.asset_id) FROM logical_assets a
+         JOIN file_instances f ON f.asset_id = a.asset_id
+         JOIN watch_roots r ON r.root_id = f.watch_root_id
+         WHERE r.library_id = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none'",
+        [library_id],
+        |r| r.get(0),
+    )?;
+    if remaining_roots == 0 {
+        tx.execute(
+            "DELETE FROM job_checkpoints WHERE library_id = ?1
+               AND (job_type = 'quick_scan' OR job_type GLOB 'quick_scan:*')",
+            [library_id],
+        )?;
+        let updated = tx.execute(
+            "UPDATE background_jobs
+             SET status = 'completed', total_items = 0, processed_items = 0, failed_items = 0,
+                 error_message = NULL, current_item_label = ?1, updated_at = ?2
+             WHERE library_id = ?3
+               AND (status IN ('queued', 'running', 'paused', 'failed') OR total_items > 0)",
+            params![idle_label, now, library_id],
+        )?;
+        return Ok(updated);
+    }
+    if remaining_active_assets == 0 {
+        // 仍有其他监听目录（可能尚在暂停/待首扫），绝不能误删兄弟目录的 quick_scan 断点
+        let updated = tx.execute(
+            "UPDATE background_jobs
+             SET status = 'completed', total_items = 0, processed_items = 0, failed_items = 0,
+                 error_message = NULL, current_item_label = ?1, updated_at = ?2
+             WHERE library_id = ?3
+               AND job_type IN ('blake3_hash', 'thumbnail_gen', 'ocr_extract', 'ai_provenance', 'semantic_embed')
+               AND (status IN ('queued', 'running', 'paused', 'failed') OR total_items > 0)",
+            params![idle_label, now, library_id],
+        )?;
+        return Ok(updated);
+    }
+    let updated = tx.execute(
+        "UPDATE background_jobs
+         SET total_items = ?1,
+             processed_items = MIN(processed_items, ?1),
+             updated_at = ?2
+         WHERE library_id = ?3
+           AND job_type IN ('blake3_hash', 'thumbnail_gen', 'ocr_extract', 'ai_provenance', 'semantic_embed')
+           AND total_items > ?1",
+        params![remaining_active_assets, now, library_id],
+    )?;
+    Ok(updated)
+}
+
 pub fn list_checkpoints_json(conn: &Connection, library_id: &str) -> Vec<Value> {
     let Ok(mut stmt) = conn.prepare(
         "SELECT job_type, phase, processed_items, total_items, updated_at

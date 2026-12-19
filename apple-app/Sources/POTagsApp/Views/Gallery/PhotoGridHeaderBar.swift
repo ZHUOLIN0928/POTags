@@ -11,6 +11,9 @@ struct PhotoGridHeaderBar: View {
     @Bindable var store: AppStore
     let onBackFromPerson: (() -> Void)?
     let leadingSafeInset: CGFloat
+    var stickyHeaderState: GridStickyHeaderState? = nil
+    var isStickyMonthEnabled: Bool = false
+    var containerWidth: CGFloat = 1040
 
     @ViewState private var showFilterPopover: Bool = false
     @ViewState private var showDensityPopover: Bool = false
@@ -35,13 +38,13 @@ struct PhotoGridHeaderBar: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(store.currentHeaderTitle)
-                            .font(POTagsTheme.fontTitle2)
-                            .tracking(-0.4)
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .offset(y: (onBackFromPerson != nil && !headerTitleAppeared && !reduceMotion) ? 12 : 0)
-                            .opacity((onBackFromPerson != nil && !headerTitleAppeared) ? 0 : 1)
+                        HeaderDynamicTitleView(
+                            defaultTitle: store.currentHeaderTitle,
+                            stickyHeaderState: stickyHeaderState,
+                            isStickyMonthEnabled: isStickyMonthEnabled
+                        )
+                        .offset(y: (onBackFromPerson != nil && !headerTitleAppeared && !reduceMotion) ? 12 : 0)
+                        .opacity((onBackFromPerson != nil && !headerTitleAppeared) ? 0 : 1)
 
                         HStack(spacing: 8) {
                             let isSearching = !store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -88,17 +91,21 @@ struct PhotoGridHeaderBar: View {
                                 } else {
                                     Text("暂无项目")
                                 }
+                                if store.isInitialScanning {
+                                    Text(" · 后台扫描中…")
+                                        .foregroundStyle(Color.accentColor)
+                                }
                             }
-                            .font(POTagsTheme.fontFootnote)
+                            .font(POTagsTheme.fontFootnoteMedium)
                             .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.80 : 0.72))
+                            .shadow(color: colorScheme == .dark ? .black.opacity(0.45) : .white.opacity(0.85), radius: 2, y: 0.5)
                             .lineLimit(1)
 
                             SelectionCountBadge(selectionState: store.selectionState)
                         }
                         .frame(height: 18)
                     }
-                    .clipped()
                     .allowsHitTesting(false)
                 }
 
@@ -213,7 +220,7 @@ struct PhotoGridHeaderBar: View {
                             .frame(width: 1, height: 1)
                             .offset(y: 8)
                             .popover(isPresented: $showDensityPopover, arrowEdge: .bottom) {
-                                GridDensityPopoverView(store: store, isPresented: $showDensityPopover)
+                                GridDensityPopoverView(store: store, isPresented: $showDensityPopover, containerWidth: containerWidth)
                             }
                     }
 
@@ -241,6 +248,48 @@ struct PhotoGridHeaderBar: View {
             }
         }
         .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+/// Isolated header title observer with continuous scroll-driven push-up replacement.
+private struct HeaderDynamicTitleView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let defaultTitle: String
+    let stickyHeaderState: GridStickyHeaderState?
+    let isStickyMonthEnabled: Bool
+
+    var body: some View {
+        let activeMonth = isStickyMonthEnabled ? stickyHeaderState?.activeMonthTitle : nil
+        let incomingMonth = isStickyMonthEnabled ? stickyHeaderState?.incomingMonthTitle : nil
+        let progress: CGFloat = (isStickyMonthEnabled && !reduceMotion) ? (stickyHeaderState?.pushProgress ?? 0) : 0
+        let currentTitle = activeMonth ?? defaultTitle
+        let rowHeight: CGFloat = 32
+        let textShadowColor = colorScheme == .dark ? Color.black.opacity(0.45) : Color.white.opacity(0.85)
+
+        ZStack(alignment: .leading) {
+            Text(currentTitle)
+                .font(POTagsTheme.fontTitle2)
+                .tracking(-0.4)
+                .foregroundStyle(.primary)
+                .shadow(color: textShadowColor, radius: 2, y: 0.5)
+                .lineLimit(1)
+                .offset(y: incomingMonth != nil ? -progress * rowHeight : 0)
+                .opacity(incomingMonth != nil ? Double(max(0, 1 - progress * 1.15)) : 1)
+
+            if let incomingMonth, progress > 0.02 {
+                Text(incomingMonth)
+                    .font(POTagsTheme.fontTitle2)
+                    .tracking(-0.4)
+                    .foregroundStyle(.primary)
+                    .shadow(color: textShadowColor, radius: 2, y: 0.5)
+                    .lineLimit(1)
+                    .offset(y: (1 - progress) * rowHeight)
+                    .opacity(Double(min(1, progress * 1.15)))
+            }
+        }
+        .frame(height: rowHeight, alignment: .leading)
+        .clipped()
     }
 }
 
