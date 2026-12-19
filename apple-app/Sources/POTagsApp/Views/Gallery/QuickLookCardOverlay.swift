@@ -15,6 +15,7 @@ struct QuickLookCardOverlay: View {
 
     @ViewState private var previewImage: CGImage?
     @ViewState private var loadedAssetId: String = ""
+    @ViewState private var resolvedVideoPath: String?
 
     private var activeDetail: AssetsDetailResult? { store.selectionState.validDetail(for: asset.assetId) }
     private var presentation: AssetDetailPresentation { AssetDetailPresentation(asset: asset, detail: activeDetail) }
@@ -64,11 +65,12 @@ struct QuickLookCardOverlay: View {
             let cardWidth = mediaWidth + infoWidth + 0.5
             let targetCenter = CGPoint(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
             let origin = originFrame.flatMap { $0.width > 12 && $0.height > 12 ? $0 : nil }
-            let collapsedOffsetX: CGFloat = origin.map { $0.midX - targetCenter.x } ?? 0
-            let collapsedOffsetY: CGFloat = origin.map { $0.midY - targetCenter.y } ?? 0
-            let collapsedScaleX: CGFloat = origin.map { max(0.14, min(0.85, $0.width / max(1, cardWidth))) } ?? 0.90
-            let collapsedScaleY: CGFloat = origin.map { max(0.14, min(0.85, $0.height / max(1, cardHeight))) } ?? 0.90
-            let collapsedScale = max(collapsedScaleX, collapsedScaleY)
+            let mediaCenterWhenExpanded = CGPoint(x: targetCenter.x - infoWidth * 0.5, y: targetCenter.y)
+            let collapsedOffsetX: CGFloat = origin.map { $0.midX - mediaCenterWhenExpanded.x } ?? 0
+            let collapsedOffsetY: CGFloat = origin.map { $0.midY - mediaCenterWhenExpanded.y } ?? 0
+            let collapsedScaleX: CGFloat = origin.map { max(0.12, min(0.85, $0.width / max(1, mediaWidth))) } ?? 0.90
+            let collapsedScaleY: CGFloat = origin.map { max(0.12, min(0.85, $0.height / max(1, cardHeight))) } ?? 0.90
+            let collapsedScale = min(collapsedScaleX, collapsedScaleY)
 
             ZStack {
                 HStack(spacing: 0) {
@@ -77,21 +79,23 @@ struct QuickLookCardOverlay: View {
                     Rectangle()
                         .fill(POTagsTheme.hairline(for: colorScheme))
                         .frame(width: 0.5, height: cardHeight)
+                        .opacity(isExpanded ? 1 : 0)
 
                     infoStrip(width: infoWidth, height: cardHeight)
+                        .opacity(isExpanded ? 1 : 0)
                 }
                 .frame(width: cardWidth, height: cardHeight)
-                .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(POTagsTheme.surface(for: colorScheme)))
-                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(POTagsTheme.hairline(for: colorScheme), lineWidth: 0.8))
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.18), radius: 20, x: 0, y: 10)
+                .background(RoundedRectangle(cornerRadius: isExpanded ? 22 : 10, style: .continuous).fill(POTagsTheme.surface(for: colorScheme)))
+                .overlay(RoundedRectangle(cornerRadius: isExpanded ? 22 : 10, style: .continuous).strokeBorder(POTagsTheme.hairline(for: colorScheme), lineWidth: 0.8))
+                .clipShape(RoundedRectangle(cornerRadius: isExpanded ? 22 : 10, style: .continuous))
+                .shadow(color: Color.black.opacity(isExpanded ? (colorScheme == .dark ? 0.42 : 0.18) : 0.04), radius: isExpanded ? 22 : 6, x: 0, y: isExpanded ? 10 : 2)
                 .compositingGroup()
                 .scaleEffect(isExpanded || reduceMotion ? 1.0 : collapsedScale)
                 .offset(
                     x: (isExpanded || reduceMotion) ? 0 : collapsedOffsetX,
                     y: (isExpanded || reduceMotion) ? 0 : collapsedOffsetY
                 )
-                .opacity(isExpanded ? 1.0 : 0.0)
+                .opacity(origin != nil ? (isExpanded ? 1.0 : 0.96) : (isExpanded ? 1.0 : 0.0))
                 .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .onTapGesture {}
             }
@@ -106,7 +110,10 @@ struct QuickLookCardOverlay: View {
         ZStack {
             Color(hex: 0x0F0F11)
 
-            if let img = (loadedAssetId == asset.assetId ? previewImage : nil) ?? cachedFastImage() {
+            if asset.mediaKind == .video, let videoPath = resolvedVideoPath ?? store.fastPreviewPath(for: asset.assetId), asset.isOnline {
+                QuickLookInlineVideoPlayer(filePath: videoPath, isSensitiveProtected: isSensitiveProtected)
+                    .frame(width: width, height: height)
+            } else if let img = (loadedAssetId == asset.assetId ? previewImage : nil) ?? cachedFastImage() {
                 Image(decorative: img, scale: 1.0)
                     .resizable()
                     .scaledToFill()
@@ -135,24 +142,6 @@ struct QuickLookCardOverlay: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .background(Capsule(style: .continuous).fill(Color.black.opacity(0.52)))
-            } else if asset.mediaKind == .video {
-                VStack(spacing: 6) {
-                    Image(systemName: "play.fill")
-                        .font(POTagsTheme.iconActionLarge)
-                        .foregroundStyle(Color.white)
-                        .frame(width: 56, height: 56)
-                        .background(Circle().fill(Color.black.opacity(0.48)))
-                    if let dur = POTagsFormatters.videoDuration(asset.durationMs) {
-                        Text(dur)
-                            .font(POTagsTheme.fontCaptionSemibold)
-                            .monospacedDigit()
-                            .foregroundStyle(Color.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 3)
-                            .background(Capsule(style: .continuous).fill(Color.black.opacity(0.52)))
-                    }
-                }
-                .allowsHitTesting(false)
             } else if asset.mediaKind == .livePhoto {
                 VStack {
                     HStack {
@@ -352,14 +341,18 @@ struct QuickLookCardOverlay: View {
     private func loadPreview() async {
         let targetId = asset.assetId
         loadedAssetId = targetId
+        resolvedVideoPath = asset.mediaKind == .video ? store.fastPreviewPath(for: targetId) : nil
         previewImage = cachedFastImage()
         let path = await store.resolveLocalFilePath(for: targetId)
         guard !Task.isCancelled, asset.assetId == targetId else { return }
         if let path {
-            let maxPx = asset.mediaKind == .video ? 960 : 1600
-            let hi = await ThumbnailCache.shared.thumbnail(for: path, mediaKind: asset.mediaKind, maxPixelSize: maxPx, priority: .visible)
-            guard !Task.isCancelled, asset.assetId == targetId else { return }
-            if let hi { previewImage = hi }
+            if asset.mediaKind == .video {
+                resolvedVideoPath = path
+            } else {
+                let hi = await ThumbnailCache.shared.thumbnail(for: path, mediaKind: asset.mediaKind, maxPixelSize: 1600, priority: .visible)
+                guard !Task.isCancelled, asset.assetId == targetId else { return }
+                if let hi { previewImage = hi }
+            }
         }
         if store.selectionState.validDetail(for: targetId) == nil { store.triggerSelectedAssetDetailRefresh() }
     }

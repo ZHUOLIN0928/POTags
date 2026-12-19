@@ -83,50 +83,22 @@ public struct PhotoPlacesMapView: View {
                 }
             }
 
-            // 顶部渐进模糊 + 标题与高频地点快跳浮栏
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("地点")
-                            .font(POTagsTheme.fontTitle2)
-                            .tracking(-0.4)
-                        if !entries.isEmpty {
-                            Text("\(entries.count) 项 · \(topPlaces.count) 个地区")
-                                .font(POTagsTheme.fontFootnote)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .nativeLiquidGlassPanel(cornerRadius: 16)
-
-                    Spacer()
-
+            // 顶部单行横向浮栏：地点计数胶囊 + 横向快跳城市标签 + 地图切换控件
+            HStack(spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("地点")
+                        .font(POTagsTheme.fontTitle3)
+                        .tracking(-0.3)
                     if !entries.isEmpty {
-                        LiquidGlassSegmentedControl(
-                            options: Array(PhotoMapStyleOption.allCases),
-                            selected: mapStyleOption,
-                            height: 32,
-                            horizontalPadding: 12,
-                            label: { $0.rawValue },
-                            onSelect: { mapStyleOption = $0 }
-                        )
-
-                        Button {
-                            fitAllEntries(entries)
-                        } label: {
-                            Image(systemName: "scope")
-                                .font(POTagsTheme.iconRegular)
-                        }
-                        .buttonStyle(FloatingGlassControlButtonStyle(size: 34))
-                        .accessibilityLabel("显示全部地点")
-                        .help("显示全部地点")
+                        Text("\(entries.count) 项 · \(topPlaces.count) 个地区")
+                            .font(POTagsTheme.fontFootnote)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .padding(.leading, 24 + leadingSafeInset)
-                .padding(.trailing, 24)
-                .padding(.top, 14)
+                .padding(.horizontal, 14)
+                .frame(height: 36)
+                .nativeLiquidGlassCapsule(interactive: false, clear: false)
 
                 if !topPlaces.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -148,18 +120,44 @@ public struct PhotoPlacesMapView: View {
                                     .padding(.horizontal, 11)
                                     .padding(.vertical, 6)
                                 }
-                                .buttonStyle(FloatingGlassControlButtonStyle(size: 30))
+                                .buttonStyle(FloatingGlassControlButtonStyle(size: 32))
                             }
                         }
-                        .padding(.leading, 24 + leadingSafeInset)
-                        .padding(.trailing, 24)
                     }
+                    .frame(maxWidth: .infinity)
+                } else {
+                    Spacer()
+                }
+
+                if !entries.isEmpty {
+                    LiquidGlassSegmentedControl(
+                        options: Array(PhotoMapStyleOption.allCases),
+                        selected: mapStyleOption,
+                        height: 32,
+                        horizontalPadding: 12,
+                        label: { $0.rawValue },
+                        onSelect: { mapStyleOption = $0 }
+                    )
+
+                    Button {
+                        fitAllEntries(entries)
+                    } label: {
+                        Image(systemName: "scope")
+                            .font(POTagsTheme.iconRegular)
+                    }
+                    .buttonStyle(FloatingGlassControlButtonStyle(size: 34))
+                    .accessibilityLabel("显示全部地点")
+                    .help("显示全部地点")
                 }
             }
+            .padding(.leading, 24 + leadingSafeInset)
+            .padding(.trailing, 24)
+            .padding(.top, 14)
+            .padding(.bottom, 8)
             .background(
                 ZStack(alignment: .top) {
-                    ProgressiveTopEdgeBlur(height: 112)
-                    TopBarWindowDragGuard().frame(height: 68)
+                    ProgressiveTopEdgeBlur(height: 76)
+                    TopBarWindowDragGuard().frame(height: 60)
                 }
                 .allowsHitTesting(false)
             )

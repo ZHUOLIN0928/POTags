@@ -98,21 +98,14 @@ struct PhotoGridHeaderBar: View {
                             }
                             .font(POTagsTheme.fontFootnoteMedium)
                             .monospacedDigit()
-                            .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.82 : 0.72))
+                            .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.80 : 0.72))
+                            .shadow(color: colorScheme == .dark ? .black.opacity(0.45) : .white.opacity(0.85), radius: 2, y: 0.5)
                             .lineLimit(1)
 
                             SelectionCountBadge(selectionState: store.selectionState)
                         }
                         .frame(height: 18)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(.ultraThinMaterial)
-                            .opacity(colorScheme == .dark ? 0.72 : 0.86)
-                    )
-                    .clipped()
                     .allowsHitTesting(false)
                 }
 
@@ -260,6 +253,7 @@ struct PhotoGridHeaderBar: View {
 
 /// Isolated header title observer with continuous scroll-driven push-up replacement.
 private struct HeaderDynamicTitleView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let defaultTitle: String
     let stickyHeaderState: GridStickyHeaderState?
@@ -270,25 +264,28 @@ private struct HeaderDynamicTitleView: View {
         let incomingMonth = isStickyMonthEnabled ? stickyHeaderState?.incomingMonthTitle : nil
         let progress: CGFloat = (isStickyMonthEnabled && !reduceMotion) ? (stickyHeaderState?.pushProgress ?? 0) : 0
         let currentTitle = activeMonth ?? defaultTitle
-        let rowHeight: CGFloat = 26
+        let rowHeight: CGFloat = 32
+        let textShadowColor = colorScheme == .dark ? Color.black.opacity(0.45) : Color.white.opacity(0.85)
 
         ZStack(alignment: .leading) {
             Text(currentTitle)
                 .font(POTagsTheme.fontTitle2)
                 .tracking(-0.4)
                 .foregroundStyle(.primary)
+                .shadow(color: textShadowColor, radius: 2, y: 0.5)
                 .lineLimit(1)
                 .offset(y: incomingMonth != nil ? -progress * rowHeight : 0)
-                .opacity(incomingMonth != nil ? Double(1 - progress * 0.75) : 1)
+                .opacity(incomingMonth != nil ? Double(max(0, 1 - progress * 1.15)) : 1)
 
-            if let incomingMonth, progress > 0.01 {
+            if let incomingMonth, progress > 0.02 {
                 Text(incomingMonth)
                     .font(POTagsTheme.fontTitle2)
                     .tracking(-0.4)
                     .foregroundStyle(.primary)
+                    .shadow(color: textShadowColor, radius: 2, y: 0.5)
                     .lineLimit(1)
                     .offset(y: (1 - progress) * rowHeight)
-                    .opacity(Double(0.25 + progress * 0.75))
+                    .opacity(Double(min(1, progress * 1.15)))
             }
         }
         .frame(height: rowHeight, alignment: .leading)

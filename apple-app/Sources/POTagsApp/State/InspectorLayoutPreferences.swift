@@ -106,6 +106,16 @@ public final class InspectorLayoutPreferences {
         orderedSections = copy
     }
 
+    public func moveSection(_ source: InspectorSectionKind, to destination: InspectorSectionKind) {
+        guard source != destination,
+              let fromIdx = orderedSections.firstIndex(of: source),
+              let toIdx = orderedSections.firstIndex(of: destination) else { return }
+        var copy = orderedSections
+        let moved = copy.remove(at: fromIdx)
+        copy.insert(moved, at: toIdx)
+        orderedSections = copy
+    }
+
     public func ensureVisible(_ section: InspectorSectionKind) {
         if hiddenSections.contains(section) {
             hiddenSections.remove(section)

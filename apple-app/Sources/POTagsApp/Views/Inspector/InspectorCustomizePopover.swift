@@ -1,9 +1,12 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// 右侧检视器自定义面板：支持勾选各信息卡片显隐、调整上下顺序与恢复默认
+/// 右侧检视器自定义面板：支持 6 点拖拽把柄直接排序、勾选显隐与即时恢复默认
 struct InspectorCustomizePopover: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let layout: InspectorLayoutPreferences
+
+    @ViewState private var draggingSection: InspectorSectionKind?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -19,15 +22,12 @@ struct InspectorCustomizePopover: View {
                 .buttonStyle(InlineTextButtonStyle())
             }
 
-            Text("勾选要显示的模块，并调整排列顺序。")
-                .font(POTagsTheme.fontCaption)
-                .foregroundStyle(.secondary)
-
             Divider().opacity(0.4)
 
             VStack(spacing: 4) {
-                ForEach(Array(layout.orderedSections.enumerated()), id: \.element.id) { index, section in
+                ForEach(layout.orderedSections) { section in
                     let isShown = layout.isVisible(section)
+                    let isDragging = draggingSection == section
                     HStack(spacing: 8) {
                         Button {
                             withAnimation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion)) {
@@ -52,36 +52,70 @@ struct InspectorCustomizePopover: View {
                         }
                         .buttonStyle(SubtleCardButtonStyle(cornerRadius: 8, isSelected: false, fillWhenIdle: false))
 
-                        HStack(spacing: 2) {
-                            Button {
-                                withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
-                                    layout.moveSection(section, direction: -1)
-                                }
-                            } label: {
-                                Image(systemName: "chevron.up")
-                                    .font(POTagsTheme.iconMicro)
-                            }
-                            .buttonStyle(GhostIconButtonStyle(size: 22))
-                            .disabled(index == 0)
-                            .help("上移")
-
-                            Button {
-                                withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
-                                    layout.moveSection(section, direction: 1)
-                                }
-                            } label: {
-                                Image(systemName: "chevron.down")
-                                    .font(POTagsTheme.iconMicro)
-                            }
-                            .buttonStyle(GhostIconButtonStyle(size: 22))
-                            .disabled(index == layout.orderedSections.count - 1)
-                            .help("下移")
-                        }
+                        SixDotDragHandle()
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                            .help("拖动调整顺序")
                     }
+                    .opacity(isDragging ? 0.45 : 1.0)
+                    .onDrag {
+                        draggingSection = section
+                        return NSItemProvider(object: section.rawValue as NSString)
+                    }
+                    .onDrop(
+                        of: [UTType.text],
+                        delegate: InspectorSectionDropDelegate(
+                            target: section,
+                            layout: layout,
+                            draggingSection: $draggingSection,
+                            reduceMotion: reduceMotion
+                        )
+                    )
                 }
             }
         }
         .padding(14)
-        .frame(width: 280)
+        .frame(width: 264)
+    }
+}
+
+/// 原生 6 点（2×3）拖拽把柄图标
+private struct SixDotDragHandle: View {
+    var body: some View {
+        VStack(spacing: 2.5) {
+            ForEach(0..<3, id: \.self) { _ in
+                HStack(spacing: 2.5) {
+                    Circle().frame(width: 2.5, height: 2.5)
+                    Circle().frame(width: 2.5, height: 2.5)
+                }
+            }
+        }
+        .frame(width: 14, height: 18)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct InspectorSectionDropDelegate: DropDelegate {
+    let target: InspectorSectionKind
+    let layout: InspectorLayoutPreferences
+    @Binding var draggingSection: InspectorSectionKind?
+    let reduceMotion: Bool
+
+    func dropEntered(info: DropInfo) {
+        guard let source = draggingSection, source != target else { return }
+        withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+            layout.moveSection(source, to: target)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggingSection = nil
+        return true
     }
 }

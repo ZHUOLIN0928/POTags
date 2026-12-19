@@ -135,19 +135,10 @@ private struct NativeLiquidGlassCapsuleModifier: ViewModifier {
 }
 
 private struct NativeLiquidGlassPanelModifier: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
     let cornerRadius: CGFloat
 
     func body(content: Content) -> some View {
         content
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(
-                        colorScheme == .dark
-                            ? Color(hex: 0x161618).opacity(0.76)
-                            : Color.white.opacity(0.80)
-                    )
-            )
             .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
     }
 }

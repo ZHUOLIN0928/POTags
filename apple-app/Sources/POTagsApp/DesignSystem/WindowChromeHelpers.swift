@@ -317,6 +317,12 @@ public struct OverlayScrollerStyleEnforcer: NSViewRepresentable {
             if !sv.autohidesScrollers {
                 sv.autohidesScrollers = true
             }
+            if !(sv.verticalScroller is ThinTransparentOverlayScroller) {
+                let thin = ThinTransparentOverlayScroller()
+                thin.scrollerStyle = .overlay
+                thin.controlSize = .small
+                sv.verticalScroller = thin
+            }
             if topInset > 0 {
                 let target = NSEdgeInsets(top: topInset, left: 0, bottom: 8, right: 0)
                 if abs(sv.scrollerInsets.top - target.top) > 0.5 {
@@ -345,6 +351,31 @@ public struct OverlayScrollerStyleEnforcer: NSViewRepresentable {
             }
             return nil
         }
+    }
+}
+
+/// 极细、完全透明轨道的原生悬浮滚动条（零实体灰槽背景，细巧半透明胶囊滑块）
+private final class ThinTransparentOverlayScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+
+    override class func scrollerWidth(for controlSize: NSControl.ControlSize, scrollerStyle: NSScroller.Style) -> CGFloat {
+        10
+    }
+
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {
+        // 完全透明轨道，绝不绘制不透明灰槽
+    }
+
+    override func drawKnob() {
+        let knobRect = rect(for: .knob)
+        guard knobRect.height > 4 else { return }
+        let width: CGFloat = 5.0
+        let x = knobRect.maxX - width - 2.5
+        let insetRect = NSRect(x: x, y: knobRect.minY + 2, width: width, height: max(18, knobRect.height - 4))
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let color = isDark ? NSColor.white.withAlphaComponent(0.36) : NSColor.black.withAlphaComponent(0.28)
+        color.setFill()
+        NSBezierPath(roundedRect: insetRect, xRadius: width * 0.5, yRadius: width * 0.5).fill()
     }
 }
 

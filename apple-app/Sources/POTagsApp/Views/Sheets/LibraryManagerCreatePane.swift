@@ -6,10 +6,10 @@ struct LibraryManagerCreatePane: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable var store: AppStore
 
+    @Binding var name: String
     let onCancel: () -> Void
     let onCreated: (String) -> Void
 
-    @ViewState private var name: String = "我的资源库"
     @ViewState private var dbDir: String = ""
     @ViewState private var rootPaths: [String] = []
     @ViewState private var isCreating: Bool = false

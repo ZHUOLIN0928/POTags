@@ -176,14 +176,14 @@ private struct MonthBucketHeaderRow: View {
         .padding(.horizontal, 4)
         .opacity(headerOpacity)
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("photoGridViewport")).minY } action: { minY in
-            stickyHeaderState?.updateHeaderMinY(minY, for: bucketId, threshold: 54)
+            stickyHeaderState?.updateHeaderMinY(minY, for: bucketId, threshold: 56)
             let fade: Double
-            if minY >= 72 {
+            if minY >= 90 {
                 fade = 1.0
-            } else if minY <= 44 {
+            } else if minY <= 62 {
                 fade = 0.0
             } else {
-                fade = Double((minY - 44) / 28)
+                fade = Double((minY - 62) / 28)
             }
             if abs(headerOpacity - fade) > 0.02 {
                 headerOpacity = fade

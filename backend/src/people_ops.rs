@@ -16,10 +16,10 @@ impl Engine {
         self.with_read_conn(|conn| {
             ensure_library_conn(conn, lib_id)?;
 
-            // 单遍窗口函数选拔封面与人脸框 + 聚合统计，消除原每人物 3 次关联子查询（3*N -> 1 遍扫描）
+            // 单遍窗口函数选拔封面（优先静照避免视频帧缺省）与人脸框 + 聚合统计
             let sql = "WITH visible_obs AS (
                            SELECT i.identity_id,
-                                  COALESCE(NULLIF(trim(i.display_name), ''), '人物 ' || substr(replace(i.identity_id, 'person-auto-', ''), 1, 4)) AS name,
+                                  NULLIF(trim(i.display_name), '') AS custom_name,
                                   COALESCE(pr.is_favorite, 0) AS is_fav,
                                   COALESCE(pr.is_hidden, 0) AS is_hidden,
                                   o.asset_id,
@@ -27,6 +27,7 @@ impl Engine {
                                   ROW_NUMBER() OVER (
                                       PARTITION BY i.identity_id
                                       ORDER BY CASE WHEN o.asset_id = pr.cover_asset_id THEN 0 ELSE 1 END,
+                                               CASE WHEN a.media_kind = 'photo' THEN 0 ELSE 1 END,
                                                COALESCE(o.is_user_confirmed, 0) DESC,
                                                COALESCE(o.quality_score, 0.0) DESC,
                                                o.confidence DESC,
@@ -44,7 +45,7 @@ impl Engine {
                            FROM visible_obs
                            GROUP BY identity_id
                        )
-                       SELECT v.identity_id, v.name, v.is_fav, v.is_hidden, c.cnt, v.asset_id, v.bbox_json
+                       SELECT v.identity_id, v.custom_name, v.is_fav, v.is_hidden, c.cnt, v.asset_id, v.bbox_json
                        FROM visible_obs v
                        JOIN counts c ON c.identity_id = v.identity_id
                        WHERE v.rn = 1 AND c.cnt > 0
@@ -52,10 +53,11 @@ impl Engine {
             let mut stmt = conn.prepare(sql)?;
             let mut people = Vec::new();
             let mut hidden_count = 0usize;
+            let mut unnamed_seq = 0usize;
             let mut rows = stmt.query([lib_id])?;
             while let Some(row) = rows.next()? {
                 let pid: String = row.get(0)?;
-                let name: String = row.get(1)?;
+                let custom_name: Option<String> = row.get(1)?;
                 let is_fav = row.get::<_, i64>(2)? != 0;
                 let is_hidden = row.get::<_, i64>(3)? != 0;
                 let count: i64 = row.get(4)?;
@@ -67,6 +69,13 @@ impl Engine {
                         continue;
                     }
                 }
+                let name = match custom_name {
+                    Some(n) => n,
+                    None => {
+                        unnamed_seq += 1;
+                        format!("人物 {}", unnamed_seq)
+                    }
+                };
                 let cover_bbox = bbox_raw
                     .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                     .unwrap_or(Value::Null);

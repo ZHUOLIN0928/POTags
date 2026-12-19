@@ -229,8 +229,8 @@ public struct PhotoGridView: View {
                         }
                         guard oldCols != newCols, !reduceMotion else { return }
                         var instant = Transaction(); instant.disablesAnimations = true
-                        withTransaction(instant) { zoomMorphScale = newCols < oldCols ? 0.94 : 1.06 }
-                        withAnimation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion)) { zoomMorphScale = 1.0 }
+                        withTransaction(instant) { zoomMorphScale = newCols < oldCols ? 0.965 : 1.035; filterFadeOpacity = 0.92 }
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.92)) { zoomMorphScale = 1.0; filterFadeOpacity = 1.0 }
                     }
                     .onChange(of: store.gridRefreshNonce) { _, _ in displayedGridLimit = 400; stickyHeaderState.reset(); anchorTracker.reset() }
                     .onChange(of: store.preferences.groupByMonth) { _, enabled in if !enabled { stickyHeaderState.reset() } }

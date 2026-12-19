@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import POTagsCore
 
-/// 沉浸式人物复核面板：全幅专辑封面质感背景 + 人脸位置圆圈高亮标注 + 底部极简确认操作
+/// 沉浸式人物复核面板：全幅模糊专辑封面光晕背景 + 人脸位置圆圈高亮标注 + 顶栏固定可关闭 + 底部双按钮确认
 public struct PersonConfirmMoreSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -32,30 +32,28 @@ public struct PersonConfirmMoreSheetView: View {
     }
 
     public var body: some View {
-        ZStack {
-            ambientBackdrop
+        VStack(spacing: 0) {
+            topBar
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 10)
 
-            VStack(spacing: 0) {
-                topBar
-                    .padding(.horizontal, 22)
-                    .padding(.top, 18)
-                    .padding(.bottom, 12)
-
-                if isLoading {
-                    VStack(spacing: 12) {
-                        ProgressView()
-                            .controlSize(.regular)
-                            .tint(.white)
-                    }
+            if isLoading {
+                ProgressView()
+                    .controlSize(.regular)
+                    .tint(.white)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let candidate = currentCandidate {
-                    immersiveStage(candidate)
-                } else {
-                    doneStateView
-                }
+            } else if let candidate = currentCandidate {
+                immersiveStage(candidate)
+            } else {
+                doneStateView
             }
         }
-        .frame(width: 560, height: 640)
+        .frame(width: 560, height: 620)
+        .background {
+            ambientBackdrop
+        }
+        .clipped()
         .preferredColorScheme(.dark)
         .task(id: personId) {
             isLoading = true
@@ -69,23 +67,26 @@ public struct PersonConfirmMoreSheetView: View {
         }
     }
 
+    /// 严格置于 `.background` 中并被裁切，绝不反向撑爆弹窗尺寸把顶栏关窗按钮挤出视野
     private var ambientBackdrop: some View {
         ZStack {
-            Color(hex: 0x0B0B0D)
+            Color(hex: 0x121216)
             if let previewImage {
                 Image(decorative: previewImage, scale: 1.0)
                     .resizable()
                     .scaledToFill()
-                    .blur(radius: 52)
-                    .saturation(1.25)
-                    .opacity(0.42)
+                    .frame(width: 640, height: 700)
+                    .blur(radius: 48)
+                    .saturation(1.45)
+                    .brightness(-0.08)
+                    .opacity(0.78)
                     .clipped()
             }
             LinearGradient(
                 colors: [
                     Color.black.opacity(0.32),
-                    Color.black.opacity(0.18),
-                    Color.black.opacity(0.76)
+                    Color.black.opacity(0.12),
+                    Color.black.opacity(0.56)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -95,28 +96,37 @@ public struct PersonConfirmMoreSheetView: View {
     }
 
     private var topBar: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
+        HStack(alignment: .center, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(personName)
                     .font(POTagsTheme.fontTitle3)
                     .foregroundStyle(.white)
+                    .lineLimit(1)
                 if !isLoading && currentCandidate != nil {
                     Text("\(currentIndex + 1) / \(candidates.count)")
                         .font(POTagsTheme.fontFootnoteMedium)
                         .monospacedDigit()
-                        .foregroundStyle(.white.opacity(0.68))
+                        .foregroundStyle(.white.opacity(0.72))
                 }
             }
             Spacer()
+            if !isLoading && currentCandidate != nil {
+                Button("跳过") {
+                    advance()
+                }
+                .buttonStyle(QuietSecondaryButtonStyle())
+                .disabled(isSubmitting)
+            }
             Button("完成") {
                 dismiss()
             }
             .buttonStyle(QuietSecondaryButtonStyle())
+            .keyboardShortcut(.cancelAction)
         }
     }
 
     private func immersiveStage(_ candidate: FaceReviewCandidate) -> some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 16) {
             GeometryReader { geo in
                 ZStack {
                     if let previewImage {
@@ -129,9 +139,9 @@ public struct PersonConfirmMoreSheetView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .strokeBorder(.white.opacity(0.14), lineWidth: 1)
+                                    .strokeBorder(.white.opacity(0.18), lineWidth: 1)
                             )
-                            .shadow(color: .black.opacity(0.42), radius: 24, y: 12)
+                            .shadow(color: .black.opacity(0.38), radius: 22, y: 10)
                             .position(x: fittedRect.midX, y: fittedRect.midY)
 
                         if let bbox = candidate.bbox {
@@ -145,12 +155,13 @@ public struct PersonConfirmMoreSheetView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, 22)
 
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
                 Text("圈出的是「\(personName)」吗？")
-                    .font(POTagsTheme.fontTitle3)
+                    .font(POTagsTheme.fontBodyStrong)
                     .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
 
                 HStack(spacing: 12) {
                     Button {
@@ -166,17 +177,6 @@ public struct PersonConfirmMoreSheetView: View {
                     .keyboardShortcut("n", modifiers: [])
 
                     Button {
-                        advance()
-                    } label: {
-                        Text("跳过")
-                            .font(POTagsTheme.fontBodyMedium)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                    }
-                    .buttonStyle(InlineTextButtonStyle())
-                    .disabled(isSubmitting)
-
-                    Button {
                         Task { await handleDecision(confirm: true, candidate: candidate) }
                     } label: {
                         Label("是", systemImage: "checkmark")
@@ -189,8 +189,8 @@ public struct PersonConfirmMoreSheetView: View {
                     .keyboardShortcut("y", modifiers: [])
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 24)
+            .padding(.horizontal, 22)
+            .padding(.bottom, 20)
         }
     }
 

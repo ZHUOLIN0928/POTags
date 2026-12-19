@@ -150,6 +150,7 @@ public extension AppStore {
         _ = try? await rpcBackend.jobsSetPolicy(JobsSetPolicyParams(libraryId: resolvedLibId, policy: initialPolicy))
         await syncPerformanceConfigToDaemon()
         await refreshAll()
+        startBackgroundAppleGeocoding()
         await refreshJobs()
         ensureJobTickerRunning()
         await analysisCache.configure(directoryPath: stdDbDir)

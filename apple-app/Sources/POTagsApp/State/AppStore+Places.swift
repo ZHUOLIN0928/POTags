@@ -53,7 +53,7 @@ public final class PlacesIndexState {
                 latitude: coord.latitude,
                 longitude: coord.longitude
             )
-            let name = rawLabel.map { LocationGeoService.shortPlaceName(from: $0) } ?? "未解析区域"
+            let name = rawLabel.map { LocationGeoService.shortPlaceName(from: $0) } ?? "解析中"
             var b = buckets[name] ?? Bucket()
             b.count += 1
             b.sumLat += coord.latitude
@@ -251,7 +251,7 @@ public extension AppStore {
         placesState.geocodingTask?.cancel()
         placesState.geocodingTask = nil
         rebuildPlacesIndex()
-        guard dataSourceMode == .localFolder, !placesState.geotaggedItems.isEmpty else { return }
+        guard !placesState.geotaggedItems.isEmpty else { return }
         let dbDir = activeLibraryDbDir
         let libraryID = activeLibraryId
         let geoCache = AppleGeoPlacemarkCache()
@@ -272,7 +272,7 @@ public extension AppStore {
             var fetchedCount = 0
             for cell in plan.pending {
                 guard !Task.isCancelled, self?.activeLibraryId == libraryID,
-                      self?.activeLibraryDbDir == dbDir, self?.dataSourceMode == .localFolder else { return }
+                      self?.activeLibraryDbDir == dbDir else { return }
                 if let resolved = await geoCache.reverseGeocode(cell.coordinate) {
                     guard !Task.isCancelled else { return }
                     for id in cell.ids { batch[id] = resolved }
@@ -285,7 +285,7 @@ public extension AppStore {
                         await geoCache.flush()
                     }
                 }
-                do { try await Task.sleep(for: .milliseconds(1300)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
             }
             if !batch.isEmpty {
                 await self?.applyGeocodedLocationUpdates(batch, libraryID: libraryID, dbDir: dbDir)
@@ -297,11 +297,13 @@ public extension AppStore {
 
     private func applyGeocodedLocationUpdates(_ updates: [String: String], libraryID: String, dbDir: String) async {
         guard !Task.isCancelled, activeLibraryId == libraryID,
-              activeLibraryDbDir == dbDir, dataSourceMode == .localFolder else { return }
-        await localBackend.updateAssetLocationLabels(updates, forLibrary: libraryID)
+              activeLibraryDbDir == dbDir else { return }
+        if dataSourceMode == .localFolder {
+            await localBackend.updateAssetLocationLabels(updates, forLibrary: libraryID)
+        }
         // MainActor may have switched libraries while the backend was busy.
         guard !Task.isCancelled, activeLibraryId == libraryID,
-              activeLibraryDbDir == dbDir, dataSourceMode == .localFolder else { return }
+              activeLibraryDbDir == dbDir else { return }
         for (aid, label) in updates {
             if let i = cachedAllAssetIndexById[aid], cachedAllAssets.indices.contains(i), cachedAllAssets[i].assetId == aid {
                 cachedAllAssets[i].setResolvedPlace(label)
