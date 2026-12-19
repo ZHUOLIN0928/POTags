@@ -22,6 +22,7 @@ const MAX_SEQ_LEN: usize = 64;
 
 struct VisionEngine {
     session: Session,
+    is_cpu_only: bool,
 }
 
 struct TextEngine {
@@ -30,6 +31,7 @@ struct TextEngine {
 }
 
 static VISION_SLOT: ModelSlot<VisionEngine> = ModelSlot::new();
+static VISION_CPU_SLOT: ModelSlot<VisionEngine> = ModelSlot::new();
 static TEXT_SLOT: ModelSlot<TextEngine> = ModelSlot::new();
 static TEXT_QUERY_CACHE: OnceLock<Mutex<VecDeque<(String, Vec<f32>)>>> = OnceLock::new();
 const TEXT_CACHE_CAP: usize = 256;
@@ -55,11 +57,13 @@ pub fn text_available() -> bool {
 }
 
 pub fn is_loaded() -> bool {
-    VISION_SLOT.is_loaded() || TEXT_SLOT.is_loaded()
+    VISION_SLOT.is_loaded() || VISION_CPU_SLOT.is_loaded() || TEXT_SLOT.is_loaded()
 }
 
 pub fn unload_if_idle(ttl: Duration) -> usize {
-    usize::from(VISION_SLOT.unload_if_idle(ttl)) + usize::from(TEXT_SLOT.unload_if_idle(ttl))
+    usize::from(VISION_SLOT.unload_if_idle(ttl))
+        + usize::from(VISION_CPU_SLOT.unload_if_idle(ttl))
+        + usize::from(TEXT_SLOT.unload_if_idle(ttl))
 }
 
 pub fn force_unload() -> usize {
@@ -67,26 +71,89 @@ pub fn force_unload() -> usize {
         cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     crate::semantic_tags::clear_lexicon_cache();
-    usize::from(VISION_SLOT.force_unload()) + usize::from(TEXT_SLOT.force_unload())
+    usize::from(VISION_SLOT.force_unload())
+        + usize::from(VISION_CPU_SLOT.force_unload())
+        + usize::from(TEXT_SLOT.force_unload())
 }
 
 pub fn embed_image(preview: &RgbImage) -> Result<Vec<f32>> {
     let input = preprocess_vit_224(preview);
-    VISION_SLOT.with_model(load_vision, |engine| run_vision_single(engine, input))
+    let mut already_cpu = false;
+    let primary = VISION_SLOT.with_model(load_vision, |engine| {
+        already_cpu = engine.is_cpu_only;
+        run_vision_single(engine, input.clone())
+    });
+    match primary {
+        Ok(vec) => Ok(vec),
+        Err(err) if already_cpu => Err(err),
+        Err(err) => {
+            eprintln!("[siglip2] 视觉主会话推理失败，回退 CPU INT8 重试: {err:#}");
+            VISION_CPU_SLOT.with_model(load_vision_cpu, |cpu| run_vision_single(cpu, input))
+        }
+    }
 }
 
 /// 批量 SigLIP2 图像向量推理（复用外部并行预处理好的 224x224 CatmullRom 张量，单锁连跑 batch=1 防止 ORT CPU ViT 内存池因 N>1 暴涨至 4GB+）。
+/// 若 CoreML EP 发生 FP16 溢出（NaN/Inf）或运行时错误，自动对失败项回退 CPU INT8 重试。
 pub fn embed_images_batch(tensors: &[&[f32]]) -> Result<Vec<Option<Vec<f32>>>> {
     if tensors.is_empty() {
         return Ok(Vec::new());
     }
-    VISION_SLOT.with_model(load_vision, |engine| {
-        let mut results = Vec::with_capacity(tensors.len());
-        for t in tensors {
-            results.push(run_vision_single(engine, t.to_vec()).ok());
+    let mut results: Vec<Option<Vec<f32>>> = vec![None; tensors.len()];
+    let mut failed: Vec<(usize, String)> = Vec::new();
+    let mut already_cpu = false;
+    let primary_err = VISION_SLOT
+        .with_model(load_vision, |engine| {
+            already_cpu = engine.is_cpu_only;
+            for (idx, t) in tensors.iter().enumerate() {
+                match run_vision_single(engine, t.to_vec()) {
+                    Ok(vec) => results[idx] = Some(vec),
+                    Err(err) => failed.push((idx, err.to_string())),
+                }
+            }
+            Ok(())
+        })
+        .err();
+
+    let retry_indices: Vec<usize> = if let Some(err) = primary_err {
+        eprintln!(
+            "[siglip2] 视觉主会话不可用，回退 CPU INT8 整批重试 ({} 张): {err:#}",
+            tensors.len()
+        );
+        (0..tensors.len()).collect()
+    } else if !already_cpu && !failed.is_empty() {
+        failed.iter().map(|(idx, _)| *idx).collect()
+    } else {
+        if !failed.is_empty() {
+            eprintln!("[siglip2] CPU 视觉推理失败 {} 张，示例: {}", failed.len(), failed[0].1);
         }
-        Ok(results)
-    })
+        return Ok(results);
+    };
+
+    let mut recovered = 0usize;
+    let mut first_cpu_err: Option<String> = None;
+    let cpu_res = VISION_CPU_SLOT.with_model(load_vision_cpu, |cpu| {
+        for &idx in &retry_indices {
+            match run_vision_single(cpu, tensors[idx].to_vec()) {
+                Ok(vec) => { results[idx] = Some(vec); recovered += 1; }
+                Err(err) if first_cpu_err.is_none() => first_cpu_err = Some(err.to_string()),
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    });
+    match cpu_res {
+        Ok(()) => {
+            let tail = first_cpu_err.map(|e| format!("，剩余失败示例: {e}")).unwrap_or_default();
+            eprintln!("[siglip2] CPU INT8 回退完成: 恢复 {}/{} 张{tail}", recovered, retry_indices.len());
+            Ok(results)
+        }
+        Err(cpu_err) if results.iter().any(Option::is_some) => {
+            eprintln!("[siglip2] CPU INT8 回退会话加载失败（保留已成功结果）: {cpu_err:#}");
+            Ok(results)
+        }
+        Err(cpu_err) => Err(cpu_err),
+    }
 }
 
 fn run_vision_single(engine: &mut VisionEngine, input: Vec<f32>) -> Result<Vec<f32>> {
@@ -168,21 +235,24 @@ fn load_cpu_int8_session(path: &std::path::Path, model_name: &str) -> Result<Ses
         .with_context(|| format!("载入 {model_name} INT8 CPU 会话失败: {}", path.display()))
 }
 
+fn load_vision_cpu() -> Result<VisionEngine> {
+    let path = siglip2_file("vision_model_int8.onnx");
+    let session = load_cpu_int8_session(&path, "SigLIP2 Vision CPU Fallback")?;
+    Ok(VisionEngine { session, is_cpu_only: true })
+}
+
 fn load_vision() -> Result<VisionEngine> {
     let path = siglip2_file("vision_model_int8.onnx");
-    let force_cpu = std::env::var("POTAGS_VIT_EP")
-        .map(|v| v.eq_ignore_ascii_case("cpu"))
-        .unwrap_or(false);
+    let force_cpu = std::env::var("POTAGS_VIT_EP").map(|v| v.eq_ignore_ascii_case("cpu")).unwrap_or(false);
     // Apple Silicon 实测 CoreML EP（带外置盘 ort-cache）使 20 图全管线提速 3.12x（44.45s -> 14.27s），
     // 且语义检索结果与 CPU 100% 一致；若环境不支持 CoreML 则自动无缝回退 CPU INT8。
-    let session = if !force_cpu {
-        crate::onnx_analysis::load_coreml_session(&path, "SigLIP2 Vision")
-            .map(|(s, _)| s)
-            .or_else(|_| load_cpu_int8_session(&path, "SigLIP2 Vision"))?
-    } else {
-        load_cpu_int8_session(&path, "SigLIP2 Vision")?
-    };
-    Ok(VisionEngine { session })
+    if !force_cpu {
+        if let Ok((session, _)) = crate::onnx_analysis::load_coreml_session(&path, "SigLIP2 Vision") {
+            return Ok(VisionEngine { session, is_cpu_only: false });
+        }
+    }
+    let session = load_cpu_int8_session(&path, "SigLIP2 Vision")?;
+    Ok(VisionEngine { session, is_cpu_only: true })
 }
 
 fn load_text() -> Result<TextEngine> {
@@ -273,5 +343,24 @@ mod tests {
         assert_eq!(blob.len(), 16);
         let decoded = decode_f32_blob(&blob);
         assert!((dot_product(&a, &decoded) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn normalize_l2_rejects_nan_inf_and_zero() {
+        assert!(normalize_l2(vec![f32::NAN, 1.0]).is_err());
+        assert!(normalize_l2(vec![f32::INFINITY, 1.0]).is_err());
+        assert!(normalize_l2(vec![f32::NEG_INFINITY, 1.0]).is_err());
+        assert!(normalize_l2(vec![0.0, 0.0]).is_err());
+        assert!(normalize_l2(vec![]).is_err());
+    }
+
+    #[test]
+    fn unload_helpers_handle_all_slots_safely() {
+        let _ = unload_if_idle(Duration::ZERO);
+        let _ = force_unload();
+        assert!(!VISION_SLOT.is_loaded());
+        assert!(!VISION_CPU_SLOT.is_loaded());
+        assert!(!TEXT_SLOT.is_loaded());
+        assert!(!is_loaded());
     }
 }

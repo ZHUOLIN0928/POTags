@@ -11,6 +11,9 @@ struct PhotoGridHeaderBar: View {
     @Bindable var store: AppStore
     let onBackFromPerson: (() -> Void)?
     let leadingSafeInset: CGFloat
+    var stickyHeaderState: GridStickyHeaderState? = nil
+    var isStickyMonthEnabled: Bool = false
+    var containerWidth: CGFloat = 1040
 
     @ViewState private var showFilterPopover: Bool = false
     @ViewState private var showDensityPopover: Bool = false
@@ -35,13 +38,13 @@ struct PhotoGridHeaderBar: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(store.currentHeaderTitle)
-                            .font(POTagsTheme.fontTitle2)
-                            .tracking(-0.4)
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .offset(y: (onBackFromPerson != nil && !headerTitleAppeared && !reduceMotion) ? 12 : 0)
-                            .opacity((onBackFromPerson != nil && !headerTitleAppeared) ? 0 : 1)
+                        HeaderDynamicTitleView(
+                            defaultTitle: store.currentHeaderTitle,
+                            stickyHeaderState: stickyHeaderState,
+                            isStickyMonthEnabled: isStickyMonthEnabled
+                        )
+                        .offset(y: (onBackFromPerson != nil && !headerTitleAppeared && !reduceMotion) ? 12 : 0)
+                        .opacity((onBackFromPerson != nil && !headerTitleAppeared) ? 0 : 1)
 
                         HStack(spacing: 8) {
                             let isSearching = !store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -217,7 +220,7 @@ struct PhotoGridHeaderBar: View {
                             .frame(width: 1, height: 1)
                             .offset(y: 8)
                             .popover(isPresented: $showDensityPopover, arrowEdge: .bottom) {
-                                GridDensityPopoverView(store: store, isPresented: $showDensityPopover)
+                                GridDensityPopoverView(store: store, isPresented: $showDensityPopover, containerWidth: containerWidth)
                             }
                     }
 
@@ -245,6 +248,36 @@ struct PhotoGridHeaderBar: View {
             }
         }
         .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+/// Isolated header title observer so scroll-driven month handoffs only redraw this text.
+private struct HeaderDynamicTitleView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let defaultTitle: String
+    let stickyHeaderState: GridStickyHeaderState?
+    let isStickyMonthEnabled: Bool
+
+    var body: some View {
+        let activeMonth = isStickyMonthEnabled ? stickyHeaderState?.activeMonthTitle : nil
+        let effectiveTitle = activeMonth ?? defaultTitle
+        ZStack(alignment: .leading) {
+            Text(effectiveTitle)
+                .id(effectiveTitle)
+                .font(POTagsTheme.fontTitle2)
+                .tracking(-0.4)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .asymmetric(
+                            insertion: .opacity.combined(with: .offset(y: 6)),
+                            removal: .opacity.combined(with: .offset(y: -6))
+                        )
+                )
+        }
+        .animation(POTagsTheme.motion(POTagsTheme.springQuickFade, reduceMotion: reduceMotion), value: effectiveTitle)
     }
 }
 

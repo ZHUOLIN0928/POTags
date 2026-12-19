@@ -1,11 +1,54 @@
 import SwiftUI
 import POTagsCore
 
-/// 网格密度调节弹窗：滑块 + 图标微调 + 四档快捷预设（零换行拥挤）
+/// 网格密度调节弹窗：滑块采用草稿值 + 列数分桶与 110ms 节流提交，避免拖拽高频重建 LazyVGrid
 struct GridDensityPopoverView: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var store: AppStore
     @Binding var isPresented: Bool
+    var containerWidth: CGFloat = 1040
+
+    @ViewState private var draftSize: Double = 152
+    @ViewState private var isDraggingSlider: Bool = false
+    @ViewState private var lastCommitAt: CFAbsoluteTime = 0
+    @ViewState private var pendingCommitTask: Task<Void, Never>?
+
+    private func targetColumnCount(for size: Double) -> Int {
+        max(2, Int((max(240, containerWidth - 20) + 2) / (size + 2)))
+    }
+
+    private func snappedSize(forColumns cols: Int) -> Double {
+        max(72, min(280, floor((max(240, containerWidth - 20) + 2) / Double(max(2, cols)) - 2)))
+    }
+
+    private func commitGridSize(_ value: Double) {
+        let clamped = max(72, min(280, value))
+        guard abs(store.gridItemSize - clamped) > 0.5 else { return }
+        lastCommitAt = CFAbsoluteTimeGetCurrent()
+        store.gridItemSize = clamped
+    }
+
+    private func scheduleDraftCommit(_ value: Double) {
+        let currentCols = targetColumnCount(for: store.gridItemSize)
+        let targetCols = targetColumnCount(for: value)
+        guard targetCols != currentCols || abs(value - store.gridItemSize) >= 24 else { return }
+        let elapsed = CFAbsoluteTimeGetCurrent() - lastCommitAt
+        if elapsed >= 0.11 {
+            pendingCommitTask?.cancel()
+            pendingCommitTask = nil
+            commitGridSize(snappedSize(forColumns: targetCols))
+        } else {
+            pendingCommitTask?.cancel()
+            let waitMs = max(12, Int((0.11 - elapsed) * 1000))
+            pendingCommitTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(waitMs))
+                guard !Task.isCancelled else { return }
+                let latestCols = targetColumnCount(for: draftSize)
+                if latestCols != targetColumnCount(for: store.gridItemSize) {
+                    commitGridSize(snappedSize(forColumns: latestCols))
+                }
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -14,7 +57,7 @@ struct GridDensityPopoverView: View {
                     .font(POTagsTheme.fontCaptionSemibold)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(Int(store.gridItemSize)) pt")
+                Text("\(Int(draftSize)) pt")
                     .font(POTagsTheme.fontMicro)
                     .monospacedDigit()
                     .foregroundStyle(.tertiary)
@@ -24,30 +67,45 @@ struct GridDensityPopoverView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion)) {
-                        store.gridItemSize = max(72, store.gridItemSize - 24)
-                    }
+                    let next = max(72, draftSize - 24)
+                    draftSize = next
+                    commitGridSize(next)
                 } label: {
                     Image(systemName: "square.grid.3x3")
                         .font(POTagsTheme.iconSmall)
                 }
                 .buttonStyle(GhostIconButtonStyle(size: 26))
-                .disabled(store.gridItemSize <= 72)
+                .disabled(draftSize <= 72)
                 .help("缩小 (⌘-)")
 
-                Slider(value: $store.gridItemSize, in: 72...280)
-                    .controlSize(.small)
+                Slider(
+                    value: $draftSize,
+                    in: 72...280,
+                    onEditingChanged: { editing in
+                        isDraggingSlider = editing
+                        if !editing {
+                            pendingCommitTask?.cancel()
+                            pendingCommitTask = nil
+                            commitGridSize(draftSize)
+                        }
+                    }
+                )
+                .controlSize(.small)
+                .onChange(of: draftSize) { _, newValue in
+                    guard isDraggingSlider else { return }
+                    scheduleDraftCommit(newValue)
+                }
 
                 Button {
-                    withAnimation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion)) {
-                        store.gridItemSize = min(280, store.gridItemSize + 24)
-                    }
+                    let next = min(280, draftSize + 24)
+                    draftSize = next
+                    commitGridSize(next)
                 } label: {
                     Image(systemName: "square.grid.2x2")
                         .font(POTagsTheme.iconSmall)
                 }
                 .buttonStyle(GhostIconButtonStyle(size: 26))
-                .disabled(store.gridItemSize >= 280)
+                .disabled(draftSize >= 280)
                 .help("放大 (⌘+)")
             }
             .padding(.horizontal, 4)
@@ -55,10 +113,10 @@ struct GridDensityPopoverView: View {
             Divider().opacity(0.4).padding(.vertical, 2)
 
             VStack(spacing: 2) {
-                densityRow(title: "超紧凑", size: 92, isActive: store.gridItemSize <= 108)
-                densityRow(title: "紧凑", size: 128, isActive: store.gridItemSize > 108 && store.gridItemSize <= 152)
-                densityRow(title: "标准", size: 176, isActive: store.gridItemSize > 152 && store.gridItemSize < 216)
-                densityRow(title: "大预览", size: 244, isActive: store.gridItemSize >= 216)
+                densityRow(title: "超紧凑", size: 92, isActive: draftSize <= 108)
+                densityRow(title: "紧凑", size: 128, isActive: draftSize > 108 && draftSize <= 152)
+                densityRow(title: "标准", size: 176, isActive: draftSize > 152 && draftSize < 216)
+                densityRow(title: "大预览", size: 244, isActive: draftSize >= 216)
             }
 
             Divider().opacity(0.4).padding(.vertical, 2)
@@ -73,13 +131,22 @@ struct GridDensityPopoverView: View {
         }
         .padding(14)
         .frame(width: 236)
+        .onAppear { draftSize = store.gridItemSize }
+        .onChange(of: store.gridItemSize) { _, newValue in
+            if !isDraggingSlider && abs(draftSize - newValue) > 0.5 {
+                draftSize = newValue
+            }
+        }
+        .onDisappear {
+            pendingCommitTask?.cancel()
+            pendingCommitTask = nil
+        }
     }
 
     private func densityRow(title: String, size: Double, isActive: Bool) -> some View {
         Button {
-            withAnimation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion)) {
-                store.gridItemSize = size
-            }
+            draftSize = size
+            commitGridSize(size)
             isPresented = false
         } label: {
             HStack {

@@ -4,6 +4,7 @@ import POTagsCore
 
 /// Isolated QuickLook + Spacebar monitor host so MainWorkspaceView.body never reads heroState.quickLookAssetId.
 struct QuickLookOverlayHost: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let store: AppStore
     let heroState: HeroTransitionState
@@ -12,28 +13,42 @@ struct QuickLookOverlayHost: View {
     var body: some View {
         let isWorkspaceActive = store.launchPhase == .workspace && !store.isLightboxOpen
         let qlAsset = heroState.quickLookAssetId.flatMap { store.assetIndexById[$0].map { store.assets[$0] } }
+        let dismiss = {
+            withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) {
+                heroState.closeQuickLook()
+            }
+        }
         ZStack {
             if isWorkspaceActive, let qlAsset {
+                Color.black.opacity(colorScheme == .dark ? 0.44 : 0.30)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: dismiss)
+                    .transition(.opacity)
+                    .zIndex(0)
+
                 QuickLookCardOverlay(
                     store: store,
                     asset: qlAsset,
-                    onDismiss: { withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) { heroState.closeQuickLook() } },
+                    onDismiss: dismiss,
                     onOpenDetail: { heroState.openLightboxWithHero(assetId: $0, store: store, reduceMotion: reduceMotion) }
                 )
-                .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
+                .zIndex(1)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(isWorkspaceActive && qlAsset != nil)
         .background(
             SpacebarQuickLookMonitor(
                 isActive: isWorkspaceActive && isGalleryActive,
                 activeQuickLookAssetId: qlAsset?.assetId,
-                targetAssetIdProvider: { store.selectionState.primarySelectedAssetId ?? heroState.hoveredAssetId },
+                targetAssetIdProvider: { heroState.hoveredAssetId ?? store.selectionState.primarySelectedAssetId },
                 onOpen: { assetId in
                     withAnimation(POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion)) { heroState.openQuickLook(assetId: assetId, store: store) }
                     store.selectionState.focusSingle(assetId)
                 },
-                onClose: { withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) { heroState.closeQuickLook() } },
+                onClose: dismiss,
                 onStepSelection: { delta in
                     store.moveSelection(delta: delta)
                     if let nextId = store.selectionState.primarySelectedAssetId { heroState.openQuickLook(assetId: nextId, store: store) }
@@ -89,11 +104,6 @@ struct QuickLookCardOverlay: View {
             let mediaWidth = floor(cardWidth * 0.72)
 
             ZStack {
-                Color.black.opacity(colorScheme == .dark ? 0.44 : 0.30)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: onDismiss)
-
                 HStack(spacing: 0) {
                     mediaPane(width: mediaWidth, height: cardHeight)
 

@@ -18,6 +18,8 @@ public struct PhotoGridView: View {
     @ViewState private var containerWidth: CGFloat = 1040
     @ViewState private var pinchStartSize: Double?
     @ViewState private var pinchVisualScale: CGFloat = 1.0
+    @ViewState private var zoomMorphScale: CGFloat = 1.0
+    @ViewState private var stickyHeaderState = GridStickyHeaderState()
     @ViewState private var lastZoomStepAt: CFAbsoluteTime = 0
     @ViewState private var filterFadeOpacity: Double = 1.0
     @ViewState private var layoutMetrics = PhotoGridLayoutMetrics()
@@ -113,9 +115,10 @@ public struct PhotoGridView: View {
                                     activeSearchMatches: activeSearchMatches, dragURLsProvider: { dragURLs(for: $0) },
                                     onDragInteractionActive: { handleDragInteractionActive($0) },
                                     onDragWillBegin: { cancelMarquee() }, onPrimaryTap: { handlePrimaryTap(assetId: $0) },
-                                    onToggleSelect: { isGridFocused = true; store.handleGridSelection(assetId: $0, commandPressed: true, shiftPressed: false) }
+                                    onToggleSelect: { isGridFocused = true; store.handleGridSelection(assetId: $0, commandPressed: true, shiftPressed: false) },
+                                    stickyHeaderState: stickyHeaderState
                                 )
-                                .scaleEffect(reduceMotion ? 1.0 : pinchVisualScale, anchor: .top)
+                                .scaleEffect(reduceMotion ? 1.0 : (pinchVisualScale * zoomMorphScale), anchor: .top)
                                 .opacity(filterFadeOpacity)
                                 .transition(.opacity)
                             } else if !store.gridItems.isEmpty {
@@ -166,18 +169,16 @@ public struct PhotoGridView: View {
                                         }
                                     }
                                 }
+                                .transaction { $0.animation = nil }
                                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("photoGridSpace")) } action: { rect in
                                     if rect.width > 120 {
                                         layoutMetrics.gridOrigin = rect.origin; layoutMetrics.gridWidth = rect.width
                                         layoutMetrics.columnCount = max(2, Int((rect.width + 2) / (store.gridItemSize + 2)))
                                     }
                                 }
-                                .scaleEffect(reduceMotion ? 1.0 : pinchVisualScale, anchor: .top)
-                                .opacity(filterFadeOpacity)
-                                .padding(.horizontal, 10)
-                                .padding(.top, hasTopBanner ? 0 : 72)
-                                .padding(.bottom, 76)
-                                .transition(.opacity)
+                                .scaleEffect(reduceMotion ? 1.0 : (pinchVisualScale * zoomMorphScale), anchor: .top)
+                                .opacity(filterFadeOpacity).padding(.horizontal, 10)
+                                .padding(.top, hasTopBanner ? 0 : 72).padding(.bottom, 76).transition(.opacity)
                             }
                             PhotoGridScopedSearchFooter(store: store)
                         }
@@ -189,16 +190,12 @@ public struct PhotoGridView: View {
                         .contentShape(Rectangle())
                         .simultaneousGesture(store.selectionState.isMultiSelectMode && !store.preferences.groupByMonth ? marqueeSelectionGesture : nil)
                     }
+                    .coordinateSpace(name: "photoGridViewport")
                     .simultaneousGesture(gridPinchGesture)
-                    .background(
-                        ZStack {
-                            GridCtrlScrollZoomMonitor(isActive: !store.isLightboxOpen) { handleScrollZoomStep(delta: $0) }
-                            if let scrollActivity {
-                                GridScrollActivityMonitor(scrollActivity: scrollActivity)
-                            }
-                        }
-                        .allowsHitTesting(false)
-                    )
+                    .background(ZStack {
+                        GridCtrlScrollZoomMonitor(isActive: !store.isLightboxOpen) { handleScrollZoomStep(delta: $0) }
+                        if let scrollActivity { GridScrollActivityMonitor(scrollActivity: scrollActivity) }
+                    }.allowsHitTesting(false))
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
                         guard !store.isLightboxOpen, width > 120 else { return }
                         if abs(containerWidth - width) > 1 { containerWidth = width }
@@ -213,7 +210,16 @@ public struct PhotoGridView: View {
                         withTransaction(instant) { filterFadeOpacity = 0.84 }
                         withAnimation(POTagsTheme.springHover) { filterFadeOpacity = 1.0 }
                     }
-                    .onChange(of: store.gridRefreshNonce) { _, _ in displayedGridLimit = 400 }
+                    .onChange(of: store.gridItemSize) { oldSize, newSize in
+                        let oldCols = columnCount(for: oldSize), newCols = columnCount(for: newSize)
+                        guard oldCols != newCols, !reduceMotion else { return }
+                        var instant = Transaction(); instant.disablesAnimations = true
+                        withTransaction(instant) { zoomMorphScale = newCols < oldCols ? 1.045 : 0.955 }
+                        withAnimation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion)) { zoomMorphScale = 1.0 }
+                    }
+                    .onChange(of: store.gridRefreshNonce) { _, _ in displayedGridLimit = 400; stickyHeaderState.reset() }
+                    .onChange(of: store.preferences.groupByMonth) { _, enabled in if !enabled { stickyHeaderState.reset() } }
+                    .onChange(of: store.selection) { _, _ in stickyHeaderState.reset() }
                     .onChange(of: store.selectionState.primarySelectedAssetId) { _, newId in
                         guard let newId, !store.isLightboxOpen else { return }
                         if let idx = store.assetIndexById[newId], idx >= displayedGridLimit {
@@ -239,14 +245,11 @@ public struct PhotoGridView: View {
                     }
                     .onKeyPress(.escape) {
                         guard store.selectionState.isMultiSelectMode else { return .ignored }
-                        withAnimation(POTagsTheme.springRecede) { store.selectionState.exitMultiSelect() }
-                        return .handled
+                        withAnimation(POTagsTheme.springRecede) { store.selectionState.exitMultiSelect() }; return .handled
                     }
                     .onKeyPress(.delete) {
                         guard store.isViewingUserAlbum, !store.selectionState.selectedAssetIds.isEmpty else { return .ignored }
-                        let targets = Array(store.selectionState.selectedAssetIds)
-                        Task { await store.removeAssetsFromCurrentAlbum(targets) }
-                        return .handled
+                        Task { await store.removeAssetsFromCurrentAlbum(Array(store.selectionState.selectedAssetIds)) }; return .handled
                     }
                 }
             }
@@ -254,7 +257,12 @@ public struct PhotoGridView: View {
             // Progressive Edge Blur + Window Drag Guard + Floating Header Bar
             ZStack(alignment: .top) {
                 ProgressiveTopEdgeBlur(height: 92)
-                PhotoGridHeaderBar(store: store, onBackFromPerson: onBackFromPerson, leadingSafeInset: leadingSafeInset)
+                PhotoGridHeaderBar(
+                    store: store, onBackFromPerson: onBackFromPerson, leadingSafeInset: leadingSafeInset,
+                    stickyHeaderState: stickyHeaderState,
+                    isStickyMonthEnabled: store.preferences.groupByMonth && !isDuplicatesGroupedView && !store.gridItems.isEmpty,
+                    containerWidth: containerWidth
+                )
             }
 
             PhotoGridBottomDock(
@@ -270,11 +278,8 @@ public struct PhotoGridView: View {
     }
 
     private func openLightboxWithHeroIfAvailable(assetId: String) {
-        if let heroState {
-            heroState.openLightboxWithHero(assetId: assetId, store: store, reduceMotion: reduceMotion)
-        } else {
-            store.openLightbox(assetId: assetId)
-        }
+        if let heroState { heroState.openLightboxWithHero(assetId: assetId, store: store, reduceMotion: reduceMotion) }
+        else { store.openLightbox(assetId: assetId) }
     }
 
     private func openPrimarySelectedInLightbox() -> KeyPress.Result {
@@ -295,12 +300,7 @@ public struct PhotoGridView: View {
     private var marqueeSelectionGesture: some Gesture {
         DragGesture(minimumDistance: 6, coordinateSpace: .named("photoGridSpace"))
             .onChanged { value in
-                if isNativeDragLocked {
-                    marqueeSuppressed = true
-                    marqueeStart = nil
-                    marqueeOverlay.rect = nil
-                    return
-                }
+                if isNativeDragLocked { marqueeSuppressed = true; marqueeStart = nil; marqueeOverlay.rect = nil; return }
                 let items = store.gridItems
                 if marqueeStart == nil && !marqueeSuppressed {
                     layoutMetrics.columnCount = max(2, Int((layoutMetrics.gridWidth + 2) / (store.gridItemSize + 2)))
@@ -346,7 +346,8 @@ public struct PhotoGridView: View {
         let next = itemSize(forColumnCount: targetCols)
         guard abs(next - store.gridItemSize) > 0.5 else { return }
         lastZoomStepAt = now
-        withAnimation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion)) { store.gridItemSize = next }
+        var instant = Transaction(); instant.disablesAnimations = true
+        withTransaction(instant) { store.gridItemSize = next }
     }
 
     private var gridPinchGesture: some Gesture {
@@ -355,16 +356,12 @@ public struct PhotoGridView: View {
                 let start = pinchStartSize ?? store.gridItemSize
                 if pinchStartSize == nil { pinchStartSize = start }
                 let proposed = max(72, min(280, start * value.magnification))
-                let currentCols = columnCount(for: store.gridItemSize)
-                let targetCols = columnCount(for: proposed)
+                let currentCols = columnCount(for: store.gridItemSize), targetCols = columnCount(for: proposed)
                 let now = CFAbsoluteTimeGetCurrent()
                 if targetCols != currentCols, (now - lastZoomStepAt) >= 0.13 {
                     lastZoomStepAt = now
-                    let nextSize = itemSize(forColumnCount: targetCols)
-                    withAnimation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion)) {
-                        pinchVisualScale = 1.0
-                        store.gridItemSize = nextSize
-                    }
+                    var instant = Transaction(); instant.disablesAnimations = true
+                    withTransaction(instant) { pinchVisualScale = 1.0; store.gridItemSize = itemSize(forColumnCount: targetCols) }
                 } else {
                     pinchVisualScale = max(0.94, min(1.06, 1.0 + (proposed / max(1, store.gridItemSize) - 1.0) * 0.14))
                 }
@@ -374,9 +371,10 @@ public struct PhotoGridView: View {
                 let targetCols = columnCount(for: max(72, min(280, start * value.magnification)))
                 let finalSize = targetCols != columnCount(for: store.gridItemSize) ? itemSize(forColumnCount: targetCols) : store.gridItemSize
                 pinchStartSize = nil
-                withAnimation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion)) {
-                    pinchVisualScale = 1.0
-                    if abs(finalSize - store.gridItemSize) > 0.5 { store.gridItemSize = finalSize }
+                withAnimation(POTagsTheme.motion(POTagsTheme.gridZoomCurve, reduceMotion: reduceMotion)) { pinchVisualScale = 1.0 }
+                if abs(finalSize - store.gridItemSize) > 0.5 {
+                    var instant = Transaction(); instant.disablesAnimations = true
+                    withTransaction(instant) { store.gridItemSize = finalSize }
                 }
             }
     }
@@ -384,16 +382,12 @@ public struct PhotoGridView: View {
     private func handlePrimaryTap(assetId: String) {
         isGridFocused = true
         let flags = NSApp.currentEvent?.modifierFlags ?? []
-        let commandPressed = flags.contains(.command)
-        let shiftPressed = flags.contains(.shift)
-
+        let commandPressed = flags.contains(.command), shiftPressed = flags.contains(.shift)
         if commandPressed || shiftPressed || store.selectionState.isMultiSelectMode {
             store.handleGridSelection(assetId: assetId, commandPressed: commandPressed || !shiftPressed, shiftPressed: shiftPressed)
         } else if store.preferences.gridTapBehavior == .selectOnly {
             store.selectionState.focusSingle(assetId)
-            if store.showInspector {
-                store.triggerSelectedAssetDetailRefresh()
-            }
+            if store.showInspector { store.triggerSelectedAssetDetailRefresh() }
         } else { openLightboxWithHeroIfAvailable(assetId: assetId) }
     }
 }
