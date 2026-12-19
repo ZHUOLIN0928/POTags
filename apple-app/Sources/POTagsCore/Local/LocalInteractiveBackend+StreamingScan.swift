@@ -8,6 +8,7 @@ extension LocalInteractiveBackend {
         expectedLibraryId: String
     ) {
         guard expectedLibraryId == activeLibraryId, !batch.isEmpty else { return }
+        guard !removedRootIds.contains(rootId) else { return }
         guard watchRoots.isEmpty || watchRoots.contains(where: { $0.rootId == rootId }) else { return }
         let added = registerScanned(batch, rootId: rootId)
         if !added.isEmpty {
@@ -64,7 +65,7 @@ extension LocalInteractiveBackend {
         )
         let dbDir = activeLibraryDbDir
         let localScanner = scanner
-        Task.detached(priority: .userInitiated) { [weak self] in
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             let scanned = await localScanner.scanDirectoryReadOnly(
                 rootURL: url,
@@ -77,30 +78,36 @@ extension LocalInteractiveBackend {
                     onBatchReady: onBatchReady
                 )
             )
-            await self.finishStreamingMount(
+            guard !Task.isCancelled else { return }
+            let completed = await self.finishStreamingMount(
                 scanned: scanned,
                 rootId: rootId,
                 scanJobId: scanJobId,
                 displayName: displayName,
                 expectedLibraryId: loading
             )
+            guard completed else { return }
             onBatchReady?()
             onComplete?(scanned.count)
         }
+        activeMountTasks[rootId] = task
         return LibraryMountRootResult(rootId: rootId, scanJobId: scanJobId)
     }
 
+    @discardableResult
     private func finishStreamingMount(
         scanned: [LocalMediaScanner.ScannedAsset],
         rootId: String,
         scanJobId: String,
         displayName: String,
         expectedLibraryId: String
-    ) {
+    ) -> Bool {
+        activeMountTasks.removeValue(forKey: rootId)
         guard expectedLibraryId == activeLibraryId,
+              !removedRootIds.contains(rootId),
               let rootIdx = watchRoots.firstIndex(where: { $0.rootId == rootId }) else {
             jobs.removeAll { $0.jobId == scanJobId }
-            return
+            return false
         }
         let added = registerScanned(scanned, rootId: rootId)
         if !added.isEmpty {
@@ -118,10 +125,50 @@ extension LocalInteractiveBackend {
             jobs[jobIdx].updatedAt = isoNow()
         }
         appendLog("已挂载只读目录 \(displayName)（\(rootCount) 项）", jobId: scanJobId)
+        return true
+    }
+
+    /// 移除只读目录时立刻终止仍在扫描的后台任务、清理搜索语料并在目录归零时清空全部本地任务队列。
+    func finalizeWatchRootRemoval(rootId: String, removedIds: Set<String>) {
+        removedRootIds.insert(rootId)
+        activeMountTasks.removeValue(forKey: rootId)?.cancel()
+        for id in removedIds {
+            searchCorpusByAssetId.removeValue(forKey: id)
+        }
+        if watchRoots.isEmpty {
+            let now = isoNow()
+            jobs.removeAll { $0.jobId.hasPrefix("job-mount-") }
+            for idx in jobs.indices {
+                jobs[idx].status = .completed
+                jobs[idx].totalItems = 0
+                jobs[idx].processedItems = 0
+                jobs[idx].failedItems = 0
+                jobs[idx].currentItemLabel = "暂无已链接目录"
+                jobs[idx].updatedAt = now
+            }
+            purgeStaleLocalCacheFiles()
+        }
+    }
+
+    private func purgeStaleLocalCacheFiles() {
+        let fm = FileManager.default
+        let dbURL = URL(fileURLWithPath: activeLibraryDbDir)
+        for name in [LocalAnalysisCacheStore.defaultCacheFileName, "local-scan-index-v1.json"] {
+            let fileURL = dbURL.appendingPathComponent(name)
+            if fm.fileExists(atPath: fileURL.path) {
+                try? fm.removeItem(at: fileURL)
+            }
+        }
     }
 
     /// 清空本地内存图库全部目录、索引与任务状态（绝不删除硬盘原片）。
     public func clearAllIndex() {
+        for root in watchRoots { removedRootIds.insert(root.rootId) }
+        for (rid, task) in activeMountTasks {
+            removedRootIds.insert(rid)
+            task.cancel()
+        }
+        activeMountTasks.removeAll()
         let vaulted = vaultedAssetIds
         assetsById = assetsById.filter { vaulted.contains($0.key) }
         assetOrder = assetOrder.filter { vaulted.contains($0) }
@@ -150,6 +197,7 @@ extension LocalInteractiveBackend {
             jobs[idx].currentItemLabel = "索引已清空"
             jobs[idx].updatedAt = now
         }
+        purgeStaleLocalCacheFiles()
         appendLog("已清空当前图库全部索引（硬盘原片未改动）")
     }
 

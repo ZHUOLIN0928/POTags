@@ -348,9 +348,12 @@ public extension AppStore {
                 )
                 await refreshAlbumsAndRoots()
                 await refreshJobs()
+                let stdPath = POTagsDaemonPaths.standardizeDirectory(path)
                 Task { [weak self] in
                     guard let self else { return }
+                    guard self.watchRoots.contains(where: { POTagsDaemonPaths.standardizeDirectory($0.absPath) == stdPath }) else { return }
                     await self.syncMountedRootToDaemon(path: path)
+                    guard self.watchRoots.contains(where: { POTagsDaemonPaths.standardizeDirectory($0.absPath) == stdPath }) else { return }
                     await self.resumeBackgroundWorkersAfterMount()
                     self.persistActiveLibrarySnapshotToRegistry()
                 }
@@ -372,7 +375,8 @@ public extension AppStore {
 
     /// 一键清空当前图库全部数据库索引、僵尸任务与缩略图缓存（绝不删除硬盘原片）。
     func clearActiveLibraryIndex() async -> Result<String, POTagsBackendError> {
-        if rpcConnected, let libId = daemonBridge.daemonLibraryId {
+        cancelBackgroundWorkers()
+        if let libId = await resolveOrConnectDaemonLibraryId() {
             do {
                 _ = try await rpcBackend.libraryClearIndex(LibraryClearIndexParams(libraryId: libId))
             } catch let err as POTagsBackendError {
@@ -390,10 +394,12 @@ public extension AppStore {
         }
         if dataSourceMode != .unixSocketRPC { await localBackend.clearAllIndex() }
         ThumbnailCache.shared.clearAll()
-        watchRoots = []; assets = []; cachedAllAssets = []; gridItems = []
+        watchRoots = []; assets = []; cachedAllAssets = []; gridItems = []; offlineItemsInCurrentScope = []
         assetIndexById = [:]; cachedAllAssetIndexById = [:]
         localFilePathMap = [:]; allFilePathMap = [:]; assetIdByStandardizedPath = [:]
-        people = []; selectionState.clear(); lightboxAssetId = nil; totalLibraryAssetCount = 0
+        people = []; selectionState.clear(); lightboxAssetId = nil
+        totalLibraryAssetCount = 0; totalAssetCount = 0; photoCount = 0; videoCount = 0
+        mediaCountSubtitle = "0 张照片"
         await refreshAll()
         await refreshJobs()
         persistActiveLibrarySnapshotToRegistry()

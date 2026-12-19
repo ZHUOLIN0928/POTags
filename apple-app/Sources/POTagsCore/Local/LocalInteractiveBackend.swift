@@ -49,6 +49,8 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
     var people: [PersonCluster] = []
 
     var watchRoots: [WatchRootInfo] = []
+    var removedRootIds: Set<String> = []
+    var activeMountTasks: [String: Task<Void, Never>] = [:]
     var attachedLibraries: [AttachedLibraryInfo] = []
     var userAlbums: [AlbumSummary] = []
     var albumMembers: [String: Set<String>] = [:]
@@ -1233,6 +1235,7 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
         for aid in albumMembers.keys {
             albumMembers[aid]?.subtract(removedIds)
         }
+        finalizeWatchRootRemoval(rootId: rootId, removedIds: removedIds)
         syncUserAlbumCounts()
         rebuildPeopleClusters()
         if let name {

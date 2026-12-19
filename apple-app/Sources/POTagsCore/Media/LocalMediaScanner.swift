@@ -91,6 +91,7 @@ public struct LocalMediaScanner: Sendable {
 
         var seen = Set<String>()
         for case let url as URL in enumerator {
+            if Task.isCancelled { return [] }
             var st = stat()
             guard lstat(url.path, &st) == 0, st.st_mode & mode_t(S_IFMT) != mode_t(S_IFLNK) else {
                 enumerator.skipDescendants()
@@ -168,6 +169,7 @@ public struct LocalMediaScanner: Sendable {
 
         let sortedPvtBundles = pvtBundles.sorted { ($0.modDate ?? .distantPast) > ($1.modDate ?? .distantPast) }
         for pvt in sortedPvtBundles {
+            if Task.isCancelled { return [] }
             if results.count >= maxItems { break }
             if let asset = buildPVTAsset(pvtURL: pvt.url, relPath: pvt.relPath, rootId: rootId, libraryId: libraryId, importedAt: nowString, modDate: pvt.modDate, isoFormatter: isoFormatter) {
                 results.append(asset)
@@ -186,6 +188,7 @@ public struct LocalMediaScanner: Sendable {
             return lhs < rhs
         }
         for key in sortedKeys {
+            if Task.isCancelled { return [] }
             if results.count >= maxItems { break }
             guard let group = groupedByStem[key], !group.isEmpty else { continue }
             defer {

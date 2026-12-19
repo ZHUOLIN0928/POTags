@@ -69,6 +69,28 @@ struct LaneAStorageTests {
         #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("img_1.png").path))
     }
 
+    @Test("removeWatchRoot cancels in-flight streaming batches and resets jobs to zero when last root is removed")
+    func removeWatchRootCancelsStreamingAndResetsJobs() async throws {
+        let dir = try makeTempMediaDir(count: 6)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let backend = LocalInteractiveBackend()
+        let empty = await backend.loadLocalDirectories(libraryName: "移出测试", dbDir: dir.path, rootPaths: [])
+        let mount = try await backend.mountRootStreaming(
+            LibraryMountRootParams(libraryId: empty.libraryId, absPath: dir.path, displayName: "外置盘")
+        )
+        await backend.removeWatchRoot(rootId: mount.rootId)
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        let rootsAfter = await backend.watchRoots
+        #expect(rootsAfter.isEmpty)
+        let listAfter = try await backend.assetsList(AssetsListParams(libraryId: empty.libraryId, limit: 50))
+        #expect(listAfter.totalCount == 0)
+        let jobs = try await backend.jobsStatus(JobsStatusParams(libraryId: empty.libraryId))
+        #expect(!jobs.jobs.contains { $0.status == .running || $0.status == .queued })
+        #expect(jobs.jobs.allSatisfy { $0.totalItems == 0 })
+    }
+
     @Test("LibraryClearIndexParams and LibraryClearIndexResult round-trip JSON")
     func clearIndexRPCModelsRoundTripJSON() throws {
         let params = LibraryClearIndexParams(libraryId: "lib-123")

@@ -261,7 +261,18 @@ public extension AppStore {
     func unlinkWatchRootFromActiveLibrary(root: WatchRootInfo) async -> Result<String, POTagsBackendError> {
         let stdTargetPath = POTagsDaemonPaths.standardizeDirectory(root.absPath)
 
-        if rpcConnected, let libId = daemonBridge.daemonLibraryId {
+        // 先停止本地内存状态与后台分析任务，避免移出期间继续注入旧目录资产
+        if dataSourceMode != .unixSocketRPC {
+            let localRootId = watchRoots.first(where: {
+                $0.rootId == root.rootId || POTagsDaemonPaths.standardizeDirectory($0.absPath) == stdTargetPath
+            })?.rootId ?? root.rootId
+            await localBackend.removeWatchRoot(rootId: localRootId)
+            watchRoots.removeAll {
+                $0.rootId == root.rootId || POTagsDaemonPaths.standardizeDirectory($0.absPath) == stdTargetPath
+            }
+        }
+
+        if let libId = await resolveOrConnectDaemonLibraryId() {
             let daemonRootId = daemonBridge.daemonRoots.first(where: {
                 $0.rootId == root.rootId || POTagsDaemonPaths.standardizeDirectory($0.absPath) == stdTargetPath
             })?.rootId ?? root.rootId
@@ -270,28 +281,61 @@ public extension AppStore {
                 _ = try await rpcBackend.libraryRemoveRoot(
                     LibraryRemoveRootParams(libraryId: libId, rootId: daemonRootId)
                 )
-                await refreshDaemonRoots(libraryId: libId)
-                await refreshDaemonAssetLookup(libraryId: libId, force: true)
             } catch let err as POTagsBackendError {
-                return .failure(err)
+                // 若后端已不存在该 root（例如此前已被删除），当且仅当剩余目录为空时继续执行清库同步，避免报假错卡死
+                if !watchRoots.isEmpty {
+                    return .failure(err)
+                }
             } catch {
-                return .failure(.invalidState(error.localizedDescription))
+                if !watchRoots.isEmpty {
+                    return .failure(.invalidState(error.localizedDescription))
+                }
             }
+            await refreshDaemonRoots(libraryId: libId)
+            if watchRoots.isEmpty && daemonBridge.daemonRoots.isEmpty {
+                _ = try? await rpcBackend.libraryClearIndex(LibraryClearIndexParams(libraryId: libId))
+            }
+            await refreshDaemonAssetLookup(libraryId: libId, force: true)
         }
 
-        if dataSourceMode != .unixSocketRPC {
-            let localRootId = watchRoots.first(where: {
-                $0.rootId == root.rootId || POTagsDaemonPaths.standardizeDirectory($0.absPath) == stdTargetPath
-            })?.rootId
-            if let localRootId {
-                await localBackend.removeWatchRoot(rootId: localRootId)
-            }
+        if watchRoots.isEmpty && daemonBridge.daemonRoots.isEmpty {
+            cancelBackgroundWorkers()
+            assets = []; cachedAllAssets = []; gridItems = []; offlineItemsInCurrentScope = []
+            assetIndexById = [:]; cachedAllAssetIndexById = [:]
+            localFilePathMap = [:]; allFilePathMap = [:]; assetIdByStandardizedPath = [:]
+            people = []; selectionState.clear(); lightboxAssetId = nil
+            totalLibraryAssetCount = 0; totalAssetCount = 0; photoCount = 0; videoCount = 0
+            mediaCountSubtitle = "0 张照片"
         }
 
         await refreshAll()
+        await refreshJobs()
         persistActiveLibrarySnapshotToRegistry()
         let msg = "已移除链接「\(root.displayName)」（原图未删除）"
         showToast(msg)
         return .success(msg)
+    }
+
+    /// 确保后端 `potagsd` 已拉起并返回真实 `library_id`，供移出目录/清空索引直达 SQLite 真相源。
+    func resolveOrConnectDaemonLibraryId() async -> String? {
+        if rpcConnected, let libId = daemonBridge.daemonLibraryId, !libId.isEmpty {
+            return libId
+        }
+        guard !activeLibraryDbDir.isEmpty else { return nil }
+        let started = await ensureBackendDaemonStarted(forDbDir: activeLibraryDbDir)
+        guard started, rpcConnected else { return nil }
+        if let listRes = try? await rpcBackend.libraryList() {
+            if let existing = listRes.defaultLibraryId, !existing.isEmpty {
+                daemonBridge.daemonLibraryId = existing
+                await refreshDaemonRoots(libraryId: existing)
+                return existing
+            }
+            if let first = listRes.libraries.first(where: { $0.mergeState == "active" }) {
+                daemonBridge.daemonLibraryId = first.libraryId
+                await refreshDaemonRoots(libraryId: first.libraryId)
+                return first.libraryId
+            }
+        }
+        return daemonBridge.daemonLibraryId
     }
 }
