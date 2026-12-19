@@ -67,7 +67,10 @@ public struct PhotoGridView: View {
             let isCompactCell = store.gridItemSize < 110
 
             if store.gridItems.isEmpty && !hasFavoritePeople && !store.isLoadingAssets {
-                PhotoGridEmptyStateView(store: store, onBackFromPerson: onBackFromPerson)
+                VStack(spacing: 0) {
+                    PhotoGridEmptyStateView(store: store, onBackFromPerson: onBackFromPerson)
+                    PhotoGridScopedSearchFooter(store: store)
+                }
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {

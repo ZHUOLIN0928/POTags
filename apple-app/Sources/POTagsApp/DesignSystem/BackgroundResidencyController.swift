@@ -156,15 +156,15 @@ public final class BackgroundResidencyController: NSObject, NSMenuDelegate {
         alert.messageText = "关闭 POTags 主窗口"
         if !activeJobs.isEmpty {
             let pct = Int((store.jobsState.status.overallProgress * 100.0).rounded())
-            alert.informativeText = "当前仍有 \(activeJobs.count) 项计算任务（进度 \(pct)%）正在进行。\n\n• 转入后台运行：窗口隐藏到菜单栏，扫描与 AI 识别将继续推进，随时可从菜单栏或程序坞恢复。\n• 完全退出：立即保存当前计算断点并停止后台引擎，下次打开自动从断点继续。"
+            alert.informativeText = "还有 \(activeJobs.count) 项后台任务进行中（\(pct)%）。转入后台将继续处理，完全退出会保存当前进度。"
         } else {
-            alert.informativeText = "你可以让 POTags 转入后台待命（随时秒开并自动监听目录变更），或完全退出应用（所有任务进度与断点会自动保留）。"
+            alert.informativeText = "转入后台可随时秒开并监听目录变更，完全退出会保留当前状态。"
         }
         alert.addButton(withTitle: "转入后台运行")
         alert.addButton(withTitle: "完全退出")
         alert.addButton(withTitle: "取消")
         alert.showsSuppressionButton = true
-        alert.suppressionButton?.title = "记住我的选择（可在「设置 → 通用」中修改）"
+        alert.suppressionButton?.title = "记住我的选择"
 
         alert.beginSheetModal(for: window) { [weak self, weak window] response in
             Task { @MainActor [weak self, weak window] in
