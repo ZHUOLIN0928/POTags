@@ -1,9 +1,9 @@
 import SwiftUI
 import POTagsCore
 
-/// 照片墙底部上下文限定搜索提示与已脱机索引折叠条：
+/// 照片墙底部上下文限定搜索提示与已脱机索引折叠抽屉：
 /// - 在限定页面/范围搜索时提示当前生效范围，并提供一键切换完整全库搜索；
-/// - 若存在脱机条目，提供克制的底部折叠提示行。
+/// - 若当前视图/搜索范围存在被隔离的脱机条目，提供底部折叠条并在展开时呈现紧凑条目列表（含外置卷名徽标）。
 struct PhotoGridScopedSearchFooter: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -11,13 +11,19 @@ struct PhotoGridScopedSearchFooter: View {
 
     @ViewState private var isOfflineExpanded: Bool = false
 
-    private var offlineCount: Int {
-        store.gridItems.reduce(0) { $0 + ($1.isOnline ? 0 : 1) }
+    private var offlineItems: [OfflineAssetRowItem] {
+        store.offlineItemsInCurrentScope
+    }
+
+    private var shouldShowOfflineDrawer: Bool {
+        !offlineItems.isEmpty
+            && store.selection != .album("smart-offline")
+            && store.gridFilter.source != .offline
     }
 
     var body: some View {
         let scopeLabel = store.activeSearchScopeBannerLabel
-        if scopeLabel != nil || (offlineCount > 0 && store.selection != .album("smart-offline")) {
+        if scopeLabel != nil || shouldShowOfflineDrawer {
             VStack(spacing: 10) {
                 if let scopeLabel {
                     HStack(spacing: 10) {
@@ -49,8 +55,8 @@ struct PhotoGridScopedSearchFooter: View {
                     )
                 }
 
-                if offlineCount > 0 && store.selection != .album("smart-offline") {
-                    VStack(spacing: 6) {
+                if shouldShowOfflineDrawer {
+                    VStack(spacing: 8) {
                         Button {
                             withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
                                 isOfflineExpanded.toggle()
@@ -59,8 +65,9 @@ struct PhotoGridScopedSearchFooter: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "externaldrive.badge.minus")
                                     .font(POTagsTheme.iconSmall)
-                                Text("已脱机索引（\(offlineCount) 项）")
+                                Text("已脱机索引（\(offlineItems.count) 项）")
                                     .font(POTagsTheme.fontFootnoteMedium)
+                                    .monospacedDigit()
                                 Image(systemName: isOfflineExpanded ? "chevron.up" : "chevron.down")
                                     .font(POTagsTheme.iconMicro)
                             }
@@ -71,21 +78,9 @@ struct PhotoGridScopedSearchFooter: View {
                         .buttonStyle(SubtleCardButtonStyle(cornerRadius: 10, fillWhenIdle: false))
 
                         if isOfflineExpanded {
-                            HStack(spacing: 10) {
-                                Text("上述脱机项的原片所在外置卷当前未连接，接入后将自动增量恢复联机。")
-                                    .font(POTagsTheme.fontCaption)
-                                    .foregroundStyle(.secondary)
-                                Button("查看全部离线") {
-                                    store.selectDestination(.album("smart-offline"))
-                                }
-                                .buttonStyle(InlineTextButtonStyle())
+                            OfflineIndexCompactList(items: offlineItems) {
+                                store.selectDestination(.album("smart-offline"))
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04))
-                            )
                             .transition(.opacity)
                         }
                     }
@@ -95,6 +90,12 @@ struct PhotoGridScopedSearchFooter: View {
             .padding(.horizontal, 20)
             .padding(.top, 8)
             .padding(.bottom, 84)
+            .onChange(of: store.selection) { _, _ in
+                isOfflineExpanded = false
+            }
+            .onChange(of: offlineItems.isEmpty) { _, isEmpty in
+                if isEmpty { isOfflineExpanded = false }
+            }
         }
     }
 }

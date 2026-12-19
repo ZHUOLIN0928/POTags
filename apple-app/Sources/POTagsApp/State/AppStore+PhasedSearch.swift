@@ -126,11 +126,17 @@ extension AppStore {
                 allowedAlbumIds: capturedAllowed,
                 trimmedQuery: trimmedQuery
             )
-            // 深度检索可补回同一视频的时间点，即使顺序完全没有变。
-            if filteredFinal.elementsEqual(self.assets, by: { new, old in
+            // 深度检索可补回同一视频的时间点或新的脱机条目，即使可见顺序完全没有变。
+            let partitionedFinal = OfflineAssetPartitioner.partition(
+                filteredFinal,
+                isolateOffline: self.shouldIsolateOfflineInCurrentView
+            )
+            let visibleUnchanged = partitionedFinal.online.elementsEqual(self.assets, by: { new, old in
                 new.assetId == old.assetId && new.matchedSegments == old.matchedSegments
                     && new.matchedSegment == old.matchedSegment
-            }) {
+            })
+            let offlineUnchanged = partitionedFinal.offline.elementsEqual(self.offlineItemsInCurrentScope, by: { $0.assetId == $1.assetId })
+            if visibleUnchanged && offlineUnchanged {
                 return
             }
             await self.commitProjectedAssets(
@@ -314,23 +320,24 @@ extension AppStore {
         isCurrent: @escaping @MainActor () -> Bool,
         bumpGridNonce: Bool
     ) async {
+        let (visible, offlineRows) = partitionAssetsForCurrentScope(fetched)
         let resolvedPaths: [String: String]
         if dataSourceMode != .unixSocketRPC {
-            resolvedPaths = await localBackend.resolveOnlineFilePaths(for: fetched.map(\.assetId))
+            resolvedPaths = await localBackend.resolveOnlineFilePaths(for: visible.map(\.assetId))
         } else {
             resolvedPaths = [:]
         }
         guard isCurrent() else { return }
 
         var indexMap: [String: Int] = [:]
-        indexMap.reserveCapacity(fetched.count)
+        indexMap.reserveCapacity(visible.count)
         var pCount = 0
         var vCount = 0
         var projected: [AssetGridItem] = []
-        projected.reserveCapacity(fetched.count)
+        projected.reserveCapacity(visible.count)
 
         let previewDirectory = dataSourceMode == .unixSocketRPC ? activeLibraryDbDir : nil
-        for (idx, item) in fetched.enumerated() {
+        for (idx, item) in visible.enumerated() {
             indexMap[item.assetId] = idx
             if item.mediaKind == .video { vCount += 1 } else { pCount += 1 }
             projected.append(AssetGridItem(asset: item, filePath: resolvedPaths[item.assetId], previewDirectory: previewDirectory))
@@ -338,18 +345,19 @@ extension AppStore {
 
         localFilePathMap = resolvedPaths
         assetIndexById = indexMap
-        assets = fetched
+        assets = visible
         gridItems = projected
-        rebuildCachedGridBuckets(assets: fetched, gridItems: projected)
+        offlineItemsInCurrentScope = offlineRows
+        rebuildCachedGridBuckets(assets: visible, gridItems: projected)
         if bumpGridNonce {
             gridRefreshNonce &+= 1
             if !trimmedQuery.isEmpty || gridFilter.isActive {
                 filterFadeNonce &+= 1
             }
         }
-        totalAssetCount = fetched.count
+        totalAssetCount = visible.count
         if selection == .allPhotos && trimmedQuery.isEmpty && !gridFilter.isActive {
-            totalLibraryAssetCount = fetched.count
+            totalLibraryAssetCount = visible.count
             if dataSourceMode == .unixSocketRPC {
                 applyAllAssetsSnapshot((assets: fetched, paths: [:], albumMembers: [:]))
             }
@@ -358,7 +366,7 @@ extension AppStore {
         videoCount = vCount
         mediaCountSubtitle = Self.formatMediaSubtitle(photos: pCount, videos: vCount)
         lastPrefetchRange = 0..<0
-        rebuildSearchHighlights(query: trimmedQuery, assets: fetched)
+        rebuildSearchHighlights(query: trimmedQuery, assets: visible)
         if let lbId = lightboxAssetId, indexMap[lbId] == nil { lightboxAssetId = nil }
 
         selectionState.prune(validIds: Set(indexMap.keys))

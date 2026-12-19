@@ -1411,7 +1411,9 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
     func syncUserAlbumCounts() {
         for idx in userAlbums.indices {
             let aid = userAlbums[idx].albumId
-            let visibleCount = (albumMembers[aid] ?? []).filter { !vaultedAssetIds.contains($0) }.count
+            let visibleCount = (albumMembers[aid] ?? []).filter { memberId in
+                !vaultedAssetIds.contains(memberId) && assetsById[memberId]?.isOnline == true
+            }.count
             userAlbums[idx].assetCount = visibleCount
         }
     }

@@ -14,8 +14,10 @@ public extension AppStore {
             let mapped = rootsRes.roots.map { $0.toWatchRootInfo() }
             if watchRoots != mapped { watchRoots = mapped }
             daemonBridge.daemonRoots = mapped
-            let totalFromRoots = mapped.reduce(0) { $0 + $1.assetCount }
-            if totalFromRoots > 0 { totalLibraryAssetCount = totalFromRoots }
+            let onlineTotal = OfflineAssetPartitioner.onlineOnlyLibraryCount(roots: mapped, snapshotAssets: cachedAllAssets)
+            if onlineTotal > 0 || cachedAllAssets.contains(where: { !$0.isOnline }) {
+                totalLibraryAssetCount = onlineTotal
+            }
         }
         if let peopleRes = try? await rpcBackend.peopleList(PeopleListParams(libraryId: libId, includeHidden: false)) {
             guard currentSource == source, !Task.isCancelled else { return }

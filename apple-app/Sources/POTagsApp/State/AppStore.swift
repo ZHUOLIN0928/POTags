@@ -81,6 +81,7 @@ public final class AppStore {
 
     public var assets: [AssetSummary] = []
     public var gridItems: [AssetGridItem] = []
+    public var offlineItemsInCurrentScope: [OfflineAssetRowItem] = []
     public var cachedMonthBuckets: [PhotoMonthBucket] = []
     public var cachedDuplicateBuckets: [DuplicateGroupBucket] = []
     public var totalLibraryAssetCount: Int = 0
