@@ -213,6 +213,9 @@ struct GridCtrlScrollZoomMonitor: NSViewRepresentable {
         var isActive: Bool = true
         var onZoomDelta: ((Double) -> Void)?
         nonisolated(unsafe) private var monitor: Any?
+        private weak var trackedScrollView: NSScrollView?
+        private var smoothTargetY: CGFloat?
+        nonisolated(unsafe) private var smoothTimer: Timer?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -220,19 +223,96 @@ struct GridCtrlScrollZoomMonitor: NSViewRepresentable {
                 monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                     guard let self, self.isActive, event.window === self.window else { return event }
                     let mods = event.modifierFlags.intersection([.control, .command])
-                    guard !mods.isEmpty else { return event }
-                    let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY * 0.45 : event.scrollingDeltaY * 8.0
-                    guard abs(dy) > 0.1 else { return nil }
-                    let cb = self.onZoomDelta
-                    Task { @MainActor in cb?(Double(dy)) }
-                    return nil
+                    if !mods.isEmpty {
+                        let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY * 0.45 : event.scrollingDeltaY * 8.0
+                        guard abs(dy) > 0.1 else { return nil }
+                        let cb = self.onZoomDelta
+                        Task { @MainActor in cb?(Double(dy)) }
+                        return nil
+                    }
+                    // 非 Apple 离散按行滚轮平滑插值（触控板高精度滚动直接放行）
+                    if !event.hasPreciseScrollingDeltas && abs(event.scrollingDeltaY) > 0.01 && abs(event.scrollingDeltaX) < 0.01 {
+                        if self.handleDiscreteMouseWheel(event) {
+                            return nil
+                        }
+                    }
+                    return event
                 }
             } else if window == nil {
                 teardown()
             }
         }
 
+        private func resolveEnclosingScrollView(for event: NSEvent) -> NSScrollView? {
+            guard let contentView = window?.contentView else { return nil }
+            let hit = contentView.hitTest(event.locationInWindow)
+            var cursor = hit
+            while let view = cursor {
+                if let sv = view as? NSScrollView {
+                    if sv === self.enclosingScrollView || self.isDescendant(of: sv) || sv.isDescendant(of: self.superview ?? self) {
+                        return sv
+                    }
+                    return nil
+                }
+                cursor = view.superview
+            }
+            return nil
+        }
+
+        private func handleDiscreteMouseWheel(_ event: NSEvent) -> Bool {
+            guard let sv = resolveEnclosingScrollView(for: event),
+                  let docView = sv.documentView else { return false }
+            let clip = sv.contentView
+            let maxY = max(0, docView.bounds.height - clip.bounds.height)
+            guard maxY > 1 else { return false }
+            let currentY = clip.bounds.origin.y
+            let baseY = (trackedScrollView === sv ? smoothTargetY : nil) ?? currentY
+            let step = -event.scrollingDeltaY * 36.0
+            trackedScrollView = sv
+            smoothTargetY = min(maxY, max(0, baseY + step))
+            startSmoothScrollTimer()
+            return true
+        }
+
+        private func startSmoothScrollTimer() {
+            guard smoothTimer == nil else { return }
+            let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.stepSmoothScroll()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            smoothTimer = timer
+        }
+
+        @MainActor
+        private func stepSmoothScroll() {
+            guard let sv = trackedScrollView, let targetY = smoothTargetY else {
+                stopSmoothScroll()
+                return
+            }
+            let clip = sv.contentView
+            let current = clip.bounds.origin
+            let diff = targetY - current.y
+            if abs(diff) < 0.6 {
+                clip.scroll(to: NSPoint(x: current.x, y: targetY))
+                sv.reflectScrolledClipView(clip)
+                stopSmoothScroll()
+                return
+            }
+            let nextY = current.y + diff * 0.22
+            clip.scroll(to: NSPoint(x: current.x, y: nextY))
+            sv.reflectScrolledClipView(clip)
+        }
+
+        private func stopSmoothScroll() {
+            smoothTimer?.invalidate()
+            smoothTimer = nil
+            smoothTargetY = nil
+        }
+
         func teardown() {
+            stopSmoothScroll()
             if let m = monitor {
                 NSEvent.removeMonitor(m)
                 monitor = nil
@@ -240,6 +320,7 @@ struct GridCtrlScrollZoomMonitor: NSViewRepresentable {
         }
 
         deinit {
+            smoothTimer?.invalidate()
             if let m = monitor {
                 NSEvent.removeMonitor(m)
             }

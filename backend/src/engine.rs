@@ -271,6 +271,8 @@ pub(crate) fn asset_json_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<V
         "height": row.get::<_, Option<i64>>(7)?,
         "duration_ms": row.get::<_, Option<i64>>(8)?,
         "location_label": row.get::<_, Option<String>>(9)?,
+        "gps_latitude": row.get::<_, Option<f64>>(18)?,
+        "gps_longitude": row.get::<_, Option<f64>>(19)?,
         "camera_make": row.get::<_, Option<String>>(10)?,
         "camera_model": row.get::<_, Option<String>>(11)?,
         "thumb_rel_path": row.get::<_, Option<String>>(12)?.filter(|s| !s.is_empty()),

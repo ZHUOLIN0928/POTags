@@ -152,7 +152,14 @@ fn build_ocr_request(fast: bool) -> Retained<VNRecognizeTextRequest> {
     } else {
         objc2_vision::VNRequestTextRecognitionLevel::Accurate
     });
-    request.setAutomaticallyDetectsLanguage(!fast);
+    if !fast {
+        let langs = NSArray::from_retained_slice(&[
+            NSString::from_str("zh-Hans"),
+            NSString::from_str("en-US"),
+        ]);
+        request.setRecognitionLanguages(&langs);
+    }
+    request.setAutomaticallyDetectsLanguage(false);
     request.setUsesLanguageCorrection(true);
     request
 }

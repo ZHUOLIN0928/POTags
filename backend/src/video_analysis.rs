@@ -108,7 +108,13 @@ fn extract_video_phase1(path: &Path, unloaded_for_vision: &AtomicBool) -> Result
             }
         };
         let ocr_text = ocr_res
-            .map(|ls| ls.into_iter().map(|l| l.text).collect::<Vec<_>>().join(" "))
+            .map(|ls| {
+                ls.into_iter()
+                    .filter(|l| l.confidence >= 0.60)
+                    .map(|l| l.text)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
             .unwrap_or_default();
         if !ocr_text.is_empty() && !all_ocr.contains(&ocr_text) {
             all_ocr.push(ocr_text.clone());

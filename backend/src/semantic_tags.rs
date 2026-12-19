@@ -205,9 +205,10 @@ pub fn infer_and_persist_auto_tags(
     all_scored.sort_by(|a, b| b.2.total_cmp(&a.2));
     if let Some(&(_, _, top_score)) = all_scored.first() {
         let median = all_scored[all_scored.len() / 2].2;
-        let floor = (top_score - 0.024).max(median + 0.026).max(0.068);
+        let floor = (top_score - 0.018).max(median + 0.030).max(0.074);
         for (zh, cat, score) in all_scored.into_iter().take(4) {
-            if score >= floor && !hits.iter().any(|h| h.tag == zh) {
+            let min_score = if matches!(zh, "代码界面" | "二维码") { floor.max(0.090) } else { floor };
+            if score >= min_score && !hits.iter().any(|h| h.tag == zh) {
                 hits.push(AutoTagHit {
                     tag: zh.to_string(),
                     category: cat.to_string(),

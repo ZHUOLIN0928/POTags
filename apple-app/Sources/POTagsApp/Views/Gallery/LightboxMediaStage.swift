@@ -81,6 +81,7 @@ struct LightboxMediaStage: View {
                 )
             } else if let img = displayedImage {
                 let useImmersivePortal = isImmersive && asset.mediaKind != .video && !isPlayingLivePhoto && !isZoomedIn && !isLiveTextLocked
+                let showLiveTextLayer = !useImmersivePortal && liveTextAnalysis != nil && !isPlayingLivePhoto && !isPinching && !isZoomedIn
                 ZStack {
                     if useImmersivePortal {
                         // Continuous C-infinity native Metal optical portal (still photos in immersive mode only)
@@ -88,19 +89,8 @@ struct LightboxMediaStage: View {
                             .blur(radius: isSensitiveProtected ? 34 : 0)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .transition(.opacity)
-                    } else if let analysis = liveTextAnalysis, !isPlayingLivePhoto, !isPinching, !isZoomedIn {
-                        // 原生 VisionKit 实况文本承载层：100% 原生跨行拖选/翻译/拷贝，缩放时让位于纯 GPU Image
-                        NativeVisionKitLiveTextView(
-                            cgImage: img,
-                            analysis: analysis,
-                            isTextHighlighted: $isLiveTextHighlighted,
-                            onLockPhotoChanged: { locked in
-                                isLiveTextLocked = locked
-                            }
-                        )
-                        .blur(radius: isSensitiveProtected ? 34 : 0)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
+                        // 常驻纯 GPU Image 承载层：双击 1× ↔ 2.5× 与双指捏合始终连续插值，绝不因切换视图身份导致跳变
                         Image(decorative: img, scale: 1.0)
                             .resizable()
                             .scaledToFit()
@@ -108,6 +98,21 @@ struct LightboxMediaStage: View {
                             .scaleEffect(effectiveZoom)
                             .offset(effectiveOffset)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        if let analysis = liveTextAnalysis {
+                            NativeVisionKitLiveTextView(
+                                cgImage: img,
+                                analysis: analysis,
+                                isTextHighlighted: $isLiveTextHighlighted,
+                                onLockPhotoChanged: { locked in
+                                    isLiveTextLocked = locked
+                                }
+                            )
+                            .blur(radius: isSensitiveProtected ? 34 : 0)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .opacity(showLiveTextLayer ? 1 : 0)
+                            .allowsHitTesting(showLiveTextLayer)
+                        }
                     }
 
                     // Apple Photos 风格搜索命中黄色高亮层（GeometryReader 自适应尺寸，绝不反向撑爆父容器）

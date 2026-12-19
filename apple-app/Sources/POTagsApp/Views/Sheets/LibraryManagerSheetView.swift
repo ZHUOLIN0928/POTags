@@ -9,6 +9,7 @@ import POTagsCore
 public struct LibraryManagerSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
     @Bindable var store: AppStore
 
     let isStartupRecovery: Bool
@@ -17,8 +18,9 @@ public struct LibraryManagerSheetView: View {
     @ViewState private var refreshID = 0
     @ViewState private var selectedDbDir: String?
     @ViewState private var isCreatingNew: Bool = false
-    @ViewState private var bannerMessage: String?
-    @ViewState private var bannerIsError: Bool = false
+    @ViewState private var toastMessage: String?
+    @ViewState private var toastIsError: Bool = false
+    @ViewState private var toastDismissTask: Task<Void, Never>?
 
     public init(store: AppStore, isStartupRecovery: Bool = false) {
         self.store = store
@@ -38,33 +40,35 @@ public struct LibraryManagerSheetView: View {
     public var body: some View {
         let request = LibraryHealthSnapshot.Request(paths: store.knownLibraries.map(\.dbDir), refreshID: refreshID)
         let workspace = NSWorkspace.shared.notificationCenter
-        VStack(spacing: 0) {
-            if let issue = store.startupLibraryIssue, isStartupRecovery {
-                InlineFeedbackBanner(message: issue, isError: true)
-                    .padding(.horizontal, 18)
-                    .padding(.top, 16)
-                    .padding(.bottom, 8)
-            } else if let bannerMessage {
-                InlineFeedbackBanner(message: bannerMessage, isError: bannerIsError) {
-                    self.bannerMessage = nil
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                if let issue = store.startupLibraryIssue, isStartupRecovery {
+                    InlineFeedbackBanner(message: issue, isError: true)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 16)
+                        .padding(.bottom, 8)
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 14)
-                .padding(.bottom, 6)
+
+                HStack(spacing: 0) {
+                    leftSidebarPane
+                        .frame(width: 264)
+                        .background(POTagsTheme.surface(for: colorScheme))
+
+                    Divider()
+
+                    rightDetailPane
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(POTagsTheme.canvas(for: colorScheme))
+                }
             }
 
-            HStack(spacing: 0) {
-                leftSidebarPane
-                    .frame(width: 264)
-                    .background(POTagsTheme.surface(for: colorScheme))
-
-                Divider()
-
-                rightDetailPane
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(POTagsTheme.canvas(for: colorScheme))
+            if let toastMessage {
+                sheetToastCapsule(message: toastMessage, isError: toastIsError)
+                    .padding(.bottom, 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .animation(POTagsTheme.springQuickFade, value: toastMessage)
         .frame(
             minWidth: isStartupRecovery ? 820 : 860,
             minHeight: isStartupRecovery ? 540 : 580
@@ -223,8 +227,10 @@ public struct LibraryManagerSheetView: View {
                         isCreatingNew = false
                     }
                 },
-                onCreated: {
+                onCreated: { newDbDir in
+                    selectedDbDir = newDbDir
                     isCreatingNew = false
+                    refreshID &+= 1
                     if !isStartupRecovery { dismiss() }
                 }
             )
@@ -240,11 +246,19 @@ public struct LibraryManagerSheetView: View {
                     Task {
                         let err = await store.openExistingLibrary(dbDir: rec.dbDir, fallbackName: rec.name)
                         if let err {
-                            bannerIsError = true
-                            bannerMessage = err
+                            presentSheetToast(err, isError: true)
                         } else if !isStartupRecovery {
                             dismiss()
                         }
+                    }
+                },
+                onOpenInNewWindow: {
+                    let stdDir = POTagsDaemonPaths.standardizeDirectory(rec.dbDir)
+                    if LibraryWindowRegistry.shared.isOpenInPrimaryWindow(dbDir: stdDir) {
+                        presentSheetToast("该资源库已在当前窗口打开", isError: false)
+                    } else {
+                        openWindow(id: "library", value: stdDir)
+                        if !isStartupRecovery { dismiss() }
                     }
                 },
                 onRemoveFromList: {
@@ -253,6 +267,9 @@ public struct LibraryManagerSheetView: View {
                     if store.knownLibraries.isEmpty {
                         isCreatingNew = true
                     }
+                },
+                onShowToast: { msg, isErr in
+                    presentSheetToast(msg, isError: isErr)
                 }
             )
             .id(rec.dbDir)
@@ -262,7 +279,7 @@ public struct LibraryManagerSheetView: View {
             POTagsEmptyStateView(
                 symbol: "books.vertical",
                 title: "选择或新建一个资源库",
-                subtitle: "你可以新建独立资源库，或选择任意包含 potags.sqlite 的已有目录直接恢复打开。",
+                subtitle: "",
                 primaryActionTitle: "新建资源库",
                 primaryAction: { isCreatingNew = true },
                 secondaryActionTitle: "打开已有目录",
@@ -271,17 +288,50 @@ public struct LibraryManagerSheetView: View {
         }
     }
 
+    private func presentSheetToast(_ message: String, isError: Bool) {
+        toastDismissTask?.cancel()
+        toastIsError = isError
+        toastMessage = message
+        toastDismissTask = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(2600))
+            } catch {
+                return
+            }
+            toastMessage = nil
+        }
+    }
+
+    private func sheetToastCapsule(message: String, isError: Bool) -> some View {
+        Button {
+            toastDismissTask?.cancel()
+            toastMessage = nil
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                    .font(POTagsTheme.iconRegular)
+                    .foregroundStyle(isError ? Color.red : Color.green)
+                Text(message)
+                    .font(POTagsTheme.fontSubheadlineMedium)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 9)
+        }
+        .buttonStyle(FloatingGlassControlButtonStyle(size: 40))
+    }
+
     private func pickAndOpenExistingLibrary() {
         guard let picked = POTagsFormatters.pickDirectory(
-            title: "选择包含 potags.sqlite 的资源库目录",
+            title: "选择已有资源库目录",
             initialPath: POTagsFormatters.defaultLibraryDirectory()
         ) else { return }
 
         Task {
             let err = await store.openExistingLibrary(dbDir: picked)
             if let err {
-                bannerIsError = true
-                bannerMessage = "无法打开所选目录：\(err)"
+                presentSheetToast("无法打开所选目录：\(err)", isError: true)
             } else {
                 selectedDbDir = picked
                 isCreatingNew = false

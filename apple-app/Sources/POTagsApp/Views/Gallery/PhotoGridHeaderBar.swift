@@ -96,15 +96,22 @@ struct PhotoGridHeaderBar: View {
                                         .foregroundStyle(Color.accentColor)
                                 }
                             }
-                            .font(POTagsTheme.fontFootnote)
+                            .font(POTagsTheme.fontFootnoteMedium)
                             .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.82 : 0.72))
                             .lineLimit(1)
 
                             SelectionCountBadge(selectionState: store.selectionState)
                         }
                         .frame(height: 18)
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(.ultraThinMaterial)
+                            .opacity(colorScheme == .dark ? 0.72 : 0.86)
+                    )
                     .clipped()
                     .allowsHitTesting(false)
                 }
@@ -251,7 +258,7 @@ struct PhotoGridHeaderBar: View {
     }
 }
 
-/// Isolated header title observer so scroll-driven month handoffs only redraw this text.
+/// Isolated header title observer with continuous scroll-driven push-up replacement.
 private struct HeaderDynamicTitleView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let defaultTitle: String
@@ -260,24 +267,32 @@ private struct HeaderDynamicTitleView: View {
 
     var body: some View {
         let activeMonth = isStickyMonthEnabled ? stickyHeaderState?.activeMonthTitle : nil
-        let effectiveTitle = activeMonth ?? defaultTitle
+        let incomingMonth = isStickyMonthEnabled ? stickyHeaderState?.incomingMonthTitle : nil
+        let progress: CGFloat = (isStickyMonthEnabled && !reduceMotion) ? (stickyHeaderState?.pushProgress ?? 0) : 0
+        let currentTitle = activeMonth ?? defaultTitle
+        let rowHeight: CGFloat = 26
+
         ZStack(alignment: .leading) {
-            Text(effectiveTitle)
-                .id(effectiveTitle)
+            Text(currentTitle)
                 .font(POTagsTheme.fontTitle2)
                 .tracking(-0.4)
                 .foregroundStyle(.primary)
                 .lineLimit(1)
-                .transition(
-                    reduceMotion
-                        ? .opacity
-                        : .asymmetric(
-                            insertion: .opacity.combined(with: .offset(y: 6)),
-                            removal: .opacity.combined(with: .offset(y: -6))
-                        )
-                )
+                .offset(y: incomingMonth != nil ? -progress * rowHeight : 0)
+                .opacity(incomingMonth != nil ? Double(1 - progress * 0.75) : 1)
+
+            if let incomingMonth, progress > 0.01 {
+                Text(incomingMonth)
+                    .font(POTagsTheme.fontTitle2)
+                    .tracking(-0.4)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .offset(y: (1 - progress) * rowHeight)
+                    .opacity(Double(0.25 + progress * 0.75))
+            }
         }
-        .animation(POTagsTheme.motion(POTagsTheme.springQuickFade, reduceMotion: reduceMotion), value: effectiveTitle)
+        .frame(height: rowHeight, alignment: .leading)
+        .clipped()
     }
 }
 

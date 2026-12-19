@@ -2,13 +2,14 @@ import Foundation
 import CoreGraphics
 import Observation
 
-/// Isolated scroll-driven sticky month header state.
-/// Only `HeaderDynamicTitleView` observes `activeMonthTitle`, so scrolling
-/// across month boundaries never invalidates the photo grid.
+/// Isolated scroll-driven sticky month header state with continuous push-up transition.
+/// Only `HeaderDynamicTitleView` observes these properties so scrolling never invalidates the photo grid.
 @MainActor
 @Observable
 public final class GridStickyHeaderState {
     public var activeMonthTitle: String?
+    public var incomingMonthTitle: String?
+    public var pushProgress: CGFloat = 0
 
     @ObservationIgnored
     private var bucketOrder: [String] = []
@@ -41,23 +42,77 @@ public final class GridStickyHeaderState {
         recomputeActiveTitle(threshold: threshold)
     }
 
+    public func removeHeaderMinY(for bucketId: String) {
+        guard bucketMinYs.removeValue(forKey: bucketId) != nil else { return }
+        recomputeActiveTitle()
+    }
+
     public func reset() {
         bucketMinYs.removeAll()
-        if activeMonthTitle != nil {
-            activeMonthTitle = nil
-        }
+        if activeMonthTitle != nil { activeMonthTitle = nil }
+        if incomingMonthTitle != nil { incomingMonthTitle = nil }
+        if pushProgress != 0 { pushProgress = 0 }
     }
 
     private func recomputeActiveTitle(threshold: CGFloat = 54) {
-        var candidate: String?
-        for id in bucketOrder {
+        let pushBand: CGFloat = 28
+        var activeIdx: Int?
+        for (idx, id) in bucketOrder.enumerated() {
             guard let minY = bucketMinYs[id] else { continue }
             if minY <= threshold {
-                candidate = bucketTitles[id]
+                activeIdx = idx
             }
         }
-        if activeMonthTitle != candidate {
-            activeMonthTitle = candidate
+        let nextActiveTitle = activeIdx.flatMap { bucketTitles[bucketOrder[$0]] }
+        var nextIncomingTitle: String?
+        var nextProgress: CGFloat = 0
+
+        let lookaheadIdx = (activeIdx ?? -1) + 1
+        if lookaheadIdx < bucketOrder.count {
+            let nextId = bucketOrder[lookaheadIdx]
+            if let nextMinY = bucketMinYs[nextId], nextMinY > threshold && nextMinY < threshold + pushBand {
+                nextIncomingTitle = bucketTitles[nextId]
+                nextProgress = min(1, max(0, (threshold + pushBand - nextMinY) / pushBand))
+            }
         }
+
+        if activeMonthTitle != nextActiveTitle { activeMonthTitle = nextActiveTitle }
+        if incomingMonthTitle != nextIncomingTitle { incomingMonthTitle = nextIncomingTitle }
+        if abs(pushProgress - nextProgress) > 0.01 { pushProgress = nextProgress }
+    }
+}
+
+/// Non-observable visible cell anchor tracker so grid zoom preserves scroll position with zero scroll-time SwiftUI redraws.
+@MainActor
+public final class GridScrollAnchorTracker {
+    private var visibleIds: Set<String> = []
+
+    public init() {}
+
+    public func markAppeared(_ id: String) {
+        visibleIds.insert(id)
+    }
+
+    public func markDisappeared(_ id: String) {
+        visibleIds.remove(id)
+    }
+
+    public func reset() {
+        visibleIds.removeAll()
+    }
+
+    public func topAnchorId(preferred: String?, indexById: [String: Int]) -> String? {
+        if let preferred, visibleIds.contains(preferred) {
+            return preferred
+        }
+        var bestId: String?
+        var bestIdx = Int.max
+        for id in visibleIds {
+            if let idx = indexById[id], idx < bestIdx {
+                bestIdx = idx
+                bestId = id
+            }
+        }
+        return bestId
     }
 }

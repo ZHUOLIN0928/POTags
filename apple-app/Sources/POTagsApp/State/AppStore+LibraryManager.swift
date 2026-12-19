@@ -84,26 +84,26 @@ public extension AppStore {
             Set(rootPaths.map { POTagsDaemonPaths.standardizeDirectory($0) }.filter { !$0.isEmpty })
         ).sorted()
 
-        // 切库前先优雅终止旧 `potagsd` 并清空桥接状态
-        daemonProcess.terminateManagedDaemon()
+        // 切库前先等待旧 `potagsd` 优雅退出释放锁与 socket，避免新库未建库就被体检为缺失
+        await daemonProcess.terminateManagedDaemonAsync()
         daemonBridge.resetForNewLibrary()
         rpcConnected = false
         startupLibraryIssue = nil
-        showLibraryManagerSheet = false
-
-        knownLibraries = libraryRegistry.upsert(
-            name: effectiveName,
-            dbDir: stdDbDir,
-            rootPaths: normalizedRoots,
-            assetCount: 0,
-            markActive: true
-        )
 
         await startLibraryScanAndEnter(
             libraryName: effectiveName,
             dbDir: stdDbDir,
             rootPaths: normalizedRoots
         )
+
+        knownLibraries = libraryRegistry.upsert(
+            name: effectiveName,
+            dbDir: stdDbDir,
+            rootPaths: normalizedRoots,
+            assetCount: max(totalLibraryAssetCount, cachedAllAssets.count),
+            markActive: true
+        )
+        showLibraryManagerSheet = false
         return nil
     }
 
@@ -127,7 +127,7 @@ public extension AppStore {
         })?.cachedRootPaths ?? []
         let rootPaths = !inspectedRoots.isEmpty ? inspectedRoots : cachedRoots
 
-        daemonProcess.terminateManagedDaemon()
+        await daemonProcess.terminateManagedDaemonAsync()
         daemonBridge.resetForNewLibrary()
         rpcConnected = false
         startupLibraryIssue = nil

@@ -6,17 +6,24 @@ import POTagsCore
 struct POTagsApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @ViewState private var store = AppStore()
+    @ViewState private var didBootstrapPrimary: Bool = false
+
+    private static let densityPresetSizes: [CGFloat] = [92, 128, 176, 244]
 
     var body: some Scene {
-        WindowGroup("POTags") {
+        Window("POTags", id: "main") {
             MainWorkspaceView(store: store)
                 .frame(minWidth: 1080, minHeight: 700)
                 .background(SeamlessTitlebarConfigurator())
                 .background(MainWindowResidencyBinder())
                 .task {
+                    guard !didBootstrapPrimary else { return }
+                    didBootstrapPrimary = true
+                    LibraryWindowRegistry.shared.registerPrimary(store: store)
                     BackgroundResidencyController.shared.bind(store: store)
                     let daemonProc = store.daemonProcess
                     AppDelegate.onTerminateHandler = { [weak daemonProc] in
+                        LibraryWindowRegistry.shared.terminateSecondaryDaemons()
                         daemonProc?.terminateManagedDaemon()
                     }
                     await store.bootstrapOnAppLaunch()
@@ -83,7 +90,8 @@ struct POTagsApp: App {
                     if store.isLightboxOpen {
                         store.dispatchLightboxZoom(.zoomOut)
                     } else {
-                        store.gridItemSize = max(72, store.gridItemSize - 24)
+                        let prev = Self.densityPresetSizes.last(where: { $0 < store.gridItemSize - 1 }) ?? Self.densityPresetSizes.first!
+                        store.gridItemSize = prev
                     }
                 }
                 .keyboardShortcut("-", modifiers: .command)
@@ -93,7 +101,8 @@ struct POTagsApp: App {
                     if store.isLightboxOpen {
                         store.dispatchLightboxZoom(.zoomIn)
                     } else {
-                        store.gridItemSize = min(280, store.gridItemSize + 24)
+                        let next = Self.densityPresetSizes.first(where: { $0 > store.gridItemSize + 1 }) ?? Self.densityPresetSizes.last!
+                        store.gridItemSize = next
                     }
                 }
                 .keyboardShortcut("=", modifiers: .command)
@@ -118,6 +127,15 @@ struct POTagsApp: App {
                 .disabled(store.launchPhase == .onboarding || store.launchPhase == .scanning)
             }
         }
+
+        WindowGroup("POTags 资源库", id: "library", for: String.self) { $dbDir in
+            if let dbDir, !dbDir.isEmpty {
+                SecondaryLibraryWindowView(dbDir: dbDir)
+            }
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
+        .defaultSize(width: 1320, height: 840)
 
         Settings {
             SettingsWindowView(store: store)
@@ -158,8 +176,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            MainActor.assumeIsolated {
+            let restored = MainActor.assumeIsolated {
                 BackgroundResidencyController.shared.reopenMainWindow()
+            }
+            if restored {
+                return false
             }
         }
         return true

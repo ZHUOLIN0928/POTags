@@ -23,7 +23,8 @@ pub(crate) const ASSET_COLS: &str = "a.asset_id, a.origin_library_id, a.media_ki
         WHEN COUNT(f.file_id) > 0
              AND MIN(CASE WHEN f.hash_state = 'missing' THEN 1 ELSE 0 END) = 1 THEN 'missing'
         ELSE 'pending'
-    END";
+    END,
+    a.gps_lat, a.gps_lon";
 
 // Compare absolute instants. Plain EXIF timestamps are floating calendar
 // values; preserve their wall fields until the user confirms an offset.

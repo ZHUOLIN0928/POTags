@@ -19,7 +19,7 @@ impl Engine {
             // 单遍窗口函数选拔封面与人脸框 + 聚合统计，消除原每人物 3 次关联子查询（3*N -> 1 遍扫描）
             let sql = "WITH visible_obs AS (
                            SELECT i.identity_id,
-                                  COALESCE(i.display_name, '人物 ' || substr(i.identity_id, 1, 6)) AS name,
+                                  COALESCE(NULLIF(trim(i.display_name), ''), '人物 ' || substr(replace(i.identity_id, 'person-auto-', ''), 1, 4)) AS name,
                                   COALESCE(pr.is_favorite, 0) AS is_fav,
                                   COALESCE(pr.is_hidden, 0) AS is_hidden,
                                   o.asset_id,

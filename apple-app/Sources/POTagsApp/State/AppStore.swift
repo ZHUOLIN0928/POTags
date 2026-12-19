@@ -248,18 +248,9 @@ public final class AppStore {
         dbDir: String,
         rootPaths: [String]
     ) async {
-        cancelBackgroundWorkers()
-        ThumbnailCache.shared.cancelAllPrefetches()
-
-        // Reset navigation & transient state cleanly
-        selection = .allPhotos
-        previousNonTaskDestination = .allPhotos
-        gridFilter.reset()
-        searchText = ""
-        lightboxAssetId = nil
-        selectionState.clear()
-        jobsState.ocrCheckedEmptyAssetIds.removeAll()
-        daemonBridge.resetForNewLibrary()
+        clearPreviousLibraryForRPC()
+        isLoadingAssets = true
+        defer { isLoadingAssets = false }
 
         let effectiveName = libraryName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "我的图库"

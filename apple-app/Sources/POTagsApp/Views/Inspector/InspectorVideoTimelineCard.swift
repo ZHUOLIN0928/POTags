@@ -21,6 +21,7 @@ struct InspectorVideoTimelineCard: View {
     let onCopyTranscript: (String) -> Void
 
     @ViewState private var selectedTab: TimelineTab = .segments
+    @ViewState private var scrubbingMs: Int?
 
     private var hasSegments: Bool { !(timeline?.segments.isEmpty ?? true) }
     private var hasTranscript: Bool {
@@ -132,6 +133,9 @@ struct InspectorVideoTimelineCard: View {
                 }
 
                 let activeSegIdx = playbackSync.activeSegmentIndex(in: timeline, for: assetId)
+                if timeline.durationMs > 0 {
+                    keyframeScrubberTrack(timeline)
+                }
                 VStack(spacing: 6) {
                     ForEach(timeline.segments) { segment in
                         let isPlayingHere = activeSegIdx == segment.segmentIndex
@@ -268,5 +272,71 @@ struct InspectorVideoTimelineCard: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04))
         )
+    }
+
+    private func keyframeScrubberTrack(_ timeline: VideoTimelinePresentation) -> some View {
+        let duration = max(1, timeline.durationMs)
+        let syncedMs = playbackSync.assetId == assetId ? playbackSync.currentMs : 0
+        let displayMs = scrubbingMs ?? min(duration, max(0, syncedMs))
+        let fraction = min(1.0, max(0.0, Double(displayMs) / Double(duration)))
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(VideoTimelineSegmentPresentation.formatTimestamp(ms: displayMs))
+                    .font(POTagsTheme.fontMicro)
+                    .monospacedDigit()
+                    .foregroundStyle(scrubbingMs != nil ? Color.accentColor : .secondary)
+                Spacer()
+                Text(VideoTimelineSegmentPresentation.formatTimestamp(ms: duration))
+                    .font(POTagsTheme.fontMicro)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+
+            GeometryReader { geo in
+                let trackWidth = max(1, geo.size.width)
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.12))
+                        .frame(height: 6)
+
+                    Capsule(style: .continuous)
+                        .fill(Color.accentColor)
+                        .frame(width: max(6, trackWidth * fraction), height: 6)
+
+                    ForEach(timeline.segments) { seg in
+                        let markerX = trackWidth * min(1.0, max(0.0, Double(seg.keyframeMs) / Double(duration)))
+                        Circle()
+                            .fill(Color.primary.opacity(0.65))
+                            .frame(width: 5, height: 5)
+                            .position(x: markerX, y: 10)
+                    }
+
+                    Circle()
+                        .fill(Color.white)
+                        .overlay(Circle().strokeBorder(Color.accentColor, lineWidth: 2))
+                        .frame(width: 13, height: 13)
+                        .position(x: min(trackWidth - 6.5, max(6.5, trackWidth * fraction)), y: 10)
+                }
+                .frame(height: 20)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let ratio = min(1.0, max(0.0, value.location.x / trackWidth))
+                            let targetMs = Int((ratio * Double(duration)).rounded())
+                            scrubbingMs = targetMs
+                            onSeekMilliseconds(targetMs)
+                        }
+                        .onEnded { value in
+                            let ratio = min(1.0, max(0.0, value.location.x / trackWidth))
+                            let targetMs = Int((ratio * Double(duration)).rounded())
+                            onSeekMilliseconds(targetMs)
+                            scrubbingMs = nil
+                        }
+                )
+            }
+            .frame(height: 20)
+        }
     }
 }

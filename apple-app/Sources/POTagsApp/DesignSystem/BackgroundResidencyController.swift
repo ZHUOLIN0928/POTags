@@ -79,7 +79,8 @@ public final class BackgroundResidencyController: NSObject, NSMenuDelegate {
         }
     }
 
-    public func reopenMainWindow() {
+    @discardableResult
+    public func reopenMainWindow() -> Bool {
         isBackgroundHidden = false
         NSApp.activate(ignoringOtherApps: true)
         if let win = mainWindow ?? NSApp.windows.first(where: { $0.canBecomeMain && !$0.title.contains("设置") }) {
@@ -87,8 +88,11 @@ public final class BackgroundResidencyController: NSObject, NSMenuDelegate {
                 win.deminiaturize(nil)
             }
             win.makeKeyAndOrderFront(nil)
+            refreshMenuBarVisibility()
+            return true
         }
         refreshMenuBarVisibility()
+        return false
     }
 
     public func enterBackgroundMode(window: NSWindow?) {

@@ -130,25 +130,15 @@ pub fn transcribe_video_offline(path: &Path, duration_ms: u64, has_audio_activit
         };
 
         let first = run_locale(primary_locale);
-        // 若主语言（如 zh-CN）未识别到文本、置信度偏低或输出以英文 ASCII 为主，且备选语言（如 en-US）就绪，自动双语回退择优
-        let avg_conf = |t: &VideoTranscript| -> f32 {
-            if t.segments.is_empty() {
-                0.0
-            } else {
-                t.segments.iter().map(|s| s.confidence).sum::<f32>() / t.segments.len() as f32
-            }
-        };
-        let need_fallback = first.status == "no_speech_detected"
-            || (first.status == "completed" && (avg_conf(&first) < 0.35 || first.full_text.is_ascii()));
-        if need_fallback && cap.on_device_locales.len() > 1 {
-            let alt_locale = cap.on_device_locales[1];
-            let second = run_locale(alt_locale);
-            if second.status == "completed"
-                && (first.status != "completed"
-                    || avg_conf(&second) > avg_conf(&first) + 0.05
-                    || second.full_text.chars().count() > first.full_text.chars().count() + 6)
+        // 若主语言（如 zh-CN）未识别到文本、置信度偏低（<0.50）或出现混杂/乱码脚本，且备选语言（如 en-US）就绪，自动双语回退择优
+        if should_try_fallback(&first, primary_locale) {
+            if let Some(alt_locale) = cap.on_device_locales.iter().copied().find(|&l| l == "en-US" && l != primary_locale)
+                .or_else(|| cap.on_device_locales.iter().copied().find(|&l| l != primary_locale))
             {
-                return second;
+                let second = run_locale(alt_locale);
+                if prefer_fallback_transcript(&first, &second) {
+                    return second;
+                }
             }
         }
         first
@@ -158,6 +148,34 @@ pub fn transcribe_video_offline(path: &Path, duration_ms: u64, has_audio_activit
         let _ = path;
         empty_transcript("unsupported", "zh-CN")
     }
+}
+
+fn transcript_avg_conf(t: &VideoTranscript) -> f32 {
+    if t.segments.is_empty() { 0.0 } else { t.segments.iter().map(|s| s.confidence).sum::<f32>() / t.segments.len() as f32 }
+}
+
+fn looks_garbled_or_mixed(t: &VideoTranscript) -> bool {
+    let ascii_alpha = t.full_text.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let has_cjk = t.full_text.chars().any(|c| matches!(c, '\u{4e00}'..='\u{9fff}'));
+    let has_foreign = t.full_text.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}'));
+    has_foreign || (ascii_alpha >= 2 && has_cjk)
+        || (!t.segments.is_empty() && t.segments.iter().filter(|s| s.confidence < 0.45).count() * 2 > t.segments.len())
+}
+
+fn should_try_fallback(first: &VideoTranscript, primary_locale: &str) -> bool {
+    first.status == "no_speech_detected"
+        || (first.status == "completed"
+            && (transcript_avg_conf(first) < 0.50 || first.full_text.is_ascii()
+                || (primary_locale == "zh-CN" && looks_garbled_or_mixed(first))))
+}
+
+fn prefer_fallback_transcript(first: &VideoTranscript, second: &VideoTranscript) -> bool {
+    if second.status != "completed" { return false; }
+    let (c1, c2) = (transcript_avg_conf(first), transcript_avg_conf(second));
+    first.status != "completed"
+        || c2 > c1 + 0.03
+        || (looks_garbled_or_mixed(first) && !looks_garbled_or_mixed(second) && c2 + 0.05 >= c1)
+        || (first.full_text.is_ascii() && c2 >= c1)
 }
 
 #[derive(Deserialize)]
@@ -363,5 +381,34 @@ mod tests {
     fn speech_probe_is_tcc_safe_without_crashing() {
         let cap = probe_speech_capability();
         assert!(!cap.auth_status.is_empty());
+    }
+
+    #[test]
+    fn speech_fallback_detects_low_conf_and_mixed_scripts() {
+        let low = VideoTranscript {
+            status: "completed".into(),
+            locale: "zh-CN".into(),
+            engine: "apple_speech_on_device".into(),
+            full_text: "测试文本".into(),
+            segments: vec![TranscriptSegment { start_ms: 0, end_ms: 500, text: "测试".into(), confidence: 0.42 }],
+        };
+        let mixed = VideoTranscript {
+            status: "completed".into(),
+            locale: "zh-CN".into(),
+            engine: "apple_speech_on_device".into(),
+            full_text: "你好 world テスト".into(),
+            segments: vec![TranscriptSegment { start_ms: 0, end_ms: 500, text: "你好 world".into(), confidence: 0.72 }],
+        };
+        let clean_en = VideoTranscript {
+            status: "completed".into(),
+            locale: "en-US".into(),
+            engine: "apple_speech_on_device".into(),
+            full_text: "Hello world".into(),
+            segments: vec![TranscriptSegment { start_ms: 0, end_ms: 500, text: "Hello world".into(), confidence: 0.85 }],
+        };
+        assert!(should_try_fallback(&low, "zh-CN"));
+        assert!(should_try_fallback(&mixed, "zh-CN"));
+        assert!(prefer_fallback_transcript(&low, &clean_en));
+        assert!(prefer_fallback_transcript(&mixed, &clean_en));
     }
 }

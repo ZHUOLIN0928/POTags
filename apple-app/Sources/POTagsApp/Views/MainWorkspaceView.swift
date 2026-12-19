@@ -61,14 +61,7 @@ public struct MainWorkspaceView: View {
                     workspaceSplitView
                         .opacity(workspaceFadeOpacity)
                         .onAppear {
-                            var instant = Transaction()
-                            instant.disablesAnimations = true
-                            withTransaction(instant) {
-                                workspaceFadeOpacity = 0.0
-                            }
-                            withAnimation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion)) {
-                                workspaceFadeOpacity = 1.0
-                            }
+                            workspaceFadeOpacity = 1.0
                         }
                 }
             }
@@ -222,7 +215,8 @@ public struct MainWorkspaceView: View {
         let isSidebarHidden = columnVisibility == .detailOnly
         return NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView(store: store)
-                .navigationSplitViewColumnWidth(min: 224, ideal: 248, max: 292)
+                .frame(minWidth: 224)
+                .navigationSplitViewColumnWidth(min: 236, ideal: 252, max: 292)
         } detail: {
             WorkspaceDetailContentView(store: store, leadingSafeInset: isSidebarHidden ? dynamicLeadingSafeInset : 0)
                 .ignoresSafeArea(.container, edges: .top)

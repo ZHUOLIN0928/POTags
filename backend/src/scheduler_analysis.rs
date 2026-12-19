@@ -383,15 +383,27 @@ impl Engine {
                 None
             };
             let vision_faces = p1.vision.as_ref().map(|v| v.faces.as_slice()).unwrap_or_default();
-            let yolo_has_person = objects.as_ref().is_some_and(|objs| objs.iter().any(|o| o.label == "person"));
+            let vision_clean = p1.vision.is_some() && !p1.vision_used_fallback;
+            let vision_has_face = vision_faces.iter().any(|f| f.confidence >= 0.45);
+            let yolo_has_person = objects
+                .as_ref()
+                .is_some_and(|objs| objs.iter().any(|o| o.label == "person" && o.confidence >= 0.35));
             let run_sface = work.need_faces
-                && (p1.vision.is_none() || p1.vision_used_fallback || yolo_has_person || vision_faces.iter().any(|f| f.confidence >= 0.35));
+                && if vision_clean {
+                    vision_has_face
+                } else {
+                    vision_has_face || yolo_has_person || objects.is_none()
+                };
             let mut sface_errored = false;
             let embeddings = if run_sface {
                 match p1.preview.as_ref() {
                     Some(img) => match crate::onnx_analysis::detect_faces_and_embed(&work.path, img) {
-                        Ok(v) if !v.is_empty() => Some(v),
-                        Ok(_) => None,
+                        Ok(mut v) => {
+                            if vision_clean && !vision_faces.is_empty() {
+                                v.retain(|f| crate::scheduler_writers::vision_faces_match(f, vision_faces));
+                            }
+                            (!v.is_empty()).then_some(v)
+                        }
                         Err(_) => {
                             sface_errored = true;
                             None

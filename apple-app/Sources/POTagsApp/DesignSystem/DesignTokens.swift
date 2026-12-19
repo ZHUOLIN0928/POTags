@@ -165,6 +165,30 @@ private struct QuietSurfaceCardModifier: ViewModifier {
     }
 }
 
+private struct PotagsFieldChromeModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    let isFocused: Bool
+    let cornerRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(POTagsTheme.canvas(for: colorScheme))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        isFocused
+                            ? Color.accentColor.opacity(0.82)
+                            : Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.14),
+                        lineWidth: isFocused ? 1.5 : 1.0
+                    )
+            )
+            .animation(POTagsTheme.springHover, value: isFocused)
+    }
+}
+
 public extension View {
     /// 悬浮液态玻璃胶囊（默认 `.regular` 动态适应底层明暗确保文字高对比度可读）
     func nativeLiquidGlassCapsule(interactive: Bool = true, clear: Bool = false) -> some View {
@@ -200,14 +224,8 @@ public extension View {
         modifier(QuietSurfaceCardModifier(cornerRadius: cornerRadius))
     }
 
-    /// 聚焦描边修饰器，用于自定义 `.plain` 文本输入框
+    /// 聚焦描边修饰器，用于自定义 `.plain` 文本输入框（未聚焦时保持清晰灰框轮廓与底层卡片区隔）
     func potagsFieldChrome(isFocused: Bool, cornerRadius: CGFloat = 12) -> some View {
-        self
-            .quietSurfaceCard(cornerRadius: cornerRadius)
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(isFocused ? Color.accentColor.opacity(0.78) : Color.clear, lineWidth: 1.5)
-            )
-            .animation(POTagsTheme.springHover, value: isFocused)
+        modifier(PotagsFieldChromeModifier(isFocused: isFocused, cornerRadius: cornerRadius))
     }
 }

@@ -2,70 +2,14 @@ import SwiftUI
 import CoreGraphics
 import POTagsCore
 
-/// Isolated QuickLook + Spacebar monitor host so MainWorkspaceView.body never reads heroState.quickLookAssetId.
-struct QuickLookOverlayHost: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let store: AppStore
-    let heroState: HeroTransitionState
-    let isGalleryActive: Bool
-
-    var body: some View {
-        let isWorkspaceActive = store.launchPhase == .workspace && !store.isLightboxOpen
-        let qlAsset = heroState.quickLookAssetId.flatMap { store.assetIndexById[$0].map { store.assets[$0] } }
-        let dismiss = {
-            withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) {
-                heroState.closeQuickLook()
-            }
-        }
-        ZStack {
-            if isWorkspaceActive, let qlAsset {
-                Color.black.opacity(colorScheme == .dark ? 0.44 : 0.30)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: dismiss)
-                    .transition(.opacity)
-                    .zIndex(0)
-
-                QuickLookCardOverlay(
-                    store: store,
-                    asset: qlAsset,
-                    onDismiss: dismiss,
-                    onOpenDetail: { heroState.openLightboxWithHero(assetId: $0, store: store, reduceMotion: reduceMotion) }
-                )
-                .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
-                .zIndex(1)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .allowsHitTesting(isWorkspaceActive && qlAsset != nil)
-        .background(
-            SpacebarQuickLookMonitor(
-                isActive: isWorkspaceActive && isGalleryActive,
-                activeQuickLookAssetId: qlAsset?.assetId,
-                targetAssetIdProvider: { heroState.hoveredAssetId ?? store.selectionState.primarySelectedAssetId },
-                onOpen: { assetId in
-                    withAnimation(POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion)) { heroState.openQuickLook(assetId: assetId, store: store) }
-                    store.selectionState.focusSingle(assetId)
-                },
-                onClose: dismiss,
-                onStepSelection: { delta in
-                    store.moveSelection(delta: delta)
-                    if let nextId = store.selectionState.primarySelectedAssetId { heroState.openQuickLook(assetId: nextId, store: store) }
-                }
-            )
-            .allowsHitTesting(false)
-        )
-    }
-}
-
-/// Centered floating rounded QuickLook preview card (never fullscreen).
-/// Left ~72% displays high-res photo/video poster; right ~28% shows a clean minimalist metadata strip.
+/// Adaptive rounded QuickLook card: tightly fits photo aspect ratio (zero pillarbox black bars) and zooms continuously from/to its grid cell.
 struct QuickLookCardOverlay: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var store: AppStore
     let asset: AssetSummary
+    let originFrame: CGRect?
+    let isExpanded: Bool
     let onDismiss: () -> Void
     let onOpenDetail: (String) -> Void
 
@@ -97,11 +41,34 @@ struct QuickLookCardOverlay: View {
         return result
     }
 
+    private var resolvedAspectRatio: CGFloat {
+        if let img = (loadedAssetId == asset.assetId ? previewImage : nil) ?? cachedFastImage(), img.height > 0 {
+            return max(0.52, min(1.85, CGFloat(img.width) / CGFloat(img.height)))
+        }
+        if let w = asset.width, let h = asset.height, w > 0, h > 0 {
+            return max(0.52, min(1.85, CGFloat(w) / CGFloat(h)))
+        }
+        return 1.33
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let cardWidth = min(max(560, geo.size.width * 0.72), 920)
-            let cardHeight = min(max(400, geo.size.height * 0.76), 640)
-            let mediaWidth = floor(cardWidth * 0.72)
+            let infoWidth: CGFloat = 248
+            let maxMediaWidth = max(280, min(geo.size.width * 0.78 - infoWidth, 720))
+            let maxCardHeight = max(380, min(geo.size.height * 0.80, 680))
+            let aspect = resolvedAspectRatio
+            let rawMediaWidth = min(maxMediaWidth, maxCardHeight * aspect)
+            let rawCardHeight = min(maxCardHeight, max(360, rawMediaWidth / aspect))
+            let mediaWidth = floor(max(240, min(maxMediaWidth, rawCardHeight * aspect)))
+            let cardHeight = floor(rawCardHeight)
+            let cardWidth = mediaWidth + infoWidth + 0.5
+            let targetCenter = CGPoint(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
+            let origin = originFrame.flatMap { $0.width > 12 && $0.height > 12 ? $0 : nil }
+            let collapsedOffsetX: CGFloat = origin.map { $0.midX - targetCenter.x } ?? 0
+            let collapsedOffsetY: CGFloat = origin.map { $0.midY - targetCenter.y } ?? 0
+            let collapsedScaleX: CGFloat = origin.map { max(0.14, min(0.85, $0.width / max(1, cardWidth))) } ?? 0.90
+            let collapsedScaleY: CGFloat = origin.map { max(0.14, min(0.85, $0.height / max(1, cardHeight))) } ?? 0.90
+            let collapsedScale = max(collapsedScaleX, collapsedScaleY)
 
             ZStack {
                 HStack(spacing: 0) {
@@ -111,7 +78,7 @@ struct QuickLookCardOverlay: View {
                         .fill(POTagsTheme.hairline(for: colorScheme))
                         .frame(width: 0.5, height: cardHeight)
 
-                    infoStrip(width: cardWidth - mediaWidth - 0.5, height: cardHeight)
+                    infoStrip(width: infoWidth, height: cardHeight)
                 }
                 .frame(width: cardWidth, height: cardHeight)
                 .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(POTagsTheme.surface(for: colorScheme)))
@@ -119,6 +86,12 @@ struct QuickLookCardOverlay: View {
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.18), radius: 20, x: 0, y: 10)
                 .compositingGroup()
+                .scaleEffect(isExpanded || reduceMotion ? 1.0 : collapsedScale)
+                .offset(
+                    x: (isExpanded || reduceMotion) ? 0 : collapsedOffsetX,
+                    y: (isExpanded || reduceMotion) ? 0 : collapsedOffsetY
+                )
+                .opacity(isExpanded ? 1.0 : 0.0)
                 .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .onTapGesture {}
             }
@@ -136,10 +109,10 @@ struct QuickLookCardOverlay: View {
             if let img = (loadedAssetId == asset.assetId ? previewImage : nil) ?? cachedFastImage() {
                 Image(decorative: img, scale: 1.0)
                     .resizable()
-                    .scaledToFit()
-                    .padding(14)
+                    .scaledToFill()
                     .blur(radius: isSensitiveProtected ? 28 : 0)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(width: width, height: height)
+                    .clipped()
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: asset.isOnline ? asset.mediaKind.systemSymbol : "externaldrive.badge.minus")
@@ -372,15 +345,14 @@ struct QuickLookCardOverlay: View {
 
     private func cachedFastImage() -> CGImage? {
         guard let path = store.fastPreviewPath(for: asset.assetId) else { return nil }
-        return ThumbnailCache.shared.cachedMemoryImage(for: path, maxPixelSize: 1600, fallbackPixelSize: 360)
+        return ThumbnailCache.shared.cachedMemoryImage(for: path, maxPixelSize: 1600, fallbackPixelSize: 512)
+            ?? ThumbnailCache.shared.cachedMemoryImage(for: path, maxPixelSize: 512, fallbackPixelSize: 360)
     }
 
     private func loadPreview() async {
         let targetId = asset.assetId
         loadedAssetId = targetId
         previewImage = cachedFastImage()
-        try? await Task.sleep(for: .milliseconds(160))
-        guard !Task.isCancelled, asset.assetId == targetId else { return }
         let path = await store.resolveLocalFilePath(for: targetId)
         guard !Task.isCancelled, asset.assetId == targetId else { return }
         if let path {

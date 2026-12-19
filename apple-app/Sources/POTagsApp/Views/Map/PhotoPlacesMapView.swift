@@ -90,10 +90,12 @@ public struct PhotoPlacesMapView: View {
                         Text("地点")
                             .font(POTagsTheme.fontTitle2)
                             .tracking(-0.4)
-                        Text(entries.isEmpty ? "照片地图" : "\(entries.count) 项 · \(topPlaces.count) 个地区")
-                            .font(POTagsTheme.fontFootnote)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                        if !entries.isEmpty {
+                            Text("\(entries.count) 项 · \(topPlaces.count) 个地区")
+                                .font(POTagsTheme.fontFootnote)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)

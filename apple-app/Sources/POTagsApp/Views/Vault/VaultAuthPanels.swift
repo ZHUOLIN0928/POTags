@@ -39,12 +39,6 @@ struct VaultSetupPanel: View {
                 Text("启用私密保险箱")
                     .font(POTagsTheme.fontTitle2)
                     .tracking(-0.4)
-
-                Text("仅对移入保险箱的少数原件进行本地 AEAD 加密，其余照片原地不动；上锁后对主照片墙、搜索与 MCP 永久不可见。")
-                    .font(POTagsTheme.fontSubheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 400)
             }
 
             VStack(alignment: .leading, spacing: 12) {
@@ -120,7 +114,7 @@ struct VaultSetupPanel: View {
         .modifier(HorizontalShakeEffect(animatableData: reduceMotion ? 0 : CGFloat(vaultState.authShakeNonce)))
         .animation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion), value: vaultState.authShakeNonce)
         .task {
-            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(60))
             focusedField = .pass
         }
     }

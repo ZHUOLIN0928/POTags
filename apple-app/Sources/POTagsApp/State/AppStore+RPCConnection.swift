@@ -98,7 +98,7 @@ public extension AppStore {
 
     /// Clear derived state before the first await of the new session. In
     /// particular, never let an old original path take precedence over RPC.
-    private func clearPreviousLibraryForRPC() {
+    func clearPreviousLibraryForRPC() {
         cancelBackgroundWorkers()
         searchDebounceTask?.cancel()
         refreshAssetsTask?.cancel()

@@ -308,7 +308,7 @@ public struct BackgroundTasksDetailView: View {
                             .font(POTagsTheme.fontBodyStrong)
                         Text(job.isTerminalFailure ? "需重试" : job.status.displayName)
                             .font(POTagsTheme.fontMicro)
-                            .foregroundStyle(job.needsAttention ? Color.red : (done ? Color.green : POTagsTheme.secondaryText(for: colorScheme)))
+                            .foregroundStyle(statusPillColor(for: job, done: done))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(Capsule(style: .continuous).fill(POTagsTheme.elevatedSurface(for: colorScheme)))
@@ -336,11 +336,24 @@ public struct BackgroundTasksDetailView: View {
                     .progressViewStyle(.linear)
                     .accessibilityLabel("\(job.title)进度")
                     .accessibilityValue(job.spokenProgress)
-                    .tint(job.needsAttention ? Color.red : POTagsTheme.primaryText(for: colorScheme))
+                    .tint(progressTintColor(for: job))
             }
         }
         .padding(16)
         .quietSurfaceCard(cornerRadius: 16)
+    }
+
+    private func statusPillColor(for job: BackgroundJob, done: Bool) -> Color {
+        if job.status == .failed { return Color.red }
+        if job.isTerminalFailure { return Color.orange }
+        if done { return Color.green }
+        return POTagsTheme.secondaryText(for: colorScheme)
+    }
+
+    private func progressTintColor(for job: BackgroundJob) -> Color {
+        if job.status == .failed { return Color.red }
+        if job.failedItems > 0 && job.isHighFailureRate { return Color.orange }
+        return POTagsTheme.primaryText(for: colorScheme)
     }
 
     private var logsSection: some View {

@@ -19,6 +19,7 @@ struct PhotoGridMonthGroupedView: View {
     let onPrimaryTap: (String) -> Void
     let onToggleSelect: (String) -> Void
     var stickyHeaderState: GridStickyHeaderState? = nil
+    var anchorTracker: GridScrollAnchorTracker? = nil
 
     @ViewState private var visibleBucketLimit: Int = 8
 
@@ -138,8 +139,13 @@ struct PhotoGridMonthGroupedView: View {
             }
         )
         .equatable()
+        .id(item.assetId)
         .onAppear {
+            anchorTracker?.markAppeared(item.assetId)
             store.prefetchAround(assetId: item.assetId)
+        }
+        .onDisappear {
+            anchorTracker?.markDisappeared(item.assetId)
         }
     }
 }
@@ -182,6 +188,9 @@ private struct MonthBucketHeaderRow: View {
             if abs(headerOpacity - fade) > 0.02 {
                 headerOpacity = fade
             }
+        }
+        .onDisappear {
+            stickyHeaderState?.removeHeaderMinY(for: bucketId)
         }
     }
 }

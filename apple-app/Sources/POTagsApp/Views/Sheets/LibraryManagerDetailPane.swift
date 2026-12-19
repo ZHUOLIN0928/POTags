@@ -11,7 +11,9 @@ struct LibraryManagerDetailPane: View {
     let health: LibraryHealthStatus
     let isActiveLibrary: Bool
     let onSwitchAndOpen: () -> Void
+    let onOpenInNewWindow: () -> Void
     let onRemoveFromList: () -> Void
+    let onShowToast: (String, Bool) -> Void
 
     @ViewState private var roots: [WatchRootInfo] = []
     @ViewState private var isLoadingRoots: Bool = false
@@ -20,20 +22,12 @@ struct LibraryManagerDetailPane: View {
     @ViewState private var pendingUnlinkRoot: WatchRootInfo?
     @ViewState private var showRemoveLibConfirm: Bool = false
     @ViewState private var showLogSheet: Bool = false
-    @ViewState private var feedbackMessage: String?
-    @ViewState private var feedbackIsError: Bool = false
 
     var body: some View {
         let daemonErr = isActiveLibrary ? store.daemonBridge.lastDaemonError : nil
 
         VStack(alignment: .leading, spacing: 16) {
             headerSection(health: health)
-
-            if let feedbackMessage {
-                InlineFeedbackBanner(message: feedbackMessage, isError: feedbackIsError) {
-                    self.feedbackMessage = nil
-                }
-            }
 
             if !health.isHealthy {
                 InlineFeedbackBanner(message: health.detailMessage, isError: true)
@@ -79,7 +73,7 @@ struct LibraryManagerDetailPane: View {
             Button("从清单移除", role: .destructive) { onRemoveFromList() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("仅从最近打开清单中移除记录，不会删除磁盘上的 potags.sqlite 或原图。")
+            Text("仅从最近打开清单中移除记录，不会删除磁盘文件。")
         }
     }
 
@@ -99,6 +93,14 @@ struct LibraryManagerDetailPane: View {
                         .padding(.vertical, 5)
                         .background(Capsule(style: .continuous).fill(POTagsTheme.elevatedSurface(for: colorScheme)))
                 } else {
+                    Button {
+                        onOpenInNewWindow()
+                    } label: {
+                        Label("新窗口打开", systemImage: "macwindow.badge.plus")
+                    }
+                    .buttonStyle(QuietSecondaryButtonStyle())
+                    .disabled(!health.isHealthy)
+
                     Button("切换并打开") { onSwitchAndOpen() }
                         .buttonStyle(PrimaryActionButtonStyle())
                         .disabled(!health.isHealthy)
@@ -124,11 +126,19 @@ struct LibraryManagerDetailPane: View {
                 .buttonStyle(QuietSecondaryButtonStyle())
                 .disabled(!health.isHealthy && health != .databaseMissing)
 
-                Button("日志") { showLogSheet = true }
-                    .buttonStyle(QuietSecondaryButtonStyle())
+                Button {
+                    showLogSheet = true
+                } label: {
+                    Label("日志", systemImage: "doc.text")
+                }
+                .buttonStyle(QuietSecondaryButtonStyle())
 
-                Button("从列表移除") { showRemoveLibConfirm = true }
-                    .buttonStyle(QuietSecondaryButtonStyle())
+                Button {
+                    showRemoveLibConfirm = true
+                } label: {
+                    Label("从列表移除", systemImage: "trash")
+                }
+                .buttonStyle(QuietSecondaryButtonStyle())
             }
         }
     }
@@ -166,11 +176,9 @@ struct LibraryManagerDetailPane: View {
                     if ok {
                         await store.syncLocalLibraryToDaemon(rootPaths: roots.map(\.absPath))
                         await reloadRoots()
-                        feedbackIsError = false
-                        feedbackMessage = "已重新连接该资源库的 potagsd 实例"
+                        onShowToast("已重新连接本地引擎", false)
                     } else {
-                        feedbackIsError = true
-                        feedbackMessage = store.daemonBridge.lastDaemonError ?? "连接失败，请点击查看日志"
+                        onShowToast(store.daemonBridge.lastDaemonError ?? "连接失败，请查看日志", true)
                     }
                 }
             }
@@ -215,16 +223,15 @@ struct LibraryManagerDetailPane: View {
                     .disabled(rescanningRootId != nil || roots.isEmpty)
 
                     Button {
-                        if let picked = POTagsFormatters.pickDirectory(title: "链接原文件目录（只读）") {
+                        if let picked = POTagsFormatters.pickDirectory(title: "选择原图文件夹") {
                             isLinkingFolder = true
-                            feedbackIsError = false
-                            feedbackMessage = "正在扫描并链接「\(URL(fileURLWithPath: picked).lastPathComponent)」，请稍候..."
+                            let folderName = URL(fileURLWithPath: picked).lastPathComponent
+                            onShowToast("正在链接：\(folderName)", false)
                             Task {
                                 await store.mountNewReadOnlyDirectory(path: picked)
                                 await reloadRoots()
                                 isLinkingFolder = false
-                                feedbackIsError = false
-                                feedbackMessage = "已链接文件夹：\(URL(fileURLWithPath: picked).lastPathComponent)"
+                                onShowToast("已链接文件夹：\(folderName)", false)
                             }
                         }
                     } label: {
@@ -337,12 +344,10 @@ struct LibraryManagerDetailPane: View {
             rescanningRootId = nil
             switch outcome {
             case .success(let msg):
-                feedbackIsError = false
-                feedbackMessage = msg
+                onShowToast(msg, false)
                 await reloadRoots()
             case .failure(let err):
-                feedbackIsError = true
-                feedbackMessage = err.localizedDescription
+                onShowToast(err.localizedDescription, true)
             }
         }
     }
@@ -352,12 +357,10 @@ struct LibraryManagerDetailPane: View {
             let outcome = await store.unlinkWatchRootFromActiveLibrary(root: root)
             switch outcome {
             case .success(let msg):
-                feedbackIsError = false
-                feedbackMessage = msg
+                onShowToast(msg, false)
                 await reloadRoots()
             case .failure(let err):
-                feedbackIsError = true
-                feedbackMessage = err.localizedDescription
+                onShowToast(err.localizedDescription, true)
             }
         }
     }
