@@ -29,6 +29,7 @@ struct LightboxVideoPlayerView: View {
     @ViewState private var showVolumePopover: Bool = false
     @ViewState private var showSpeedPopover: Bool = false
     @ViewState private var showLiveCaptions: Bool = true
+    @ViewState private var showQuickJumpDock: Bool = true
     @ViewState private var isMouseAwake: Bool = false
     @ViewState private var isHoveringControls: Bool = false
     @ViewState private var idleHideTask: Task<Void, Never>?
@@ -53,6 +54,12 @@ struct LightboxVideoPlayerView: View {
     private var effectiveOffset: CGSize {
         guard effectiveZoom > 1.01 else { return .zero }
         return CGSize(width: baseOffset.width + dragDelta.width, height: baseOffset.height + dragDelta.height)
+    }
+
+    private var hasQuickJumpData: Bool {
+        !searchJumps.isEmpty
+            || !(timeline?.segments.isEmpty ?? true)
+            || !(timeline?.transcript?.segments.isEmpty ?? true)
     }
 
     private var shouldShowControls: Bool {
@@ -90,32 +97,43 @@ struct LightboxVideoPlayerView: View {
                 if size.width > 100 && size.height > 100 { stageSize = size }
             }
 
-            VStack(spacing: 10) {
+            VStack(spacing: 8) {
                 VideoTimelineOverlayStrip(
                     assetId: assetId,
                     timeline: timeline,
-                    searchJumps: searchJumps,
                     playbackSync: playbackSync,
-                    showLiveCaptions: showLiveCaptions,
-                    onSeekMilliseconds: { seekToMilliseconds($0, autoPlay: true) }
+                    showLiveCaptions: showLiveCaptions
                 )
 
                 if shouldShowControls {
-                    liquidGlassControlBar
-                        .onHover { hovering in
-                            isHoveringControls = hovering
-                            if hovering {
-                                idleHideTask?.cancel()
-                                isMouseAwake = true
-                            } else if isImmersive {
-                                scheduleIdleHide()
-                            }
+                    VStack(spacing: 8) {
+                        liquidGlassControlBar
+
+                        if showQuickJumpDock && hasQuickJumpData {
+                            VideoQuickJumpDockView(
+                                assetId: assetId,
+                                timeline: timeline,
+                                searchJumps: searchJumps,
+                                playbackSync: playbackSync,
+                                onSeekMilliseconds: { seekToMilliseconds($0, autoPlay: true) }
+                            )
+                            .transition(.opacity.combined(with: .move(edge: .bottom)))
                         }
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    }
+                    .onHover { hovering in
+                        isHoveringControls = hovering
+                        if hovering {
+                            idleHideTask?.cancel()
+                            isMouseAwake = true
+                        } else if isImmersive {
+                            scheduleIdleHide()
+                        }
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
             .padding(.horizontal, 28)
-            .padding(.bottom, 22)
+            .padding(.bottom, 18)
         }
         .onContinuousHover { phase in
             switch phase {
@@ -219,6 +237,21 @@ struct LightboxVideoPlayerView: View {
                 }
                 .buttonStyle(ToolbarIconButtonStyle(isActive: showLiveCaptions))
                 .help(showLiveCaptions ? "隐藏实时语音字幕" : "显示实时语音字幕")
+            }
+
+            if hasQuickJumpData {
+                Button {
+                    withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                        showQuickJumpDock.toggle()
+                    }
+                } label: {
+                    Image(systemName: "list.bullet.below.rectangle")
+                        .font(POTagsTheme.iconSmall)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(ToolbarIconButtonStyle(isActive: showQuickJumpDock))
+                .help(showQuickJumpDock ? "收起快速跳转栏" : "展开快速跳转栏")
+                .accessibilityLabel(showQuickJumpDock ? "收起快速跳转栏" : "展开快速跳转栏")
             }
 
             VideoSpeedPopoverButton(

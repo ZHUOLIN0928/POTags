@@ -1,36 +1,23 @@
 import SwiftUI
 import POTagsCore
 
-/// 视频播放器上方悬浮的实时语音字幕条与搜索命中快速跳转胶囊：
-/// - 仅在有激活字幕或存在搜索命中片段时呈现，零常驻视觉负担；
-/// - 严格遵循 Apple Liquid Glass 材质与 POTagsTheme 语义字号梯度。
+/// 视频播放器上方悬浮的实时语音字幕条（仅在字幕开启且当前句激活时呈现，零常驻视觉负担）。
+/// 快速跳转（命中 / 关键镜头 / 语音字幕）已独立置于主进度条下方的 `VideoQuickJumpDockView`。
 struct VideoTimelineOverlayStrip: View {
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let assetId: String
     let timeline: VideoTimelinePresentation?
-    let searchJumps: [VideoSearchMatchedSegment]
     let playbackSync: VideoPlaybackSyncState
     let showLiveCaptions: Bool
-    let onSeekMilliseconds: (Int) -> Void
 
     private var activeCaption: VideoTranscriptSegmentPresentation? {
         guard showLiveCaptions else { return nil }
         return playbackSync.activeTranscriptSegment(in: timeline, for: assetId)
     }
 
-    private var currentJumpIndex: Int {
-        guard !searchJumps.isEmpty else { return 0 }
-        let cur = playbackSync.assetId == assetId ? playbackSync.currentMs : 0
-        if let idx = searchJumps.lastIndex(where: { $0.jumpMs <= cur + 400 }) {
-            return idx
-        }
-        return 0
-    }
-
     var body: some View {
-        VStack(spacing: 8) {
+        Group {
             if let caption = activeCaption {
                 Text(caption.text)
                     .font(POTagsTheme.fontSubheadlineMedium)
@@ -47,69 +34,8 @@ struct VideoTimelineOverlayStrip: View {
                     .allowsHitTesting(false)
                     .transition(.opacity)
             }
-
-            if !searchJumps.isEmpty {
-                searchJumpStrip
-                    .transition(.opacity)
-            }
         }
         .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: activeCaption?.id)
-    }
-
-    private var searchJumpStrip: some View {
-        let idx = currentJumpIndex
-        let currentHit = searchJumps[idx]
-        let timeLabel = VideoTimelineSegmentPresentation.formatTimestamp(ms: currentHit.jumpMs)
-        let sourceLabel = currentHit.source == "asr_transcript"
-            ? "字幕"
-            : (currentHit.source == "video_ocr_object" ? "画面" : "语义")
-
-        return HStack(spacing: 6) {
-            Image(systemName: "sparkle.magnifyingglass")
-                .font(POTagsTheme.iconMicro)
-                .foregroundStyle(POTagsTheme.searchHighlightInk)
-                .padding(4)
-                .background(Circle().fill(POTagsTheme.searchHighlightYellow))
-
-            Text("命中 \(idx + 1)/\(searchJumps.count)")
-                .font(POTagsTheme.fontCaptionSemibold)
-                .monospacedDigit()
-
-            Text("· \(timeLabel) \(sourceLabel)")
-                .font(POTagsTheme.fontCaption)
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-
-            if searchJumps.count > 1 {
-                Divider()
-                    .frame(height: 12)
-                    .opacity(0.35)
-
-                Button {
-                    let prev = (idx - 1 + searchJumps.count) % searchJumps.count
-                    onSeekMilliseconds(searchJumps[prev].jumpMs)
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(POTagsTheme.iconMicro)
-                }
-                .buttonStyle(GhostIconButtonStyle(size: 22))
-                .help("上一处命中")
-
-                Button {
-                    let next = (idx + 1) % searchJumps.count
-                    onSeekMilliseconds(searchJumps[next].jumpMs)
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(POTagsTheme.iconMicro)
-                }
-                .buttonStyle(GhostIconButtonStyle(size: 22))
-                .help("下一处命中")
-            }
-        }
-        .padding(.leading, 8)
-        .padding(.trailing, 10)
-        .frame(height: 30)
-        .nativeLiquidGlassCapsule(interactive: true, clear: false)
     }
 }
 
