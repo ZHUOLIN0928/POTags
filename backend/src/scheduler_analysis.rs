@@ -510,7 +510,7 @@ impl Engine {
             }
             // 批次内有新人脸入库后，在同一写事务尾部批量凝聚碎片簇（3 SQL 批量加载，零 N+1）
             if any_new_faces {
-                let _ = crate::faces::consolidate_fragmented_identities(&tx, library_id);
+                let _ = crate::faces::maybe_consolidate_fragmented_identities(&tx, library_id);
             }
             tx.commit()?;
         }

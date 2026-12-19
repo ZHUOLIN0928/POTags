@@ -116,7 +116,7 @@ private struct OfflineIndexCompactRow: View {
             if let thumbPath = item.thumbnailPath {
                 AsyncThumbnailView(
                     filePath: thumbPath,
-                    mediaKind: item.mediaKind,
+                    mediaKind: item.thumbnailPath == nil ? item.mediaKind : .photo,
                     isOnline: true,
                     maxPixelSize: 96
                 )

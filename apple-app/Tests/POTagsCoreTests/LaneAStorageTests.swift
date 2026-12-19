@@ -105,6 +105,76 @@ struct LaneAStorageTests {
         #expect(decoded.removedAssets == 150)
         #expect(decoded.clearedJobs == 5)
     }
+
+    @Test("AssetSummary decodes primary_abs_path and remains backwards compatible when omitted")
+    func assetSummaryDecodesPrimaryAbsPath() throws {
+        let withPath = #"""
+        {
+            "asset_id": "asset-1",
+            "origin_library_id": "lib-1",
+            "media_kind": "photo",
+            "primary_filename": "IMG_0001.JPG",
+            "captured_at": "2026-12-01T10:00:00Z",
+            "imported_at": "2026-12-01T10:00:00Z",
+            "width": 4000,
+            "height": 3000,
+            "duration_ms": null,
+            "location_label": null,
+            "camera_make": "Apple",
+            "camera_model": "iPhone",
+            "thumb_rel_path": "thumbs/0123456789abcdef01234567.jpg",
+            "primary_abs_path": "/Volumes/ZHUOLIN/Photos/IMG_0001.JPG",
+            "is_favorite": false,
+            "rating": 0,
+            "is_online": true,
+            "hash_state": "verified",
+            "ai_provenance_kind": "camera_original"
+        }
+        """#.data(using: .utf8)!
+        let decodedWithPath = try JSONDecoder().decode(AssetSummary.self, from: withPath)
+        #expect(decodedWithPath.primaryAbsPath == "/Volumes/ZHUOLIN/Photos/IMG_0001.JPG")
+
+        let withoutPath = #"""
+        {
+            "asset_id": "asset-2",
+            "origin_library_id": "lib-1",
+            "media_kind": "photo",
+            "primary_filename": "IMG_0002.JPG",
+            "captured_at": null,
+            "imported_at": "2026-12-01T10:00:00Z",
+            "width": null,
+            "height": null,
+            "duration_ms": null,
+            "location_label": null,
+            "camera_make": null,
+            "camera_model": null,
+            "thumb_rel_path": null,
+            "is_favorite": false,
+            "rating": 0,
+            "is_online": true,
+            "hash_state": "pending",
+            "ai_provenance_kind": "unknown"
+        }
+        """#.data(using: .utf8)!
+        let decodedWithoutPath = try JSONDecoder().decode(AssetSummary.self, from: withoutPath)
+        #expect(decodedWithoutPath.primaryAbsPath == nil)
+    }
+
+    @Test("tickBackgroundJobs never completes 0/0 empty jobs")
+    func tickBackgroundJobsSkipsEmptyJobs() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("potags-empty-tick-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let backend = LocalInteractiveBackend()
+        let created = await backend.loadLocalDirectories(libraryName: "空库测试", dbDir: dir.path, rootPaths: [])
+        _ = try await backend.jobsSetPolicy(JobsSetPolicyParams(libraryId: created.libraryId, policy: .immediate))
+        let completed = await backend.tickBackgroundJobs()
+        #expect(completed.isEmpty)
+        let status = try await backend.jobsStatus(JobsStatusParams(libraryId: created.libraryId))
+        #expect(!status.jobs.contains { $0.totalItems == 0 && $0.status == .completed })
+    }
 }
 
 private final class DoneFlag: @unchecked Sendable {

@@ -78,7 +78,7 @@ public struct LightboxDetailView: View {
                 return img
             }
         }
-        if let path = store.localFilePathMap[asset.assetId] ?? store.allFilePathMap[asset.assetId] {
+        if let path = store.fastPreviewPath(for: asset.assetId) {
             return ThumbnailCache.shared.cachedMemoryImage(
                 for: path,
                 maxPixelSize: targetDetailPixels,
@@ -107,7 +107,7 @@ public struct LightboxDetailView: View {
         if item.assetId == asset.assetId {
             return resolvedDisplayedImage
         }
-        if let path = store.localFilePathMap[item.assetId] ?? store.allFilePathMap[item.assetId] {
+        if let path = store.fastPreviewPath(for: item.assetId) {
             let primarySize = item.mediaKind == .video ? 512 : targetDetailPixels
             return ThumbnailCache.shared.cachedMemoryImage(
                 for: path,
@@ -148,6 +148,7 @@ public struct LightboxDetailView: View {
                                 livePlayer: loadedAssetId == item.assetId ? livePlayer : nil,
                                 isPlayingLivePhoto: isPlayingLivePhoto,
                                 isImmersive: isImmersiveOverlay,
+                                isSensitiveProtected: isSensitiveProtected,
                                 liveTextAnalysis: liveTextAnalysis,
                                 isLiveTextHighlighted: $isLiveTextHighlighted,
                                 searchMatch: store.searchHighlightState.match(for: item.assetId),
@@ -182,9 +183,11 @@ public struct LightboxDetailView: View {
                             )
                             .transition(.identity)
                         } else if let neighborImg = cachedImageForFilmstrip(asset: item) {
+                            let neighborProtected = store.isSensitiveContentProtected(for: item, detail: nil)
                             Image(decorative: neighborImg, scale: 1.0)
                                 .resizable()
                                 .scaledToFit()
+                                .blur(radius: neighborProtected ? 34 : 0)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .allowsHitTesting(false)
                                 .transition(.identity)
@@ -202,7 +205,6 @@ public struct LightboxDetailView: View {
                 }
             }
             .offset(x: reduceMotion ? (-CGFloat(currentIndex) * slideStride) : (-effectivePage * slideStride))
-            .blur(radius: isSensitiveProtected ? 34 : 0)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
 

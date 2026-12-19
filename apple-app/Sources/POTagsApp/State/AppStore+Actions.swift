@@ -142,12 +142,17 @@ public extension AppStore {
         var localPaths: [String: String] = [:]
         localPaths.reserveCapacity(visible.count)
 
+        let previewDirectory = dataSourceMode == .unixSocketRPC ? activeLibraryDbDir : nil
         for (idx, item) in visible.enumerated() {
             indexMap[item.assetId] = idx
             if item.mediaKind == .video { vCount += 1 } else { pCount += 1 }
-            let path = item.isOnline ? paths[item.assetId] : nil
+            let path: String? = item.isOnline
+                ? (paths[item.assetId]
+                    ?? item.primaryAbsPath.map { POTagsDaemonPaths.standardizeFile($0) }
+                    ?? daemonBridge.daemonAbsPathByAssetId[item.assetId])
+                : nil
             if let path { localPaths[item.assetId] = path }
-            projected.append(AssetGridItem(asset: item, filePath: path))
+            projected.append(AssetGridItem(asset: item, filePath: path, previewDirectory: previewDirectory))
         }
 
         localFilePathMap = localPaths
@@ -351,7 +356,7 @@ public extension AppStore {
         batch.reserveCapacity(end - start)
         for i in start..<end where !oldRange.contains(i) {
             let item = gridItems[i]
-            if let path = item.filePath {
+            if let path = item.thumbnailPath ?? item.filePath ?? fastPreviewPath(for: item.assetId) {
                 batch.append((path, item.mediaKind))
             }
         }
@@ -366,7 +371,7 @@ public extension AppStore {
         var videoBatch: [(String, MediaKind)] = []
         for nIdx in neighborIndices {
             let item = gridItems[nIdx]
-            guard let path = item.filePath else { continue }
+            guard let path = item.filePath ?? item.thumbnailPath ?? fastPreviewPath(for: item.assetId) else { continue }
             if item.mediaKind == .video {
                 videoBatch.append((path, item.mediaKind))
             } else {

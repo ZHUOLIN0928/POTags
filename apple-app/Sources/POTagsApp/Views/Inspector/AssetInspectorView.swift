@@ -134,7 +134,7 @@ public struct AssetInspectorView: View {
                         exifDetail = nil
                         let autoExpand = store.selection == .album("smart-duplicates") || store.selection == .album("smart-blurry")
                         if showAnalysisDetails != autoExpand { showAnalysisDetails = autoExpand }
-                        if let path = store.localFilePathMap[asset.assetId] ?? store.allFilePathMap[asset.assetId] {
+                        if let path = await store.resolveLocalFilePath(for: asset.assetId) {
                             exifDetail = await PhotoEXIFReader.read(filePath: path)
                         }
                         await store.ensureAutoOCR(for: asset)
@@ -204,7 +204,7 @@ public struct AssetInspectorView: View {
                     .frame(height: 168)
                     .overlay {
                         AsyncThumbnailView(
-                            filePath: store.localFilePathMap[asset.assetId] ?? store.allFilePathMap[asset.assetId],
+                            filePath: store.fastPreviewPath(for: asset.assetId),
                             mediaKind: asset.mediaKind,
                             isOnline: asset.isOnline,
                             maxPixelSize: 520,

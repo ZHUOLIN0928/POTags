@@ -172,7 +172,7 @@ struct SettingsLibraryPane: View {
                 )
                 SettingsRowDivider()
                 HStack {
-                    Text("已用空间")
+                    Text("已用缓存（含离线缩略图）")
                         .font(POTagsTheme.fontBody)
                     Spacer()
                     Text("\(cacheUsageMB) MB")
@@ -192,14 +192,16 @@ struct SettingsLibraryPane: View {
         }
         .onAppear {
             libraryNameDraft = store.activeLibraryName
-            cacheUsageMB = ThumbnailCache.shared.diskCacheUsageMB()
+            Task { cacheUsageMB = await store.computeCombinedCacheUsageMB() }
         }
         .confirmationDialog("清理全部缩略图缓存？", isPresented: $showClearCacheConfirm, titleVisibility: .visible) {
             Button("清理缓存", role: .destructive) {
                 ThumbnailCache.shared.clearAll()
-                cacheUsageMB = 0
+                Task {
+                    cacheUsageMB = await store.computeCombinedCacheUsageMB()
+                }
                 feedbackIsError = false
-                feedbackMessage = "已清理缩略图缓存"
+                feedbackMessage = "已清理内存与本地预览缓存"
             }
             Button("取消", role: .cancel) {}
         } message: {
@@ -246,10 +248,16 @@ struct SettingsLibraryPane: View {
         feedbackIsError = false
         feedbackMessage = "已在后台开始索引「\(name)」"
         Task {
-            await store.mountNewReadOnlyDirectory(path: path)
+            let result = await store.mountNewReadOnlyDirectory(path: path)
             pendingAddPaths.removeAll { POTagsDaemonPaths.standardizeDirectory($0) == std }
-            feedbackIsError = false
-            feedbackMessage = "已添加目录「\(name)」，后台持续扫描"
+            switch result {
+            case .success(let msg):
+                feedbackIsError = false
+                feedbackMessage = msg
+            case .failure(let err):
+                feedbackIsError = true
+                feedbackMessage = "添加目录失败：\(err.localizedDescription)"
+            }
         }
     }
 
@@ -312,6 +320,9 @@ struct SettingsLibraryPane: View {
             return
         }
         store.activeLibraryName = trimmed
+        store.persistActiveLibrarySnapshotToRegistry()
+        feedbackIsError = false
+        feedbackMessage = "已重命名图库为「\(trimmed)」"
     }
 
     private func watchRootRow(_ root: WatchRootInfo) -> some View {

@@ -1,6 +1,15 @@
 import SwiftUI
 import POTagsCore
 
+/// 快照值类型：让 `PhotoGridCell.Equatable` 在 `nonisolated static func ==` 中安全感知偏好徽标开关变化
+struct PhotoGridBadgeFlags: Equatable, Sendable {
+    let showMediaTypeBadge: Bool
+    let showRawBadge: Bool
+    let showFavoriteBadge: Bool
+    let enableAIProvenance: Bool
+    let showSourceBadge: Bool
+}
+
 /// 120Hz ProMotion 照片墙单元格：
 /// - 默认浏览态零多选框；多选态彻底禁用单图拖拽防止误拖；
 /// - 支持收藏、实况、视频时长、RAW 与 AI 来源角标按偏好独立显隐；
@@ -13,6 +22,7 @@ struct PhotoGridCell: View, Equatable {
     let thumbnailPixelSize: Int
     let selectionState: SelectionState
     let preferences: AppPreferences
+    let badgeFlags: PhotoGridBadgeFlags
     let isViewingUserAlbum: Bool
     let isViewingPerson: Bool
     let isViewingPrivacyReview: Bool
@@ -67,6 +77,13 @@ struct PhotoGridCell: View, Equatable {
         self.thumbnailPixelSize = thumbnailPixelSize
         self.selectionState = selectionState
         self.preferences = preferences
+        self.badgeFlags = PhotoGridBadgeFlags(
+            showMediaTypeBadge: preferences.showMediaTypeBadge,
+            showRawBadge: preferences.showRawBadge,
+            showFavoriteBadge: preferences.showFavoriteBadge,
+            enableAIProvenance: preferences.enableAIProvenance,
+            showSourceBadge: preferences.showSourceBadge
+        )
         self.isViewingUserAlbum = isViewingUserAlbum
         self.isViewingPerson = isViewingPerson
         self.isViewingPrivacyReview = isViewingPrivacyReview
@@ -92,6 +109,7 @@ struct PhotoGridCell: View, Equatable {
     nonisolated static func == (lhs: PhotoGridCell, rhs: PhotoGridCell) -> Bool {
         lhs.item == rhs.item
             && lhs.thumbnailPixelSize == rhs.thumbnailPixelSize
+            && lhs.badgeFlags == rhs.badgeFlags
             && lhs.isViewingUserAlbum == rhs.isViewingUserAlbum
             && lhs.isViewingPerson == rhs.isViewingPerson
             && lhs.isViewingPrivacyReview == rhs.isViewingPrivacyReview
@@ -249,16 +267,33 @@ struct PhotoGridCell: View, Equatable {
                     isHovered: isHovered
                 )
             }
-            .contentShape(Rectangle())
-            .onGeometryChange(for: CGRect.self) { geo in
-                geo.frame(in: .named("potagsWindowRoot"))
-            } action: { rect in
-                heroState?.recordCellFrame(rect, for: item.assetId)
+            .overlay {
+                // 仅在悬停单格上采集 Hero 起点坐标（滚动期 0 个 onGeometryChange，保 120Hz 零开销）
+                if isHovered, let heroState {
+                    Color.clear
+                        .allowsHitTesting(false)
+                        .onGeometryChange(for: CGRect.self) { geo in
+                            geo.frame(in: .named("potagsWindowRoot"))
+                        } action: { rect in
+                            heroState.recordCellFrame(rect, for: item.assetId)
+                        }
+                }
             }
+            .contentShape(Rectangle())
             .onDisappear {
+                if heroState?.hoveredAssetId == item.assetId {
+                    heroState?.hoveredAssetId = nil
+                }
                 heroState?.removeCellFrame(for: item.assetId)
             }
-            .onHover { isHovered = $0 }
+            .onHover { hovering in
+                isHovered = hovering
+                if hovering {
+                    heroState?.hoveredAssetId = item.assetId
+                } else if heroState?.hoveredAssetId == item.assetId {
+                    heroState?.hoveredAssetId = nil
+                }
+            }
             .onTapGesture(perform: onPrimaryTap)
             .contextMenu {
                 PhotoGridCellContextMenu(

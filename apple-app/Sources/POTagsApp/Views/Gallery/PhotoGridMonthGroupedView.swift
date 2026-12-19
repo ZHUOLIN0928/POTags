@@ -3,6 +3,8 @@ import POTagsCore
 
 /// Apple Photos 极简风格按月份分段照片墙（读取 `AppStore` 缓存分桶，零每帧重复 O(N) 计算）
 struct PhotoGridMonthGroupedView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(HeroTransitionState.self) private var heroState: HeroTransitionState?
     @Bindable var store: AppStore
     let columns: [GridItem]
     let hasTopBanner: Bool
@@ -68,7 +70,13 @@ struct PhotoGridMonthGroupedView: View {
                                 onPrimaryTap: { onPrimaryTap(item.assetId) },
                                 onToggleSelect: { onToggleSelect(item.assetId) },
                                 onToggleFavorite: { Task { await store.toggleFavorite(assetId: item.assetId) } },
-                                onOpenLightbox: { store.openLightbox(assetId: item.assetId) },
+                                onOpenLightbox: {
+                                    if let heroState {
+                                        heroState.openLightboxWithHero(assetId: item.assetId, store: store, reduceMotion: reduceMotion)
+                                    } else {
+                                        store.openLightbox(assetId: item.assetId)
+                                    }
+                                },
                                 onRevealInFinder: { Task { await store.revealInFinder(assetId: item.assetId) } },
                                 onExport: {
                                     if !store.selectionState.isSelected(item.assetId) {

@@ -13,6 +13,7 @@ struct LightboxVideoPlayerView: View {
     let assetId: String
     let posterImage: CGImage?
     let isImmersive: Bool
+    let isSensitiveProtected: Bool
     let timeline: VideoTimelinePresentation?
     let searchJumps: [VideoSearchMatchedSegment]
     let playbackSync: VideoPlaybackSyncState
@@ -33,6 +34,7 @@ struct LightboxVideoPlayerView: View {
     @ViewState private var isMouseAwake: Bool = false
     @ViewState private var isHoveringControls: Bool = false
     @ViewState private var idleHideTask: Task<Void, Never>?
+    @ViewState private var pendingSeekCommand: VideoSeekCommand?
 
     // 视频缩放与平移态
     @ViewState private var baseZoomScale: CGFloat = 1.0
@@ -83,6 +85,7 @@ struct LightboxVideoPlayerView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .opacity(isVideoReady ? 1.0 : 0.0)
             }
+            .blur(radius: isSensitiveProtected ? 34 : 0)
             .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: isVideoReady)
             .scaleEffect(effectiveZoom)
             .offset(effectiveOffset)
@@ -155,17 +158,15 @@ struct LightboxVideoPlayerView: View {
         // The inspector can dispatch before the async lightbox load creates this player.
         .onChange(of: seekCommand, initial: true) { _, observed in
             guard observed.assetId == assetId, let cmd = takeVideoSeek(observed) else { return }
-            let clamped = clock.duration > 0 ? min(clock.duration, max(0, cmd.targetSeconds)) : max(0, cmd.targetSeconds)
-            clock.currentTime = clamped
-            player.seek(to: CMTime(seconds: clamped, preferredTimescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
-            if cmd.autoPlay && !clock.isPlaying {
-                player.playImmediately(atRate: Float(playbackRate))
-                clock.isPlaying = true
+            if clock.duration > 0 || player.currentItem?.status == .readyToPlay { applySeekCommand(cmd) }
+            else { pendingSeekCommand = cmd }
+        }
+        .onChange(of: clock.duration) { _, dur in
+            if dur > 0, let cmd = pendingSeekCommand, cmd.assetId == assetId {
+                pendingSeekCommand = nil; applySeekCommand(cmd)
             }
         }
-        .task(id: ObjectIdentifier(player)) {
-            await observePlayerState()
-        }
+        .task(id: ObjectIdentifier(player)) { await observePlayerState() }
     }
 
     private func wakeControls() {
@@ -352,10 +353,18 @@ struct LightboxVideoPlayerView: View {
         }
     }
 
+    private func applySeekCommand(_ cmd: VideoSeekCommand) {
+        let clamped = clock.duration > 0 ? min(clock.duration, max(0, cmd.targetSeconds)) : max(0, cmd.targetSeconds)
+        clock.currentTime = clamped
+        playbackSync.update(assetId: assetId, currentSeconds: clamped, durationSeconds: clock.duration, isPlaying: cmd.autoPlay || clock.isPlaying)
+        player.seek(to: CMTime(seconds: clamped, preferredTimescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
+        if cmd.autoPlay && !clock.isPlaying { player.playImmediately(atRate: Float(playbackRate)); clock.isPlaying = true }
+    }
+
     private func skip(by seconds: Double) {
+        guard clock.duration > 0 else { return }
         let target = max(0, min(clock.duration, clock.currentTime + seconds))
-        clock.currentTime = target
-        player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+        clock.currentTime = target; player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
     }
 
     private func seekToMilliseconds(_ ms: Int, autoPlay: Bool) {
@@ -381,10 +390,10 @@ struct LightboxVideoPlayerView: View {
         if let item = player.currentItem, let loaded = try? await item.asset.load(.duration), loaded.isNumeric {
             clock.duration = max(0, CMTimeGetSeconds(loaded))
         }
-        guard !Task.isCancelled else {
-            clock.detach()
-            return
-        }
+        guard !Task.isCancelled else { clock.detach(); return }
         isVideoReady = true
+        if let cmd = pendingSeekCommand, cmd.assetId == assetId {
+            pendingSeekCommand = nil; applySeekCommand(cmd)
+        }
     }
 }

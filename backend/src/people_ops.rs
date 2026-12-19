@@ -1,7 +1,7 @@
 use crate::{
     db::Database,
     engine::{asset_json_from_row, Engine},
-    query_ops::{collect_json, ensure_library, ensure_library_conn, resolve_alias, ASSET_COLS, ASSET_JOIN, INSTANT_SQL},
+    query_ops::{attach_primary_abs_paths, collect_json, ensure_library, ensure_library_conn, resolve_alias, ASSET_COLS, ASSET_JOIN, INSTANT_SQL, ONLINE_SQL},
     vault_ops::req_str,
 };
 use anyhow::{anyhow, ensure, Result};
@@ -37,6 +37,7 @@ impl Engine {
                            JOIN logical_assets a ON a.asset_id = o.asset_id
                            LEFT JOIN analysis_face_prefs pr ON pr.identity_id = i.identity_id
                            WHERE i.library_id = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none'
+                             AND EXISTS (SELECT 1 FROM file_instances fi JOIN watch_roots wr ON wr.root_id = fi.watch_root_id WHERE fi.asset_id = a.asset_id AND wr.is_online = 1)
                        ),
                        counts AS (
                            SELECT identity_id, COUNT(DISTINCT asset_id) AS cnt
@@ -98,10 +99,12 @@ impl Engine {
             ensure_library_conn(conn, lib_id)?;
 
             let total: i64 = conn.query_row(
-                "SELECT COUNT(DISTINCT a.asset_id)
-                 FROM analysis_face_observations o
-                 JOIN logical_assets a ON a.asset_id = o.asset_id
-                 WHERE o.identity_id = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none'",
+                &format!(
+                    "SELECT COUNT(DISTINCT a.asset_id)
+                     FROM analysis_face_observations o
+                     JOIN logical_assets a ON a.asset_id = o.asset_id
+                     WHERE o.identity_id = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none' AND {ONLINE_SQL}"
+                ),
                 [person_id],
                 |r| r.get(0),
             )?;
@@ -113,7 +116,7 @@ impl Engine {
                  page AS (
                      SELECT a.asset_id FROM matched m
                      JOIN logical_assets a ON a.asset_id = m.asset_id
-                     WHERE a.is_deleted = 0 AND a.vault_state = 'none'
+                     WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {ONLINE_SQL}
                      ORDER BY {INSTANT_SQL} DESC, a.asset_id DESC
                      LIMIT ?2 OFFSET ?3
                  )
@@ -122,7 +125,8 @@ impl Engine {
                  {ASSET_JOIN}
                  GROUP BY a.asset_id ORDER BY {INSTANT_SQL} DESC, a.asset_id DESC"
             );
-            let items = collect_json(conn, &sql, params![person_id, limit, offset], asset_json_from_row)?;
+            let mut items = collect_json(conn, &sql, params![person_id, limit, offset], asset_json_from_row)?;
+            attach_primary_abs_paths(conn, &mut items)?;
             let next_cursor = (!items.is_empty() && offset + (items.len() as i64) < total)
                 .then(|| (offset + (items.len() as i64)).to_string());
             Ok(json!({ "items": items, "next_cursor": next_cursor, "total_count": total }))

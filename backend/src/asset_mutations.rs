@@ -288,7 +288,18 @@ impl Engine {
                 "UPDATE analysis_library_policy SET policy = 'immediate', updated_at = ?1 WHERE library_id = ?2",
                 params![now, library_id],
             )?;
-            if matches!(job_type, "semantic_embed" | "ocr_extract" | "ai_provenance" | "all") {
+            if matches!(
+                job_type,
+                "semantic_embed"
+                    | "ocr_extract"
+                    | "ai_provenance"
+                    | "face_cluster"
+                    | "faces_sface"
+                    | "quality_dedup"
+                    | "yolox"
+                    | "video_timeline"
+                    | "all"
+            ) {
                 // Analysis only accepts verified files. A forced resume must not
                 // leave its required hash work paused; unrelated jobs stay paused.
                 tx.execute(
@@ -400,6 +411,17 @@ impl Engine {
                     [library_id],
                 )?
             }
+            "quality_dedup" | "yolox" | "video_timeline" => {
+                let status_cond = if force_all { "" } else { " AND status != 'done'" };
+                tx.execute(
+                    &format!(
+                        "DELETE FROM analysis_capability_state
+                         WHERE asset_id IN ({asset_scope_sql})
+                           AND capability = ?2{status_cond}"
+                    ),
+                    params![library_id, job_type],
+                )?
+            }
             "thumbnail_gen" => {
                 if force_all {
                     tx.execute(
@@ -422,6 +444,7 @@ impl Engine {
             "blake3_hash" => tx.execute(
                 "UPDATE file_instances SET hash_state = 'pending'
                  WHERE watch_root_id IN (SELECT root_id FROM watch_roots WHERE library_id = ?1 AND is_online = 1)
+                   AND asset_id IN (SELECT asset_id FROM logical_assets WHERE is_deleted = 0 AND vault_state = 'none')
                    AND (hash_state = 'missing' OR ?2 = 1)",
                 params![library_id, i64::from(force_all)],
             )?,
@@ -439,6 +462,9 @@ impl Engine {
             "ai_provenance" => vec![("ai_provenance", "AI 来源与 C2PA 识别")],
             "thumbnail_gen" => vec![("thumbnail_gen", "离线缩略图生成")],
             "blake3_hash" => vec![("blake3_hash", "BLAKE3 指纹校验")],
+            "face_cluster" | "faces_sface" | "quality_dedup" | "yolox" | "video_timeline" => {
+                vec![("ocr_extract", "OCR 文字提取")]
+            }
             other => vec![(other, other)],
         };
 

@@ -13,6 +13,10 @@ public extension AppStore {
         let libraryID = activeLibraryId
         let mode = dataSourceMode
         jobTickerTask = Task(priority: .utility) { [weak self] in
+            var rpcTickCount = 0
+            var previousCompletedJobIds: Set<String> = Set(
+                (self?.jobsState.status.jobs ?? []).filter(\.isFinishedSuccessfully).map(\.jobId)
+            )
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, !Task.isCancelled else { break }
@@ -24,7 +28,30 @@ public extension AppStore {
                 }
                 if mode == .unixSocketRPC {
                     // The Rust scheduler advances independently. Never tick the local prototype here.
+                    rpcTickCount += 1
+                    let quickScanWasActive = self.jobsState.status.jobs.contains {
+                        $0.jobType == "quick_scan" && ($0.status == .running || $0.status == .queued)
+                    }
                     await self.refreshJobs()
+                    guard !Task.isCancelled, self.activeLibraryId == libraryID, self.dataSourceMode == mode else { break }
+                    let nowCompleted = Set(self.jobsState.status.jobs.filter(\.isFinishedSuccessfully).map(\.jobId))
+                    let anyNewlyCompleted = !nowCompleted.subtracting(previousCompletedJobIds).isEmpty
+                    previousCompletedJobIds = nowCompleted
+                    let stillActive = self.jobsState.hasRunningOrQueuedJobs || self.daemonBridge.hasRunningOrQueuedDaemonJobs
+                    if anyNewlyCompleted || !stillActive || rpcTickCount % 4 == 0 {
+                        await self.refreshRPCRootsAndPeople()
+                        if let albumsRes = try? await self.rpcBackend.albumsList(AlbumsListParams(libraryId: libraryID)) {
+                            guard !Task.isCancelled, self.activeLibraryId == libraryID, self.dataSourceMode == mode else { break }
+                            if self.smartAlbums != albumsRes.smartAlbums { self.smartAlbums = albumsRes.smartAlbums }
+                            if self.userAlbums != albumsRes.userAlbums { self.userAlbums = albumsRes.userAlbums }
+                        }
+                        if (quickScanWasActive || anyNewlyCompleted),
+                           self.selection == .allPhotos,
+                           self.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                           self.gridItems.count < 500 {
+                            await self.refreshAssets()
+                        }
+                    }
                     continue
                 }
                 let completedJobs = await self.localBackend.tickBackgroundJobs()

@@ -68,6 +68,8 @@ public final class HeroTransitionState {
 
     /// Non-observed cell frames in `"potagsWindowRoot"` coordinate space (zero redraw overhead during scroll).
     @ObservationIgnored private var cellFrames: [String: CGRect] = [:]
+    /// Currently hovered grid cell assetId for hover-to-peek Spacebar QuickLook (non-observed: zero redraw overhead).
+    @ObservationIgnored public var hoveredAssetId: String? = nil
     @ObservationIgnored private var transitionTask: Task<Void, Never>?
     @ObservationIgnored private var transitionToken: Int = 0
 
@@ -94,7 +96,11 @@ public final class HeroTransitionState {
         return rect
     }
 
-    public func openQuickLook(assetId: String) {
+    public func openQuickLook(assetId: String, store: AppStore) {
+        guard store.assetIndexById[assetId] != nil else {
+            quickLookAssetId = nil
+            return
+        }
         quickLookAssetId = assetId
     }
 
@@ -113,13 +119,13 @@ public final class HeroTransitionState {
         guard !reduceMotion,
               let startRect = originFrame(for: assetId),
               detailContentRect.width > 120,
-              detailContentRect.height > 120 else {
+              detailContentRect.height > 120,
+              let cachedImg = cachedImage(for: assetId, store: store) else {
             cancelTransition()
             store.openLightbox(assetId: assetId)
             return
         }
 
-        let cachedImg = cachedImage(for: assetId, store: store)
         transitionTask?.cancel()
         transitionToken &+= 1
         let token = transitionToken
@@ -171,13 +177,13 @@ public final class HeroTransitionState {
               !store.isImmersivePreview,
               let endRect = originFrame(for: assetId),
               detailContentRect.width > 120,
-              detailContentRect.height > 120 else {
+              detailContentRect.height > 120,
+              let cachedImg = cachedImage(for: assetId, store: store) else {
             cancelTransition()
             store.closeLightbox()
             return
         }
 
-        let cachedImg = cachedImage(for: assetId, store: store)
         transitionTask?.cancel()
         transitionToken &+= 1
         let token = transitionToken
@@ -228,7 +234,7 @@ public final class HeroTransitionState {
     }
 
     private func cachedImage(for assetId: String, store: AppStore) -> CGImage? {
-        guard let path = store.localFilePathMap[assetId] ?? store.allFilePathMap[assetId] else {
+        guard let path = store.fastPreviewPath(for: assetId) else {
             return nil
         }
         return ThumbnailCache.shared.cachedMemoryImage(

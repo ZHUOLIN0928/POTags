@@ -16,6 +16,7 @@ struct LightboxMediaStage: View {
     let livePlayer: AVPlayer?
     let isPlayingLivePhoto: Bool
     let isImmersive: Bool
+    let isSensitiveProtected: Bool
     let liveTextAnalysis: ImageAnalysis?
     @Binding var isLiveTextHighlighted: Bool
     let searchMatch: AssetSearchMatch?
@@ -67,6 +68,7 @@ struct LightboxMediaStage: View {
                     assetId: asset.assetId,
                     posterImage: displayedImage,
                     isImmersive: isImmersive,
+                    isSensitiveProtected: isSensitiveProtected,
                     timeline: videoTimeline,
                     searchJumps: videoSearchJumps,
                     playbackSync: videoPlaybackSync,
@@ -80,7 +82,8 @@ struct LightboxMediaStage: View {
                 ZStack {
                     if useImmersivePortal {
                         // Continuous C-infinity native Metal optical portal (still photos in immersive mode only)
-                        ImmersiveBorderlessPortalView(cgImage: img)
+                        ImmersiveBorderlessPortalView(assetId: asset.assetId, cgImage: img)
+                            .blur(radius: isSensitiveProtected ? 34 : 0)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .transition(.opacity)
                     } else if let analysis = liveTextAnalysis, !isPlayingLivePhoto {
@@ -93,6 +96,7 @@ struct LightboxMediaStage: View {
                                 isLiveTextLocked = locked
                             }
                         )
+                        .blur(radius: isSensitiveProtected ? 34 : 0)
                         .scaleEffect(effectiveZoom)
                         .offset(effectiveOffset)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -100,6 +104,7 @@ struct LightboxMediaStage: View {
                         Image(decorative: img, scale: 1.0)
                             .resizable()
                             .scaledToFit()
+                            .blur(radius: isSensitiveProtected ? 34 : 0)
                             .scaleEffect(effectiveZoom)
                             .offset(effectiveOffset)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -126,6 +131,7 @@ struct LightboxMediaStage: View {
                                 CGSize(width: max(1, img.width), height: max(1, img.height)),
                                 contentMode: .fit
                             )
+                            .blur(radius: isSensitiveProtected ? 34 : 0)
                             .scaleEffect(effectiveZoom)
                             .offset(effectiveOffset)
                             .allowsHitTesting(false)

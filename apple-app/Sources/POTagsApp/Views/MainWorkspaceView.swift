@@ -198,12 +198,14 @@ public struct MainWorkspaceView: View {
                 )
                 SpacebarQuickLookMonitor(
                     isActive: store.launchPhase == .workspace && !store.isLightboxOpen && isGalleryDestination,
-                    activeQuickLookAssetId: heroState.quickLookAssetId,
-                    selectedAssetId: store.selectionState.primarySelectedAssetId,
+                    activeQuickLookAssetId: quickLookAsset?.assetId,
+                    targetAssetIdProvider: {
+                        store.selectionState.primarySelectedAssetId ?? heroState.hoveredAssetId
+                    },
                     onOpen: { assetId in
                         store.selectionState.focusSingle(assetId)
                         withAnimation(POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion)) {
-                            heroState.openQuickLook(assetId: assetId)
+                            heroState.openQuickLook(assetId: assetId, store: store)
                         }
                     },
                     onClose: {
@@ -213,7 +215,7 @@ public struct MainWorkspaceView: View {
                     },
                     onStepSelection: { delta in
                         store.moveSelection(delta: delta)
-                        if let nextId = store.selectionState.primarySelectedAssetId { heroState.openQuickLook(assetId: nextId) }
+                        if let nextId = store.selectionState.primarySelectedAssetId { heroState.openQuickLook(assetId: nextId, store: store) }
                     }
                 )
             }

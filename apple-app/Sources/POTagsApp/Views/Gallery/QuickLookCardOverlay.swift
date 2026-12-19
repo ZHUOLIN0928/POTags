@@ -341,7 +341,7 @@ struct QuickLookCardOverlay: View {
     }
 
     private func cachedFastImage() -> CGImage? {
-        guard let path = store.localFilePathMap[asset.assetId] ?? store.allFilePathMap[asset.assetId] else {
+        guard let path = store.fastPreviewPath(for: asset.assetId) else {
             return nil
         }
         return ThumbnailCache.shared.cachedMemoryImage(

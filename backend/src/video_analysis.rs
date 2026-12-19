@@ -395,7 +395,7 @@ impl Engine {
             processed += 1;
         }
         if any_new_faces {
-            let _ = crate::faces::consolidate_fragmented_identities(&tx, library_id);
+            let _ = crate::faces::maybe_consolidate_fragmented_identities(&tx, library_id);
         }
         tx.commit()?;
         Ok(processed)

@@ -233,3 +233,228 @@ fn jobs_truth_normalizes_stale_running_jobs_when_no_online_roots() {
     assert_eq!(thumb["processed_items"], 0);
     assert_eq!(thumb["failed_items"], 0);
 }
+
+#[test]
+fn assets_list_and_people_assets_include_primary_abs_path() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("AbsPathRoot");
+    fs::create_dir_all(&root).unwrap();
+    let file_path = root.join("hello.jpg");
+    fs::write(&file_path, b"hello").unwrap();
+
+    let db_path = tmp.path().join("potags.sqlite");
+    let engine = Engine::open(&db_path).unwrap();
+    let created = rpc(
+        &engine,
+        "library.create",
+        json!({ "name": "绝对路径测试", "db_dir": tmp.path(), "initial_root_paths": [root] }),
+    );
+    let lib_id = created["library_id"].as_str().unwrap().to_string();
+
+    let listed = rpc(&engine, "assets.list", json!({ "library_id": lib_id, "limit": 10 }));
+    let item = &listed["items"][0];
+    let asset_id = item["asset_id"].as_str().unwrap().to_string();
+    let expected = file_path.to_string_lossy().to_string();
+    assert_eq!(item["primary_abs_path"].as_str(), Some(expected.as_str()));
+
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO analysis_face_identities(identity_id, library_id, display_name, embedding_json, sample_count, user_labeled, created_at, updated_at)
+         VALUES('p-abs', ?1, '张三', '[0.1]', 1, 1, '2026-12-19', '2026-12-19')",
+        [&lib_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO analysis_face_observations(asset_id, face_ordinal, library_id, identity_id, embedding_json, bbox_json, confidence, created_at)
+         VALUES(?1, 0, ?2, 'p-abs', '[0.1]', '{\"x\":0,\"y\":0,\"width\":0.2,\"height\":0.2}', 0.9, '2026-12-19')",
+        params![asset_id, lib_id],
+    )
+    .unwrap();
+
+    let passets = rpc(
+        &engine,
+        "people.assets",
+        json!({ "library_id": lib_id, "person_id": "p-abs", "limit": 10 }),
+    );
+    assert_eq!(passets["items"][0]["primary_abs_path"].as_str(), Some(expected.as_str()));
+}
+
+#[test]
+fn jobs_reanalyze_face_cluster_maps_to_ocr_extract_without_check_failure() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("Reanalyze");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("p.jpg"), b"img").unwrap();
+
+    let db_path = tmp.path().join("potags.sqlite");
+    let engine = Engine::open(&db_path).unwrap();
+    let created = rpc(
+        &engine,
+        "library.create",
+        json!({ "name": "重算映射测试", "db_dir": tmp.path(), "initial_root_paths": [root] }),
+    );
+    let lib_id = created["library_id"].as_str().unwrap().to_string();
+    let listed = rpc(&engine, "assets.list", json!({ "library_id": lib_id, "limit": 10 }));
+    let asset_id = listed["items"][0]["asset_id"].as_str().unwrap().to_string();
+
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at)
+         VALUES(?1, 'faces_sface', '1', 'done', '2026-12-19')",
+        [&asset_id],
+    )
+    .unwrap();
+    conn.execute(
+        "DELETE FROM background_jobs WHERE library_id = ?1 AND job_type = 'ocr_extract'",
+        [&lib_id],
+    )
+    .unwrap();
+
+    let res = rpc(
+        &engine,
+        "jobs.reanalyze",
+        json!({ "library_id": lib_id, "job_type": "face_cluster", "force_all": true }),
+    );
+    assert_eq!(res["cleared_capabilities"], 1);
+    assert_eq!(res["status"], "queued");
+    assert_eq!(count(&conn, "analysis_capability_state WHERE capability = 'faces_sface'"), 0);
+    assert_eq!(count(&conn, "background_jobs WHERE job_type = 'ocr_extract' AND status = 'queued'"), 1);
+}
+
+#[test]
+fn albums_and_people_exclude_offline_assets_and_keep_smart_offline() {
+    let tmp = tempdir().unwrap();
+    let root_on = tmp.path().join("OnlineRoot");
+    let root_off = tmp.path().join("OfflineRoot");
+    fs::create_dir_all(&root_on).unwrap();
+    fs::create_dir_all(&root_off).unwrap();
+    fs::write(root_on.join("on.jpg"), b"online").unwrap();
+    fs::write(root_off.join("off.jpg"), b"offline").unwrap();
+
+    let db_path = tmp.path().join("potags.sqlite");
+    let engine = Engine::open(&db_path).unwrap();
+    let created = rpc(
+        &engine,
+        "library.create",
+        json!({ "name": "在线隔离测试", "db_dir": tmp.path(), "initial_root_paths": [root_on, root_off] }),
+    );
+    let lib_id = created["library_id"].as_str().unwrap().to_string();
+    let root_off_id = created["watch_root_ids"][1].as_str().unwrap().to_string();
+
+    let listed = rpc(&engine, "assets.list", json!({ "library_id": lib_id, "limit": 10 }));
+    let mut on_id = String::new();
+    let mut off_id = String::new();
+    for item in listed["items"].as_array().unwrap() {
+        let aid = item["asset_id"].as_str().unwrap().to_string();
+        if item["primary_filename"] == "on.jpg" {
+            on_id = aid;
+        } else {
+            off_id = aid;
+        }
+    }
+
+    let album = rpc(&engine, "albums.create", json!({ "library_id": lib_id, "title": "混合相簿" }));
+    let album_id = album["album_id"].as_str().unwrap().to_string();
+    rpc(
+        &engine,
+        "albums.add_assets",
+        json!({ "album_id": album_id, "asset_ids": [on_id, off_id] }),
+    );
+
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute("UPDATE watch_roots SET is_online = 0 WHERE root_id = ?1", [&root_off_id]).unwrap();
+    conn.execute(
+        "INSERT INTO analysis_face_identities(identity_id, library_id, display_name, embedding_json, sample_count, user_labeled, created_at, updated_at)
+         VALUES('p-mixed', ?1, '混合人物', '[0.1]', 2, 1, '2026-12-19', '2026-12-19'),
+               ('p-off', ?1, '离线人物', '[0.2]', 1, 1, '2026-12-19', '2026-12-19')",
+        [&lib_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO analysis_face_observations(asset_id, face_ordinal, library_id, identity_id, embedding_json, bbox_json, confidence, created_at)
+         VALUES(?1, 0, ?3, 'p-mixed', '[0.1]', '{}', 0.9, '2026-12-19'),
+               (?2, 0, ?3, 'p-mixed', '[0.1]', '{}', 0.95, '2026-12-19'),
+               (?2, 1, ?3, 'p-off', '[0.2]', '{}', 0.95, '2026-12-19')",
+        params![on_id, off_id, lib_id],
+    )
+    .unwrap();
+
+    let albums = rpc(&engine, "albums.list", json!({ "library_id": lib_id }));
+    let smart = albums["smart_albums"].as_array().unwrap();
+    assert_eq!(smart.iter().find(|a| a["album_id"] == "smart-photos").unwrap()["asset_count"], 1);
+    assert_eq!(smart.iter().find(|a| a["album_id"] == "smart-offline").unwrap()["asset_count"], 1);
+    let user_album = albums["user_albums"].as_array().unwrap().iter().find(|a| a["album_id"] == album_id).unwrap();
+    assert_eq!(user_album["asset_count"], 1);
+
+    let people = rpc(&engine, "people.list", json!({ "library_id": lib_id }));
+    let plist = people["people"].as_array().unwrap();
+    assert_eq!(plist.len(), 1);
+    assert_eq!(plist[0]["person_id"], "p-mixed");
+    assert_eq!(plist[0]["asset_count"], 1);
+    assert_eq!(plist[0]["cover_asset_id"], on_id);
+
+    let passets = rpc(&engine, "people.assets", json!({ "library_id": lib_id, "person_id": "p-mixed" }));
+    assert_eq!(passets["total_count"], 1);
+    assert_eq!(passets["items"][0]["asset_id"], on_id);
+}
+
+#[test]
+fn truth_clamps_stale_totals_and_counts_failed_thumbnails() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("TruthRoot");
+    fs::create_dir_all(&root).unwrap();
+
+    let db_path = tmp.path().join("potags.sqlite");
+    let engine = Engine::open(&db_path).unwrap();
+    let created = rpc(
+        &engine,
+        "library.create",
+        json!({ "name": "真值校准测试", "db_dir": tmp.path(), "initial_root_paths": [root] }),
+    );
+    let lib_id = created["library_id"].as_str().unwrap().to_string();
+
+    // 在线目录但 online_total == 0 时，也不得泄漏旧的 65321
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO background_jobs(job_id, library_id, job_type, title, status, schedule_policy, total_items, processed_items, failed_items, created_at, updated_at)
+         VALUES('job-stale-1', ?1, 'thumbnail_gen', '生成缩略图', 'queued', 'idle_only', 65321, 500, 3, '2026-12-19', '2026-12-19')",
+        [&lib_id],
+    )
+    .unwrap();
+    let empty_status = rpc(&engine, "jobs.status", json!({ "library_id": lib_id }));
+    let thumb_empty = empty_status["jobs"].as_array().unwrap().iter().find(|j| j["job_type"] == "thumbnail_gen").unwrap();
+    assert_eq!(thumb_empty["total_items"], 0);
+    assert_eq!(thumb_empty["processed_items"], 0);
+    assert_eq!(thumb_empty["failed_items"], 0);
+
+    // 写入 1 张缩略图失败（thumb_rel_path = ''）与重复的旧任务行后，验证新挂载目录触发 enqueue_or_merge_job 清理重复行且不膨胀 total_items
+    let root2 = tmp.path().join("TruthRoot2");
+    fs::create_dir_all(&root2).unwrap();
+    fs::write(root2.join("fail.jpg"), b"fail-img").unwrap();
+    conn.execute(
+        "INSERT INTO background_jobs(job_id, library_id, job_type, title, status, schedule_policy, total_items, processed_items, failed_items, created_at, updated_at)
+         VALUES('job-dup-old', ?1, 'thumbnail_gen', '旧重复任务', 'queued', 'idle_only', 65321, 1000, 0, '2025-01-01', '2025-01-01')",
+        [&lib_id],
+    )
+    .unwrap();
+    rpc(&engine, "library.mount_root", json!({ "library_id": lib_id, "abs_path": root2 }));
+    assert_eq!(count(&conn, "background_jobs WHERE job_type = 'thumbnail_gen'"), 1);
+    let (stored_total, stored_proc): (i64, i64) = conn
+        .query_row(
+            "SELECT total_items, processed_items FROM background_jobs WHERE job_type = 'thumbnail_gen'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((stored_total, stored_proc), (1, 1));
+
+    let listed = rpc(&engine, "assets.list", json!({ "library_id": lib_id, "limit": 10 }));
+    let asset_id = listed["items"][0]["asset_id"].as_str().unwrap().to_string();
+    conn.execute("UPDATE logical_assets SET thumb_rel_path = '' WHERE asset_id = ?1", [&asset_id]).unwrap();
+    let status = rpc(&engine, "jobs.status", json!({ "library_id": lib_id }));
+    let thumb = status["jobs"].as_array().unwrap().iter().find(|j| j["job_type"] == "thumbnail_gen").unwrap();
+    assert_eq!(thumb["total_items"], 1);
+    assert_eq!(thumb["processed_items"], 0);
+    assert_eq!(thumb["failed_items"], 1);
+    assert!(status.get("capability_counts").is_some());
+}

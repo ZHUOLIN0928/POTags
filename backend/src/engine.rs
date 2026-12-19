@@ -47,6 +47,42 @@ impl Engine {
             }
         }
         let now = Database::now();
+        // 启动清理无挂载目录或无活跃资产的僵尸后台任务与残留断点（保留有挂载目录时的 quick_scan 断点以支持首批前断点续扫）
+        let _ = db.conn.execute(
+            "UPDATE background_jobs
+             SET status = 'completed',
+                 total_items = 0,
+                 processed_items = 0,
+                 failed_items = 0,
+                 current_item_label = '暂无在线媒体目录',
+                 updated_at = ?1
+             WHERE status != 'completed'
+               AND (
+                   NOT EXISTS (SELECT 1 FROM watch_roots r WHERE r.library_id = background_jobs.library_id)
+                   OR (
+                       job_type != 'quick_scan'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM logical_assets a
+                           WHERE a.origin_library_id = background_jobs.library_id
+                             AND a.is_deleted = 0 AND a.vault_state = 'none'
+                       )
+                   )
+               )",
+            [&now],
+        );
+        let _ = db.conn.execute(
+            "DELETE FROM job_checkpoints
+             WHERE NOT EXISTS (SELECT 1 FROM watch_roots r WHERE r.library_id = job_checkpoints.library_id)
+                OR (
+                    job_type != 'quick_scan' AND job_type NOT LIKE 'quick_scan:%'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM logical_assets a
+                        WHERE a.origin_library_id = job_checkpoints.library_id
+                          AND a.is_deleted = 0 AND a.vault_state = 'none'
+                    )
+                )",
+            [],
+        );
         // 启动真断点恢复：将上次退出/崩溃中断的 running 计算任务复位为 queued（严禁假标 completed 丢文件），
         // 保留真实 processed_items 与 job_checkpoints 断点游标，由调度器自动续跑。
         let _ = db.conn.execute(

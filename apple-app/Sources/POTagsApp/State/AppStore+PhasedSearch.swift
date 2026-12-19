@@ -318,14 +318,24 @@ extension AppStore {
         _ fetched: [AssetSummary],
         trimmedQuery: String,
         isCurrent: @escaping @MainActor () -> Bool,
-        bumpGridNonce: Bool
+        bumpGridNonce: Bool,
+        reportedTotalCount: Int? = nil
     ) async {
         let (visible, offlineRows) = partitionAssetsForCurrentScope(fetched)
-        let resolvedPaths: [String: String]
+        var resolvedPaths: [String: String]
         if dataSourceMode != .unixSocketRPC {
             resolvedPaths = await localBackend.resolveOnlineFilePaths(for: visible.map(\.assetId))
         } else {
+            recordPrimaryAbsPaths(from: visible)
             resolvedPaths = [:]
+            resolvedPaths.reserveCapacity(visible.count)
+            for item in visible where item.isOnline {
+                if let raw = item.primaryAbsPath, !raw.isEmpty {
+                    resolvedPaths[item.assetId] = POTagsDaemonPaths.standardizeFile(raw)
+                } else if let cached = daemonBridge.daemonAbsPathByAssetId[item.assetId] {
+                    resolvedPaths[item.assetId] = cached
+                }
+            }
         }
         guard isCurrent() else { return }
 
@@ -357,9 +367,9 @@ extension AppStore {
         }
         totalAssetCount = visible.count
         if selection == .allPhotos && trimmedQuery.isEmpty && !gridFilter.isActive {
-            totalLibraryAssetCount = visible.count
+            totalLibraryAssetCount = max(visible.count, reportedTotalCount ?? 0)
             if dataSourceMode == .unixSocketRPC {
-                applyAllAssetsSnapshot((assets: fetched, paths: [:], albumMembers: [:]))
+                applyAllAssetsSnapshot((assets: fetched, paths: resolvedPaths, albumMembers: [:]))
             }
         }
         photoCount = pCount

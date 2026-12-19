@@ -317,24 +317,26 @@ impl Engine {
 
         let changed = updates.len();
         let now = Database::now();
-        let db = self.db.lock().unwrap();
+        let mut db = self.db.lock().unwrap();
+        let tx = db.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for (root_id, now_online, upgraded_key) in updates {
             if let Some(ref new_key) = upgraded_key {
-                let _ = db.conn.execute("UPDATE scan_roots SET identity = ?1 WHERE root_id = ?2", params![new_key, root_id]);
+                let _ = tx.execute("UPDATE scan_roots SET identity = ?1 WHERE root_id = ?2", params![new_key, root_id]);
             }
-            db.conn.execute("DELETE FROM scan_events WHERE root_id=?1", [&root_id])?;
+            tx.execute("DELETE FROM scan_events WHERE root_id=?1", [&root_id])?;
             if now_online == 1 {
-                db.conn.execute(
+                tx.execute(
                     "UPDATE watch_roots SET is_online = 1, last_seen_at = ?1 WHERE root_id = ?2",
                     params![now, root_id],
                 )?;
             } else {
-                db.conn.execute(
+                tx.execute(
                     "UPDATE watch_roots SET is_online = 0 WHERE root_id = ?1",
                     [&root_id],
                 )?;
             }
         }
+        tx.commit()?;
         Ok(changed)
     }
 
@@ -415,6 +417,16 @@ impl Engine {
         let added = scanner::insert_scanned(&tx, library_id, root_id, &files)?;
         let n = added + modified;
         if n > 0 {
+            let active_total: i64 = tx.query_row(
+                "SELECT COUNT(DISTINCT a.asset_id)
+                 FROM logical_assets a
+                 JOIN file_instances f ON f.asset_id = a.asset_id
+                 JOIN watch_roots r ON r.root_id = f.watch_root_id
+                 WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
+                   AND a.vault_state = 'none' AND a.is_deleted = 0",
+                [library_id],
+                |r| r.get(0),
+            )?;
             for (jtype, title) in [
                 ("blake3_hash", "计算内容指纹与精确去重"),
                 ("thumbnail_gen", "生成离线高清缩略图"),
@@ -422,23 +434,35 @@ impl Engine {
                 ("ai_provenance", "识别 AI 来源、物体与人脸"),
                 ("semantic_embed", "提取语义检索向量与自动标签"),
             ] {
-                let updated = tx.execute(
-                    "UPDATE background_jobs
-                     SET total_items = total_items + ?1,
-                         status = CASE WHEN status = 'completed' THEN 'queued' ELSE status END,
-                         updated_at = ?2
-                     WHERE job_id = (
-                         SELECT job_id FROM background_jobs
-                         WHERE library_id = ?3 AND job_type = ?4
-                         ORDER BY created_at DESC LIMIT 1
-                     )",
-                    params![n as i64, now, library_id, jtype],
-                )?;
-                if updated == 0 {
+                let keep_id: Option<String> = tx
+                    .query_row(
+                        "SELECT job_id FROM background_jobs
+                         WHERE library_id = ?1 AND job_type = ?2
+                         ORDER BY created_at DESC, job_id DESC LIMIT 1",
+                        params![library_id, jtype],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(job_id) = keep_id {
+                    tx.execute(
+                        "DELETE FROM background_jobs
+                         WHERE library_id = ?1 AND job_type = ?2 AND job_id != ?3",
+                        params![library_id, jtype, job_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE background_jobs
+                         SET total_items = ?1,
+                             processed_items = MIN(processed_items, ?1),
+                             status = CASE WHEN status = 'completed' THEN 'queued' ELSE status END,
+                             updated_at = ?2
+                         WHERE job_id = ?3",
+                        params![active_total.max(0), now, job_id],
+                    )?;
+                } else {
                     tx.execute(
                         "INSERT INTO background_jobs(job_id, library_id, job_type, title, status, schedule_policy, total_items, processed_items, failed_items, created_at, updated_at)
                          VALUES(?1, ?2, ?3, ?4, 'queued', 'idle_only', ?5, 0, 0, ?6, ?6)",
-                        params![format!("job-{}", uuid()), library_id, jtype, title, n as i64, now],
+                        params![format!("job-{}", uuid()), library_id, jtype, title, active_total.max(0), now],
                     )?;
                 }
             }

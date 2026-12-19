@@ -398,7 +398,7 @@ public extension AppStore {
             if smartAlbums != result.smartAlbums { smartAlbums = result.smartAlbums }
         }
         reconcileSidebarCountsForOnlineOnly()
-        if dataSourceMode != .unixSocketRPC {
+        if dataSourceMode != .unixSocketRPC && !shouldUseDaemonPeopleAuthority {
             let newPeople = await localBackend.listPeople()
             let newHidden = await localBackend.hiddenPeopleCount()
             if people != newPeople { people = newPeople }

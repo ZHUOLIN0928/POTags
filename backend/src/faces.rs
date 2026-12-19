@@ -194,6 +194,24 @@ pub fn assign_face_identities_with_cache(
     Ok(assigned_ids)
 }
 
+/// 自动批处理节流凝聚：小库立即凝聚；大库（人物簇 > 200）每 8 个含新人脸批次才执行一次全量两两凝聚，
+/// 避免 65k 建库期间在写事务内高频 O(n^2) 扫描。显式调用 `people.update(action: "consolidate")` 仍走全量路径。
+pub(crate) fn maybe_consolidate_fragmented_identities(tx: &Transaction<'_>, library_id: &str) -> Result<usize> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static BATCH_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let cnt: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM analysis_face_identities WHERE library_id = ?1",
+            [library_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if cnt > 200 && BATCH_COUNTER.fetch_add(1, Ordering::Relaxed) % 8 != 0 {
+        return Ok(0);
+    }
+    consolidate_fragmented_identities(tx, library_id)
+}
+
 /// 保守二阶互近邻全连接凝聚：在不误并的前提下自动合并高置信碎片簇，减少用户手动合并次数。
 pub fn consolidate_fragmented_identities(tx: &Transaction<'_>, library_id: &str) -> Result<usize> {
     let base = face_cluster_threshold();
@@ -215,7 +233,7 @@ pub fn consolidate_fragmented_identities(tx: &Transaction<'_>, library_id: &str)
     }
 
     // 双向硬排斥对：若簇 A 中有人脸被标记为明确不属于簇 B（或反向），禁止自动合并 A 与 B
-    let rejected_cluster_pairs: HashSet<(String, String)> = {
+    let rejected_pairs_raw: Vec<(String, String)> = {
         let mut stmt = tx.prepare(
             "SELECT DISTINCT o.identity_id, r.rejected_identity_id
              FROM analysis_face_rejections r
@@ -223,17 +241,17 @@ pub fn consolidate_fragmented_identities(tx: &Transaction<'_>, library_id: &str)
                ON o.asset_id = r.asset_id AND o.face_ordinal = r.face_ordinal
              WHERE o.library_id = ?1",
         )?;
-        let mut set = HashSet::new();
-        let rows = stmt.query_map([library_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for r in rows {
-            let (cur, rej) = r?;
-            set.insert((cur.clone(), rej.clone()));
-            set.insert((rej, cur));
-        }
-        set
+        let rows = stmt
+            .query_map([library_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
     };
+    let rejected_cluster_pairs: HashSet<(&str, &str)> = rejected_pairs_raw
+        .iter()
+        .flat_map(|(cur, rej)| [(cur.as_str(), rej.as_str()), (rej.as_str(), cur.as_str())])
+        .collect();
 
     // 批量加载全部人物模型、负原型与 asset 集合（3 条 SQL 替代原先 3600+ 次 N+1 查询）
     let mut neg_by_id: HashMap<String, Vec<Vec<f32>>> = HashMap::new();
@@ -351,7 +369,7 @@ pub fn consolidate_fragmented_identities(tx: &Transaction<'_>, library_id: &str)
             if main_sim < req {
                 continue;
             }
-            if rejected_cluster_pairs.contains(&(a.identity_id.clone(), b.identity_id.clone())) {
+            if rejected_cluster_pairs.contains(&(a.identity_id.as_str(), b.identity_id.as_str())) {
                 continue;
             }
             if let (Some(sa), Some(sb)) = (assets_by_id.get(&a.identity_id), assets_by_id.get(&b.identity_id)) {

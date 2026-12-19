@@ -2,6 +2,44 @@ use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
+pub(crate) fn attach_primary_abs_paths(conn: &Connection, items: &mut [Value]) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = items.iter().map(|asset| &asset["asset_id"]).collect();
+    let encoded = serde_json::to_string(&ids)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT page.key, r.abs_path, f.rel_path
+         FROM json_each(?1) page
+         JOIN file_instances f ON f.asset_id = page.value
+         JOIN watch_roots r ON r.root_id = f.watch_root_id
+         WHERE r.is_online = 1
+         ORDER BY page.key ASC, CASE WHEN f.role = 'primary' THEN 0 ELSE 1 END ASC, f.file_id ASC",
+    )?;
+    let mut rows = stmt.query([encoded])?;
+    while let Some(row) = rows.next()? {
+        let index = row.get::<_, usize>(0)?;
+        if items[index].get("primary_abs_path").is_some() {
+            continue;
+        }
+        let root: String = row.get(1)?;
+        let rel: String = row.get(2)?;
+        let root_trim = root.trim_end_matches('/');
+        let rel_trim = rel.trim_start_matches('/');
+        let abs = if root_trim.is_empty() {
+            format!("/{rel_trim}")
+        } else if rel_trim.is_empty() {
+            root_trim.to_string()
+        } else {
+            format!("{root_trim}/{rel_trim}")
+        };
+        if let Some(obj) = items[index].as_object_mut() {
+            obj.insert("primary_abs_path".into(), Value::String(abs));
+        }
+    }
+    Ok(())
+}
+
 // Bind only the IDs of this page. Keep json_each as the outer loop: at most
 // one indexed signal lookup per displayed asset, in one statement, no RPC fan-out.
 pub(super) fn hydrate(conn: &Connection, items: &mut [Value]) -> Result<()> {

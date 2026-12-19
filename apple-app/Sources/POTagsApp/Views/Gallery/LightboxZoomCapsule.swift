@@ -13,6 +13,7 @@ struct LightboxZoomCapsule: View {
     let onReset: () -> Void
 
     @ViewState private var isExpanded: Bool = false
+    @ViewState private var collapseTask: Task<Void, Never>?
 
     /// 对数映射让 1×–3× 常用区间拥有更细腻的手感，同时平滑延伸至 8×
     private var normalizedSliderValue: Double {
@@ -23,6 +24,17 @@ struct LightboxZoomCapsule: View {
     private func scale(fromNormalized t: Double) -> CGFloat {
         let clamped = max(0.0, min(1.0, t))
         return CGFloat(pow(Double(maxScale), clamped))
+    }
+
+    private func formattedZoomLabel(_ scale: CGFloat) -> String {
+        let rounded = (Double(scale) * 100.0).rounded() / 100.0
+        if abs(rounded - rounded.rounded()) < 0.005 {
+            return String(format: "%.0f×", rounded)
+        } else if abs(rounded * 10.0 - (rounded * 10.0).rounded()) < 0.05 {
+            return String(format: "%.1f×", rounded)
+        } else {
+            return String(format: "%.2f×", rounded)
+        }
     }
 
     var body: some View {
@@ -36,25 +48,29 @@ struct LightboxZoomCapsule: View {
             .disabled(zoomScale <= minScale + 0.02)
             .help("缩小 (⌘-)")
 
-            if isExpanded {
-                ZoomCapsuleTrackSlider(
-                    value: normalizedSliderValue,
-                    onChange: { next in
-                        let s = scale(fromNormalized: next)
-                        onSetScale(s < 1.06 ? 1.0 : s)
-                    }
-                )
-                .frame(width: 112)
-                .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .center)))
+            ZStack {
+                if isExpanded {
+                    ZoomCapsuleTrackSlider(
+                        value: normalizedSliderValue,
+                        onChange: { next in
+                            let s = scale(fromNormalized: next)
+                            onSetScale(s < 1.06 ? 1.0 : s)
+                        }
+                    )
+                    .frame(width: 112)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .center)))
+                }
             }
+            .frame(width: isExpanded ? 112 : 0)
+            .clipped()
 
             Button(action: onReset) {
                 HStack(spacing: 4) {
-                    Text(String(format: "%.2g×", zoomScale))
+                    Text(formattedZoomLabel(zoomScale))
                         .font(POTagsTheme.fontFootnoteMedium)
                         .monospacedDigit()
                         .numericRollTransition()
-                        .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: Int((zoomScale * 10).rounded()))
+                        .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: Int((zoomScale * 100).rounded()))
                     if zoomScale > 1.05 {
                         Text("还原")
                             .font(POTagsTheme.fontCaption)
@@ -62,7 +78,7 @@ struct LightboxZoomCapsule: View {
                     }
                 }
                 .padding(.horizontal, 6)
-                .frame(minWidth: 52)
+                .frame(minWidth: 56)
                 .frame(height: 26)
             }
             .buttonStyle(SubtleCardButtonStyle(cornerRadius: 12, fillWhenIdle: false))
@@ -80,10 +96,29 @@ struct LightboxZoomCapsule: View {
         .padding(.horizontal, 10)
         .frame(height: 40)
         .nativeLiquidGlassCapsule(interactive: true, clear: false)
+        // Symmetrical hover hit pad prevents cursor overshoot from collapsing the slider mid-drag.
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .contentShape(Rectangle())
         .onHover { hovering in
-            withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
-                isExpanded = hovering
+            collapseTask?.cancel()
+            if hovering {
+                withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                    isExpanded = true
+                }
+            } else {
+                collapseTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(160))
+                    guard !Task.isCancelled else { return }
+                    withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                        isExpanded = false
+                    }
+                }
             }
+        }
+        .onDisappear {
+            collapseTask?.cancel()
+            collapseTask = nil
         }
     }
 }

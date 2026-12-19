@@ -267,12 +267,29 @@ public final class AppStore {
 
         activeLibraryName = effectiveName
         activeLibraryDbDir = dbDir
-        dataSourceMode = .localFolder
 
         scanProgress = 0.0
-        scanStageTitle = "正在读取目录"
+        scanStageTitle = "正在连接本地引擎"
         scanFoundPhotos = 0
         scanFoundVideos = 0
+
+        // 默认单一事实源：优先启动并绑定 Rust potagsd（.unixSocketRPC），避免双写与重复全盘扫描
+        if await tryConnectAndBindDaemonForWorkspace(
+            libraryName: effectiveName,
+            dbDir: dbDir,
+            rootPaths: rootPaths
+        ) {
+            scanFoundPhotos = photoCount
+            scanFoundVideos = videoCount
+            scanProgress = 1.0
+            scanStageTitle = "完成"
+            isInitialScanning = false
+            return
+        }
+
+        // 回退路径：仅在 potagsd 不可用或启动失败时启用本地预览引擎
+        dataSourceMode = .localFolder
+        scanStageTitle = "正在读取目录"
 
         if rootPaths.isEmpty {
             _ = await localBackend.loadLocalDirectories(libraryName: effectiveName, dbDir: dbDir, rootPaths: [])
@@ -444,10 +461,20 @@ public final class AppStore {
                     searchHighlightState.isDeepSearching = false
                     searchHighlightState.semanticMatchedAssetIds.removeAll()
                     searchHighlightState.matchMetaByAssetId.removeAll()
-                    let fetched = try await fetchAllAssets(libraryId: activeLibraryId, albumId: albumFilterId)
-                    guard isCurrent() else { return }
-                    let filtered = applyGridFiltersAndScope(fetched, allowedAlbumIds: nil, trimmedQuery: "")
-                    await commitProjectedAssets(filtered, trimmedQuery: "", isCurrent: isCurrent, bumpGridNonce: true)
+                    if dataSourceMode == .unixSocketRPC {
+                        try await fetchAssetsProgressiveRPC(
+                            libraryId: activeLibraryId,
+                            albumId: albumFilterId,
+                            requestToken: request,
+                            source: source,
+                            isCurrent: isCurrent
+                        )
+                    } else {
+                        let fetched = try await fetchAllAssets(libraryId: activeLibraryId, albumId: albumFilterId)
+                        guard isCurrent() else { return }
+                        let filtered = applyGridFiltersAndScope(fetched, allowedAlbumIds: nil, trimmedQuery: "")
+                        await commitProjectedAssets(filtered, trimmedQuery: "", isCurrent: isCurrent, bumpGridNonce: true)
+                    }
                 }
             }
         } catch {

@@ -58,6 +58,7 @@ public extension AppStore {
             let targetPath = url.standardizedFileURL.path
             let aid = assetIdByStandardizedPath[targetPath]
                 ?? assetIdByStandardizedPath[url.path]
+                ?? daemonBridge.daemonAssetIdByAbsPath[POTagsDaemonPaths.standardizeFile(targetPath)]
                 ?? allFilePathMap.first(where: { ($0.value as NSString).standardizingPath == targetPath })?.key
             if let aid {
                 if selectionState.isSelected(aid), selectionState.selectionCount > 1 {
@@ -75,7 +76,7 @@ public extension AppStore {
     }
 
     func resolveLiveVideoPath(for assetId: String) async -> String? {
-        guard dataSourceMode != .unixSocketRPC else { return nil }
+        if dataSourceMode == .unixSocketRPC { return await resolveLiveVideoPathFromRPC(for: assetId) }
         return await localBackend.resolveLiveVideoPath(for: assetId)
     }
 
@@ -316,13 +317,13 @@ public extension AppStore {
         _ = await unlinkWatchRootFromActiveLibrary(root: root)
     }
 
-    func mountNewReadOnlyDirectory(path: String) async {
+    @discardableResult
+    func mountNewReadOnlyDirectory(path: String) async -> Result<String, POTagsBackendError> {
         let name = URL(fileURLWithPath: path).lastPathComponent
         if dataSourceMode == .localFolder {
             do {
                 final class ThrottleBox: @unchecked Sendable {
-                    private let lock = NSLock()
-                    private var last: CFAbsoluteTime = 0
+                    private let lock = NSLock(); private var last: CFAbsoluteTime = 0
                     func allow(interval: CFAbsoluteTime) -> Bool {
                         lock.lock(); defer { lock.unlock() }
                         let now = CFAbsoluteTimeGetCurrent()
@@ -333,44 +334,39 @@ public extension AppStore {
                 let throttle = ThrottleBox()
                 _ = try await localBackend.mountRootStreaming(
                     LibraryMountRootParams(libraryId: activeLibraryId, absPath: path, displayName: name, autoIngestNew: true),
-                    onBatchReady: { [weak self] in
-                        guard throttle.allow(interval: 0.45) else { return }
-                        Task { @MainActor [weak self] in await self?.refreshAll() }
-                    },
+                    onBatchReady: { [weak self] in guard throttle.allow(interval: 0.45) else { return }; Task { @MainActor [weak self] in await self?.refreshAll() } },
                     onComplete: { [weak self] _ in
                         Task { @MainActor [weak self] in
                             guard let self else { return }
-                            await self.refreshAll()
-                            self.persistActiveLibrarySnapshotToRegistry()
+                            await self.refreshAll(); self.persistActiveLibrarySnapshotToRegistry()
                             self.showSuccessToast("导入目录已完成 · 已添加「\(name)」")
                         }
                     }
                 )
-                await refreshAlbumsAndRoots()
-                await refreshJobs()
+                await refreshAlbumsAndRoots(); await refreshJobs()
                 let stdPath = POTagsDaemonPaths.standardizeDirectory(path)
                 Task { [weak self] in
-                    guard let self else { return }
-                    guard self.watchRoots.contains(where: { POTagsDaemonPaths.standardizeDirectory($0.absPath) == stdPath }) else { return }
+                    guard let self, self.watchRoots.contains(where: { POTagsDaemonPaths.standardizeDirectory($0.absPath) == stdPath }) else { return }
                     await self.syncMountedRootToDaemon(path: path)
                     guard self.watchRoots.contains(where: { POTagsDaemonPaths.standardizeDirectory($0.absPath) == stdPath }) else { return }
-                    await self.resumeBackgroundWorkersAfterMount()
-                    self.persistActiveLibrarySnapshotToRegistry()
+                    await self.resumeBackgroundWorkersAfterMount(); self.persistActiveLibrarySnapshotToRegistry()
                 }
-                showToast("已开始后台索引「\(name)」")
-            } catch { showToast(error.localizedDescription, isError: true) }
-            return
+                let msg = "已开始后台索引「\(name)」"
+                showToast(msg); return .success(msg)
+            } catch {
+                showToast(error.localizedDescription, isError: true)
+                return .failure(error as? POTagsBackendError ?? .invalidState(error.localizedDescription))
+            }
         }
         do {
-            _ = try await activeClient.libraryMountRoot(
-                LibraryMountRootParams(libraryId: activeLibraryId, absPath: path, displayName: name, autoIngestNew: true)
-            )
-            await refreshAlbumsAndRoots()
-            await refreshJobs()
-            await refreshAll()
-            persistActiveLibrarySnapshotToRegistry()
-            showSuccessToast("已添加目录「\(name)」，后台持续建立索引")
-        } catch { showToast(error.localizedDescription, isError: true) }
+            _ = try await activeClient.libraryMountRoot(LibraryMountRootParams(libraryId: activeLibraryId, absPath: path, displayName: name, autoIngestNew: true))
+            await refreshAlbumsAndRoots(); await refreshJobs(); await refreshAll(); persistActiveLibrarySnapshotToRegistry()
+            let msg = "已添加目录「\(name)」，后台持续建立索引"
+            showSuccessToast(msg); return .success(msg)
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+            return .failure(error as? POTagsBackendError ?? .invalidState(error.localizedDescription))
+        }
     }
 
     /// 一键清空当前图库全部数据库索引、僵尸任务与缩略图缓存（绝不删除硬盘原片）。

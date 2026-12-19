@@ -8,7 +8,7 @@ import POTagsCore
 struct SpacebarQuickLookMonitor: NSViewRepresentable {
     let isActive: Bool
     let activeQuickLookAssetId: String?
-    let selectedAssetId: String?
+    let targetAssetIdProvider: () -> String?
     let onOpen: (String) -> Void
     let onClose: () -> Void
     let onStepSelection: (Int) -> Void
@@ -30,7 +30,7 @@ struct SpacebarQuickLookMonitor: NSViewRepresentable {
     private func sync(_ view: MonitorHostView) {
         view.isActive = isActive
         view.activeQuickLookAssetId = activeQuickLookAssetId
-        view.selectedAssetId = selectedAssetId
+        view.targetAssetIdProvider = targetAssetIdProvider
         view.onOpen = onOpen
         view.onClose = onClose
         view.onStepSelection = onStepSelection
@@ -42,7 +42,7 @@ struct SpacebarQuickLookMonitor: NSViewRepresentable {
     final class MonitorHostView: NSView {
         var isActive: Bool = false
         var activeQuickLookAssetId: String?
-        var selectedAssetId: String?
+        var targetAssetIdProvider: (() -> String?)?
         var onOpen: ((String) -> Void)?
         var onClose: (() -> Void)?
         var onStepSelection: ((Int) -> Void)?
@@ -111,13 +111,12 @@ struct SpacebarQuickLookMonitor: NSViewRepresentable {
 
         private func handleSpaceEvent(_ event: NSEvent) -> NSEvent? {
             if event.type == .keyDown {
-                guard activeQuickLookAssetId != nil || selectedAssetId != nil else { return event }
+                let candidateId = activeQuickLookAssetId ?? targetAssetIdProvider?()
+                guard let candidateId else { return event }
                 let action = stateMachine.handleKeyDown(isRepeat: event.isARepeat, at: event.timestamp)
                 switch action {
                 case .openCard:
-                    if let targetId = activeQuickLookAssetId ?? selectedAssetId {
-                        onOpen?(targetId)
-                    }
+                    onOpen?(candidateId)
                     return nil
                 case .closeCard:
                     onClose?()
@@ -292,19 +291,23 @@ struct HeroTransitionOverlayView: View {
            let target = heroState.targetRect,
            let image = heroState.heroImage {
             let t = max(0, min(1, heroState.progress))
-            let rect = CGRect(
-                x: origin.origin.x + (target.origin.x - origin.origin.x) * t,
-                y: origin.origin.y + (target.origin.y - origin.origin.y) * t,
-                width: origin.width + (target.width - origin.width) * t,
-                height: origin.height + (target.height - origin.height) * t
-            )
             let cornerRadius = 4 * (1 - t)
-            let fittedSize = aspectFitSize(
+            let fittedTargetSize = aspectFitSize(
                 imageSize: CGSize(width: max(1, image.width), height: max(1, image.height)),
-                in: rect.size
+                in: target.size
             )
-            let drawW = rect.width + (fittedSize.width - rect.width) * t
-            let drawH = rect.height + (fittedSize.height - rect.height) * t
+            let fittedTargetRect = CGRect(
+                x: target.midX - fittedTargetSize.width * 0.5,
+                y: target.midY - fittedTargetSize.height * 0.5,
+                width: fittedTargetSize.width,
+                height: fittedTargetSize.height
+            )
+            let clipRect = CGRect(
+                x: origin.origin.x + (fittedTargetRect.origin.x - origin.origin.x) * t,
+                y: origin.origin.y + (fittedTargetRect.origin.y - origin.origin.y) * t,
+                width: origin.width + (fittedTargetRect.width - origin.width) * t,
+                height: origin.height + (fittedTargetRect.height - origin.height) * t
+            )
 
             ZStack(alignment: .topLeading) {
                 POTagsTheme.canvas(for: colorScheme)
@@ -315,10 +318,9 @@ struct HeroTransitionOverlayView: View {
                 Image(decorative: image, scale: 1.0)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: drawW, height: drawH)
-                    .frame(width: rect.width, height: rect.height)
+                    .frame(width: clipRect.width, height: clipRect.height)
                     .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                    .offset(x: rect.origin.x, y: rect.origin.y)
+                    .offset(x: clipRect.origin.x, y: clipRect.origin.y)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .ignoresSafeArea()

@@ -1314,7 +1314,7 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
 
         for idx in jobs.indices {
             var job = jobs[idx]
-            if job.status == .completed || job.status == .paused || job.status == .failed {
+            if job.status == .completed || job.status == .paused || job.status == .failed || job.totalItems <= 0 {
                 continue
             }
             if hasRealLocalFiles && (

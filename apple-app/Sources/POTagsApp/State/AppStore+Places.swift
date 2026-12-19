@@ -84,6 +84,68 @@ public final class PlacesIndexState {
 /// 全量分页资产拉取、GPS 地点统计与 Apple 官方 `CoreLocation` (`CLGeocoder`) 后台地名精修
 @MainActor
 public extension AppStore {
+    /// `.unixSocketRPC` 首屏极速分页加载：先以 `limit: 400` 立即上屏（<50ms），再异步分批水合后续页避免大图库冻结
+    internal func fetchAssetsProgressiveRPC(
+        libraryId: String,
+        albumId: String?,
+        requestToken: UInt64,
+        source: SourceIdentity,
+        isCurrent: @escaping @MainActor () -> Bool
+    ) async throws {
+        let client = rpcBackend
+        let firstPage = try await client.assetsList(
+            AssetsListParams(libraryId: libraryId, albumId: albumId, cursor: nil, limit: 400)
+        )
+        guard isCurrent() else { return }
+
+        recordPrimaryAbsPaths(from: firstPage.items)
+        var collected = firstPage.items
+        let firstFiltered = applyGridFiltersAndScope(collected, allowedAlbumIds: nil, trimmedQuery: "")
+        await commitProjectedAssets(
+            firstFiltered,
+            trimmedQuery: "",
+            isCurrent: isCurrent,
+            bumpGridNonce: true,
+            reportedTotalCount: firstPage.totalCount
+        )
+
+        guard let initialCursor = firstPage.nextCursor, !initialCursor.isEmpty, !firstPage.items.isEmpty else {
+            return
+        }
+
+        let reportedTotal = firstPage.totalCount
+        Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            var cursor: String? = initialCursor
+            var pages = 0
+            let maxBackgroundPages = 20
+            while let nextCursor = cursor, !nextCursor.isEmpty, pages < maxBackgroundPages {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled, self.currentSource == source, self.currentAssetRequest == requestToken else { return }
+                guard let page = try? await client.assetsList(
+                    AssetsListParams(libraryId: libraryId, albumId: albumId, cursor: nextCursor, limit: 1000)
+                ) else { break }
+                guard !Task.isCancelled, self.currentSource == source, self.currentAssetRequest == requestToken else { return }
+                if page.items.isEmpty { break }
+                self.recordPrimaryAbsPaths(from: page.items)
+                collected.append(contentsOf: page.items)
+                pages += 1
+                let hasMore = (page.nextCursor?.isEmpty == false) && pages < maxBackgroundPages
+                if pages % 2 == 0 || !hasMore {
+                    let filtered = self.applyGridFiltersAndScope(collected, allowedAlbumIds: nil, trimmedQuery: "")
+                    await self.commitProjectedAssets(
+                        filtered,
+                        trimmedQuery: "",
+                        isCurrent: isCurrent,
+                        bumpGridNonce: false,
+                        reportedTotalCount: max(reportedTotal, page.totalCount)
+                    )
+                }
+                cursor = page.nextCursor
+            }
+        }
+    }
+
     /// 无上限分页拉取资产列表（彻底解除 5,000 项显示上限，兼容 16k–100k+ 外置盘大图库）
     func fetchAllAssets(libraryId: String, albumId: String?) async throws -> [AssetSummary] {
         let client = activeClient
