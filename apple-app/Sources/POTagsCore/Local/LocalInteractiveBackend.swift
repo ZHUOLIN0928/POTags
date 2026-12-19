@@ -34,33 +34,33 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
     }()
 
     private let startedAt = Date()
-    private let scanner = LocalMediaScanner()
+    let scanner = LocalMediaScanner()
 
     var activeLibraryId: String = "lib-0001-main"
     private var activeLibraryName: String = "主记忆库"
-    private var activeLibraryDbDir: String = LocalAnalysisCacheStore.defaultDirectoryPath
+    var activeLibraryDbDir: String = LocalAnalysisCacheStore.defaultDirectoryPath
 
     var assetsById: [String: AssetSummary] = [:]
     var assetOrder: [String] = []
     var searchCorpusByAssetId: [String: String] = [:]
     var assetFileURLById: [String: String] = [:]
-    private var assetLiveVideoURLById: [String: String] = [:]
-    private var assetRootById: [String: String] = [:]
+    var assetLiveVideoURLById: [String: String] = [:]
+    var assetRootById: [String: String] = [:]
     var people: [PersonCluster] = []
 
-    private var watchRoots: [WatchRootInfo] = []
-    private var attachedLibraries: [AttachedLibraryInfo] = []
+    var watchRoots: [WatchRootInfo] = []
+    var attachedLibraries: [AttachedLibraryInfo] = []
     var userAlbums: [AlbumSummary] = []
-    private var albumMembers: [String: Set<String>] = [:]
+    var albumMembers: [String: Set<String>] = [:]
 
     private var globalPolicy: JobPolicy = .idleOnly
     var jobs: [BackgroundJob] = []
     private var resourceBudget = ResourceBudget(memoryFootprintMb: 118, externalCacheUsedMb: 42, onAcPower: true)
-    private var taskLogs: [TaskLogEntry] = []
+    var taskLogs: [TaskLogEntry] = []
 
     private var sequenceCounter: Int = 100
-    private var pendingHashCursor: Int = 0
-    private var personNameOverrides: [String: String] = [:]
+    var pendingHashCursor: Int = 0
+    var personNameOverrides: [String: String] = [:]
     var hiddenPersonIds: Set<String> = []
     var favoritePersonIds: Set<String> = []
     var vaultedAssetIds: Set<String> = []
@@ -1115,7 +1115,7 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
         asset.signals = sigs
     }
 
-    private func rebuildPeopleClusters() {
+    func rebuildPeopleClusters() {
         var bucket: [String: [String]] = [:]
         var peopleCountByAsset: [String: Int] = [:]
         for id in assetOrder {
@@ -1416,12 +1416,12 @@ public actor LocalInteractiveBackend: POTagsBackendClient {
         }
     }
 
-    private func nextSeq() -> Int {
+    func nextSeq() -> Int {
         sequenceCounter += 1
         return sequenceCounter
     }
 
-    private func isoNow() -> String {
+    func isoNow() -> String {
         cachedISOFormatter.string(from: Date())
     }
 

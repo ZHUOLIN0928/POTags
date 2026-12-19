@@ -176,13 +176,15 @@ pub(crate) fn reconcile_jobs_with_db_truth(
         if snap.has_online_roots == 0 {
             for job in jobs.iter_mut() {
                 let kind = job["job_type"].as_str().unwrap_or("");
+                let status = job["status"].as_str().unwrap_or("");
                 if matches!(kind, "semantic_embed" | "ocr_extract" | "ai_provenance" | "blake3_hash" | "thumbnail_gen")
-                    && job["status"].as_str() == Some("completed")
+                    && matches!(status, "completed" | "running" | "queued")
                 {
                     if let Some(obj) = job.as_object_mut() {
                         obj.insert("status".into(), json!("paused"));
                         obj.insert("total_items".into(), json!(0));
                         obj.insert("processed_items".into(), json!(0));
+                        obj.insert("failed_items".into(), json!(0));
                         obj.insert("current_item_label".into(), json!("暂无在线媒体目录"));
                     }
                 }

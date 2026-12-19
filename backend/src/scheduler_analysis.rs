@@ -437,6 +437,10 @@ impl Engine {
             for (item, used_fallback) in computed {
                 let work = item.work;
                 let asset_id = work.asset_id;
+                // 离锁计算期间资产可能被移出目录/软删/移入隐私库，落库前二次核验防止 FK 787
+                if !crate::scheduler::asset_is_active(&tx, &asset_id)? {
+                    continue;
+                }
                 let vision_faces = item.vision.as_ref().map(|v| v.faces.as_slice()).unwrap_or_default();
 
                 ensure_fts_row(&tx, &asset_id)?;

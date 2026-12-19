@@ -86,6 +86,11 @@ enum LocalScanIndex {
             if binding.hasPrefix("volume:") {
                 let uuid = try? root.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
                 online = binding == "volume:\(uuid ?? ""):\(info.st_ino)"
+            } else if binding.hasPrefix("volpath:") {
+                let uuid = try? root.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+                online = uuid.map { !$0.isEmpty && binding.hasPrefix("volpath:\($0):") } ?? false
+            } else if binding.hasPrefix("volatile:") {
+                online = true
             } else {
                 online = binding == "\(UInt64(truncatingIfNeeded: info.st_dev)):\(info.st_ino)"
             }

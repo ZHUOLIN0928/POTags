@@ -140,30 +140,23 @@ impl Engine {
         let tx = db.tx()?;
         let now = Database::now();
         for (asset_id, result) in results {
-            match result {
-                Ok(Some((rel_path, width, height))) => {
-                    tx.execute(
-                        "UPDATE logical_assets
-                         SET thumb_rel_path = ?1, thumb_width = ?2, thumb_height = ?3, updated_at = ?4
-                         WHERE asset_id = ?5",
-                        params![rel_path, width as i64, height as i64, now, asset_id],
-                    )?;
-                    advance_job(&tx, library_id, "thumbnail_gen", false, &now)?;
-                }
-                Ok(None) => {
-                    tx.execute(
-                        "UPDATE logical_assets SET thumb_rel_path = '', updated_at = ?1 WHERE asset_id = ?2",
-                        params![now, asset_id],
-                    )?;
-                    advance_job(&tx, library_id, "thumbnail_gen", false, &now)?;
-                }
-                Err(_) => {
-                    tx.execute(
-                        "UPDATE logical_assets SET thumb_rel_path = '', updated_at = ?1 WHERE asset_id = ?2",
-                        params![now, asset_id],
-                    )?;
-                    advance_job(&tx, library_id, "thumbnail_gen", true, &now)?;
-                }
+            let is_err = result.is_err();
+            let updated = match result {
+                Ok(Some((rel_path, width, height))) => tx.execute(
+                    "UPDATE logical_assets
+                     SET thumb_rel_path = ?1, thumb_width = ?2, thumb_height = ?3, updated_at = ?4
+                     WHERE asset_id = ?5 AND is_deleted = 0 AND vault_state = 'none'",
+                    params![rel_path, width as i64, height as i64, now, asset_id],
+                )?,
+                Ok(None) | Err(_) => tx.execute(
+                    "UPDATE logical_assets SET thumb_rel_path = '', updated_at = ?1
+                     WHERE asset_id = ?2 AND is_deleted = 0 AND vault_state = 'none'",
+                    params![now, asset_id],
+                )?,
+            };
+            // 若资产在离线生成缩略图期间已被卸载/删除或由 temp: 升级为 b3:，不再误推进任务进度
+            if updated > 0 {
+                advance_job(&tx, library_id, "thumbnail_gen", is_err, &now)?;
             }
         }
         tx.commit()?;
@@ -304,6 +297,9 @@ impl Engine {
     pub fn persist_pipeline_result(&self, asset_id: &str, result: &PipelineResult) -> Result<usize> {
         let mut db = self.db.lock().unwrap();
         let tx = db.tx()?;
+        if !asset_is_active(&tx, asset_id)? {
+            return Ok(0);
+        }
         let now = Database::now();
         let source_name = result
             .source_path
@@ -343,6 +339,14 @@ impl Engine {
         tx.commit()?;
         Ok(result.regions.len())
     }
+}
+
+pub(crate) fn asset_is_active(tx: &Transaction<'_>, asset_id: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM logical_assets WHERE asset_id = ?1 AND is_deleted = 0 AND vault_state = 'none')",
+        [asset_id],
+        |r| r.get(0),
+    )?)
 }
 
 pub(crate) fn pending_asset_paths(

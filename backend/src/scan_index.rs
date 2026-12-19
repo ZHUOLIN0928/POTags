@@ -14,12 +14,14 @@ pub(crate) struct Known {
 }
 
 impl Known {
-    pub fn unchanged(&self, size: i64, time: i64, key: &str) -> bool {
+    /// 三层映射：持久 inode 文件系统校验 Layer 1 `(dev, ino)`；
+    /// ExFAT 等易变 inode 文件系统回退至 Layer 2 `(rel_path, size, mtime_ns)`，避免重挂后全量重置 BLAKE3。
+    pub fn unchanged_for_fs(&self, size: i64, time: i64, key: &str, volatile_inode: bool) -> bool {
         self.vaulted
             || (!self.missing
                 && self.size == size
                 && self.modified == time
-                && self.identity.as_deref().is_none_or(|k| k == key))
+                && (volatile_inode || self.identity.as_deref().is_none_or(|k| k == key)))
     }
 }
 
@@ -200,7 +202,13 @@ pub(crate) fn register(
         )
         .optional()?;
     if let Some((root, stored)) = existing {
-        anyhow::ensure!(stored.as_deref().is_none_or(|k| k == key), "ROOT_OFFLINE");
+        if let Some(ref old_key) = stored {
+            anyhow::ensure!(crate::scan_cache::root_key_matches(old_key, key), "ROOT_OFFLINE");
+            if old_key != key {
+                tx.execute("UPDATE scan_roots SET identity = ?1 WHERE root_id = ?2", params![key, root])?;
+                tx.execute("UPDATE watch_roots SET is_online = 1, last_seen_at = ?1 WHERE root_id = ?2", params![Database::now(), root])?;
+            }
+        }
         let job = tx
             .query_row(
                 "SELECT job_id FROM background_jobs WHERE library_id=?1 AND job_type='quick_scan'

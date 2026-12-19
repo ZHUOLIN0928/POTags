@@ -363,6 +363,10 @@ impl Engine {
         let now = Database::now();
         let mut face_models = None;
         for (asset_id, data) in ok_ids.into_iter().zip(ok_analyzed) {
+            // 离锁分析期间资产可能被卸载或删除，落盘前校验防止 FK 787
+            if !crate::scheduler::asset_is_active(&tx, &asset_id)? {
+                continue;
+            }
             if !data.faces.is_empty() {
                 any_new_faces = true;
             }
@@ -370,6 +374,9 @@ impl Engine {
             processed += 1;
         }
         for asset_id in failed_ids {
+            if !crate::scheduler::asset_is_active(&tx, &asset_id)? {
+                continue;
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at)
                  VALUES(?1, ?2, ?3, 'failed', ?4)",

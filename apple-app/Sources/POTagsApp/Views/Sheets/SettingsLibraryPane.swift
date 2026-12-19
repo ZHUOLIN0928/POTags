@@ -8,9 +8,13 @@ struct SettingsLibraryPane: View {
     @ViewState private var libraryNameDraft: String = ""
     @ViewState private var cacheUsageMB: Int = 0
     @ViewState private var showClearCacheConfirm: Bool = false
+    @ViewState private var showClearIndexConfirm: Bool = false
+    @ViewState private var isClearingIndex: Bool = false
     @ViewState private var pendingRemoveRoot: WatchRootInfo?
-    @ViewState private var isAddingFolder: Bool = false
+    @ViewState private var pendingAddPaths: [String] = []
+    @ViewState private var removingRootIds: Set<String> = []
     @ViewState private var feedbackMessage: String?
+    @ViewState private var feedbackIsError: Bool = false
     @FocusState private var isNameFocused: Bool
 
     private let cacheBudgetOptions: [(label: String, mb: Int)] = [
@@ -24,7 +28,7 @@ struct SettingsLibraryPane: View {
         @Bindable var prefs = store.preferences
         VStack(alignment: .leading, spacing: 18) {
             if let feedbackMessage {
-                InlineFeedbackBanner(message: feedbackMessage, isError: false) {
+                InlineFeedbackBanner(message: feedbackMessage, isError: feedbackIsError) {
                     self.feedbackMessage = nil
                 }
             }
@@ -61,22 +65,20 @@ struct SettingsLibraryPane: View {
                     Spacer()
                     Button {
                         if let picked = POTagsFormatters.pickDirectory(title: "添加照片文件夹") {
-                            isAddingFolder = true
-                            feedbackMessage = "正在扫描并添加「\(URL(fileURLWithPath: picked).lastPathComponent)」，请稍候..."
-                            Task {
-                                await store.mountNewReadOnlyDirectory(path: picked)
-                                isAddingFolder = false
-                                feedbackMessage = "已添加目录：\(URL(fileURLWithPath: picked).lastPathComponent)"
-                            }
+                            enqueueAddDirectory(picked)
                         }
                     } label: {
-                        Label(isAddingFolder ? "正在添加..." : "添加文件夹", systemImage: isAddingFolder ? "hourglass" : "folder.badge.plus")
+                        Label("添加文件夹", systemImage: "folder.badge.plus")
                     }
                     .buttonStyle(QuietSecondaryButtonStyle())
-                    .disabled(isAddingFolder)
                 }
 
-                if store.watchRoots.isEmpty {
+                let visibleRoots = store.watchRoots.filter { !removingRootIds.contains($0.rootId) }
+                let pendingRows = pendingAddPaths.filter { pending in
+                    let std = POTagsDaemonPaths.standardizeDirectory(pending)
+                    return !visibleRoots.contains { POTagsDaemonPaths.standardizeDirectory($0.absPath) == std }
+                }
+                if visibleRoots.isEmpty && pendingRows.isEmpty {
                     Text("尚未添加照片文件夹")
                         .font(POTagsTheme.fontBody)
                         .foregroundStyle(.secondary)
@@ -85,9 +87,13 @@ struct SettingsLibraryPane: View {
                         .quietSurfaceCard(cornerRadius: 14)
                 } else {
                     VStack(spacing: 0) {
-                        ForEach(Array(store.watchRoots.enumerated()), id: \.element.id) { idx, root in
+                        ForEach(Array(visibleRoots.enumerated()), id: \.element.id) { idx, root in
                             if idx > 0 { SettingsRowDivider() }
                             watchRootRow(root)
+                        }
+                        ForEach(Array(pendingRows.enumerated()), id: \.element) { idx, path in
+                            if idx > 0 || !visibleRoots.isEmpty { SettingsRowDivider() }
+                            pendingRootRow(path)
                         }
                     }
                     .quietSurfaceCard(cornerRadius: 14)
@@ -111,6 +117,23 @@ struct SettingsLibraryPane: View {
                 }
                 SettingsRowDivider()
                 SettingsPlaceholderToggleRow(title: "多设备索引同步")
+                SettingsRowDivider()
+                HStack(spacing: 12) {
+                    Text("清空当前图库全部索引")
+                        .font(POTagsTheme.fontBody)
+                    Spacer()
+                    if isClearingIndex {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button("清空索引", role: .destructive) {
+                        showClearIndexConfirm = true
+                    }
+                    .buttonStyle(QuietSecondaryButtonStyle())
+                    .foregroundStyle(Color.red)
+                    .disabled(isClearingIndex)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
             }
 
             SettingsGroupCard("存储与缓存") {
@@ -175,11 +198,20 @@ struct SettingsLibraryPane: View {
             Button("清理缓存", role: .destructive) {
                 ThumbnailCache.shared.clearAll()
                 cacheUsageMB = 0
+                feedbackIsError = false
                 feedbackMessage = "已清理缩略图缓存"
             }
             Button("取消", role: .cancel) {}
         } message: {
             Text("浏览照片时将按需重新生成，不影响原图与索引。")
+        }
+        .confirmationDialog("清空当前图库全部索引？", isPresented: $showClearIndexConfirm, titleVisibility: .visible) {
+            Button("清空全部索引", role: .destructive) {
+                performClearAllIndex()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("仅清空数据库索引、任务与缩略图缓存，绝不删除硬盘原片。")
         }
         .confirmationDialog(
             "移出目录「\(pendingRemoveRoot?.displayName ?? "")」？",
@@ -191,10 +223,7 @@ struct SettingsLibraryPane: View {
         ) {
             Button("移出", role: .destructive) {
                 if let root = pendingRemoveRoot {
-                    Task {
-                        await store.removeWatchRoot(rootId: root.rootId)
-                        feedbackMessage = "已移出目录「\(root.displayName)」"
-                    }
+                    performRemoveRoot(root)
                 }
                 pendingRemoveRoot = nil
             }
@@ -202,6 +231,78 @@ struct SettingsLibraryPane: View {
         } message: {
             Text("仅从索引中移出，不会删除磁盘上的原始照片。")
         }
+    }
+
+    private func enqueueAddDirectory(_ path: String) {
+        let std = POTagsDaemonPaths.standardizeDirectory(path)
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        if store.watchRoots.contains(where: { POTagsDaemonPaths.standardizeDirectory($0.absPath) == std })
+            || pendingAddPaths.contains(where: { POTagsDaemonPaths.standardizeDirectory($0) == std }) {
+            feedbackIsError = false
+            feedbackMessage = "「\(name)」已在当前图库中"
+            return
+        }
+        pendingAddPaths.append(path)
+        feedbackIsError = false
+        feedbackMessage = "已在后台开始索引「\(name)」"
+        Task {
+            await store.mountNewReadOnlyDirectory(path: path)
+            pendingAddPaths.removeAll { POTagsDaemonPaths.standardizeDirectory($0) == std }
+            feedbackIsError = false
+            feedbackMessage = "已添加目录「\(name)」，后台持续扫描"
+        }
+    }
+
+    private func performRemoveRoot(_ root: WatchRootInfo) {
+        removingRootIds.insert(root.rootId)
+        feedbackIsError = false
+        feedbackMessage = "已移出目录「\(root.displayName)」"
+        Task {
+            let result = await store.unlinkWatchRootFromActiveLibrary(root: root)
+            removingRootIds.remove(root.rootId)
+            if case .failure(let err) = result {
+                feedbackIsError = true
+                feedbackMessage = "移出失败：\(err.localizedDescription)"
+            }
+        }
+    }
+
+    private func performClearAllIndex() {
+        isClearingIndex = true
+        Task {
+            let result = await store.clearActiveLibraryIndex()
+            isClearingIndex = false
+            switch result {
+            case .success(let msg):
+                cacheUsageMB = 0
+                pendingAddPaths.removeAll()
+                removingRootIds.removeAll()
+                feedbackIsError = false
+                feedbackMessage = msg
+            case .failure(let err):
+                feedbackIsError = true
+                feedbackMessage = "清空索引失败：\(err.localizedDescription)"
+            }
+        }
+    }
+
+    private func pendingRootRow(_ path: String) -> some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(URL(fileURLWithPath: path).lastPathComponent)
+                    .font(POTagsTheme.fontBodyMedium)
+                Text("正在登记并后台建立索引...")
+                    .font(POTagsTheme.fontCaption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .help(path)
     }
 
     private func commitLibraryName() {

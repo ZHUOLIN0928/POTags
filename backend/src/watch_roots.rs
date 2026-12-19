@@ -102,31 +102,86 @@ impl Engine {
             .is_some();
         ensure!(exists, "ASSET_NOT_FOUND");
 
-        scan_index::transfer_on_detach(&tx,root_id)?;
-        let affected_assets: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT DISTINCT asset_id FROM file_instances WHERE watch_root_id = ?1")?;
-            let rows = stmt
-                .query_map([root_id], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-
+        scan_index::transfer_on_detach(&tx, root_id)?;
+        // 批量集合删除：避免 65k 文件目录在逐资产循环里执行数十万次单行 DELETE 与 FTS5 全表扫描
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS _detach_assets(asset_id TEXT PRIMARY KEY);
+             DELETE FROM _detach_assets;",
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO _detach_assets(asset_id)
+             SELECT DISTINCT asset_id FROM file_instances WHERE watch_root_id = ?1",
+            [root_id],
+        )?;
         tx.execute("DELETE FROM file_instances WHERE watch_root_id = ?1", [root_id])?;
-        let mut removed_assets = 0usize;
-        for aid in affected_assets {
-            let remaining: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM file_instances WHERE asset_id = ?1",
-                [&aid],
-                |r| r.get(0),
+        tx.execute_batch(
+            "DELETE FROM _detach_assets
+             WHERE EXISTS (SELECT 1 FROM file_instances f WHERE f.asset_id = _detach_assets.asset_id)
+                OR EXISTS (SELECT 1 FROM logical_assets a WHERE a.asset_id = _detach_assets.asset_id AND a.vault_state != 'none');",
+        )?;
+        let removed_assets: usize = tx.query_row("SELECT COUNT(*) FROM _detach_assets", [], |r| r.get(0))?;
+        if removed_assets > 0 {
+            for table in [
+                "fts_asset_search",
+                "asset_signals",
+                "analysis_semantic_vectors",
+                "analysis_capability_state",
+                "analysis_media_fingerprints",
+                "analysis_face_observations",
+                "analysis_video_segments",
+                "analysis_video_transcripts",
+                "analysis_user_tags",
+                "logical_assets",
+            ] {
+                tx.execute(&format!("DELETE FROM {table} WHERE asset_id IN (SELECT asset_id FROM _detach_assets)"), [])?;
+            }
+        }
+        tx.execute_batch("DELETE FROM _detach_assets;")?;
+        cleanup_orphan_face_identities(&tx, lib_id)?;
+        crate::job_checkpoints::cancel_scans_for_detached_root(&tx, lib_id, root_id)?;
+        tx.execute("DELETE FROM watch_roots WHERE root_id = ?1", [root_id])?;
+        let now = Database::now();
+        crate::job_checkpoints::reconcile_jobs_after_root_detach(&tx, lib_id, &now, "暂无监听目录")?;
+        tx.commit()?;
+        Ok(json!({ "removed_root_id": root_id, "removed_assets": removed_assets }))
+    }
+
+    /// 一键清空当前图库全部索引、扫描缓存与僵尸任务（保留加密保险箱原件与硬盘物理原片）。
+    pub fn library_clear_index(&self, p: Value) -> Result<Value> {
+        let lib_id = req_str(&p, "library_id")?;
+        let db_path = self.db_path();
+        let (removed_roots, removed_assets, cleared_jobs, thumb_rels, has_vaulted) = {
+            let mut db = self.db.lock().unwrap();
+            ensure_library(&db, lib_id)?;
+            let tx = db.tx()?;
+            let now = Database::now();
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS _clear_assets(asset_id TEXT PRIMARY KEY);
+                 DELETE FROM _clear_assets;",
             )?;
-            let vaulted: bool = tx
-                .query_row(
-                    "SELECT vault_state != 'none' FROM logical_assets WHERE asset_id = ?1",
-                    [&aid],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if remaining == 0 && !vaulted {
+            tx.execute(
+                "INSERT OR IGNORE INTO _clear_assets(asset_id)
+                 SELECT asset_id FROM logical_assets
+                 WHERE origin_library_id = ?1 AND vault_state = 'none'",
+                [lib_id],
+            )?;
+            let thumb_rels: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT thumb_rel_path FROM logical_assets
+                     WHERE asset_id IN (SELECT asset_id FROM _clear_assets)
+                       AND thumb_rel_path IS NOT NULL AND thumb_rel_path != ''",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let removed_assets: usize = tx.query_row("SELECT COUNT(*) FROM _clear_assets", [], |r| r.get(0))?;
+            tx.execute("DELETE FROM scan_aliases WHERE root_id IN (SELECT root_id FROM watch_roots WHERE library_id = ?1)", [lib_id])?;
+            tx.execute("DELETE FROM scan_files WHERE library_id = ?1", [lib_id])?;
+            tx.execute("DELETE FROM scan_events WHERE root_id IN (SELECT root_id FROM watch_roots WHERE library_id = ?1)", [lib_id])?;
+            tx.execute("DELETE FROM scan_directories WHERE root_id IN (SELECT root_id FROM watch_roots WHERE library_id = ?1)", [lib_id])?;
+            tx.execute("DELETE FROM scan_roots WHERE library_id = ?1", [lib_id])?;
+            tx.execute("DELETE FROM file_instances WHERE watch_root_id IN (SELECT root_id FROM watch_roots WHERE library_id = ?1)", [lib_id])?;
+            if removed_assets > 0 {
                 for table in [
                     "fts_asset_search",
                     "asset_signals",
@@ -139,40 +194,42 @@ impl Engine {
                     "analysis_user_tags",
                     "logical_assets",
                 ] {
-                    tx.execute(&format!("DELETE FROM {table} WHERE asset_id = ?1"), [&aid])?;
+                    tx.execute(&format!("DELETE FROM {table} WHERE asset_id IN (SELECT asset_id FROM _clear_assets)"), [])?;
                 }
-                removed_assets += 1;
+            }
+            tx.execute_batch("DELETE FROM _clear_assets;")?;
+            tx.execute("DELETE FROM analysis_personal_concepts WHERE library_id = ?1", [lib_id])?;
+            cleanup_orphan_face_identities(&tx, lib_id)?;
+            tx.execute("DELETE FROM job_checkpoints WHERE library_id = ?1", [lib_id])?;
+            let removed_roots = tx.execute("DELETE FROM watch_roots WHERE library_id = ?1", [lib_id])?;
+            let cleared_jobs = crate::job_checkpoints::reconcile_jobs_after_root_detach(&tx, lib_id, &now, "索引已清空")?;
+            let has_vaulted: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM logical_assets WHERE origin_library_id = ?1 AND vault_state != 'none')",
+                [lib_id],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            let _ = db.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            (removed_roots, removed_assets, cleared_jobs, thumb_rels, has_vaulted)
+        };
+        if db_path.as_os_str() != ":memory:" {
+            if let Some(base_dir) = db_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                for rel in thumb_rels {
+                    if crate::scan_cache::safe_relative(&rel) {
+                        let _ = std::fs::remove_file(base_dir.join(rel));
+                    }
+                }
+                if !has_vaulted {
+                    let _ = std::fs::remove_dir_all(base_dir.join("thumbs"));
+                }
             }
         }
-        // 清理已无任何照片引用的孤儿人物记录与偏好/负样本
-        tx.execute(
-            "DELETE FROM analysis_face_prefs
-             WHERE identity_id IN (
-                 SELECT i.identity_id FROM analysis_face_identities i
-                 WHERE i.library_id = ?1
-                   AND NOT EXISTS (SELECT 1 FROM analysis_face_observations o WHERE o.identity_id = i.identity_id)
-             )",
-            [lib_id],
-        )?;
-        tx.execute(
-            "DELETE FROM analysis_face_rejections
-             WHERE rejected_identity_id IN (
-                 SELECT i.identity_id FROM analysis_face_identities i
-                 WHERE i.library_id = ?1
-                   AND NOT EXISTS (SELECT 1 FROM analysis_face_observations o WHERE o.identity_id = i.identity_id)
-             )",
-            [lib_id],
-        )?;
-        tx.execute(
-            "DELETE FROM analysis_face_identities
-             WHERE library_id = ?1
-               AND NOT EXISTS (SELECT 1 FROM analysis_face_observations o WHERE o.identity_id = analysis_face_identities.identity_id)",
-            [lib_id],
-        )?;
-        crate::job_checkpoints::cancel_scans_for_detached_root(&tx, lib_id, root_id)?;
-        tx.execute("DELETE FROM watch_roots WHERE root_id = ?1", [root_id])?;
-        tx.commit()?;
-        Ok(json!({ "removed_root_id": root_id, "removed_assets": removed_assets }))
+        Ok(json!({
+            "library_id": lib_id,
+            "removed_roots": removed_roots,
+            "removed_assets": removed_assets,
+            "cleared_jobs": cleared_jobs,
+        }))
     }
 
     /// 对指定或全部在线监听目录执行增量扫盘：自动入库新增文件、标记消失文件为 missing、恢复重现文件。
@@ -239,12 +296,19 @@ impl Engine {
         })?;
 
         // 磁盘目录探测放在锁外，防止休眠外置盘阻塞全局 SQLite 互斥锁
-        let updates: Vec<(String, i64)> = roots
+        let updates: Vec<(String, i64, Option<String>)> = roots
             .into_iter()
             .filter_map(|(root_id, abs_path, was_online, binding)| {
-                let now_online = i64::from(root_key(Path::new(&abs_path))
-                    .is_some_and(|key| binding.as_ref().is_none_or(|old| *old == key)));
-                (now_online != was_online).then_some((root_id, now_online))
+                let current_key = root_key(Path::new(&abs_path));
+                let matched = current_key
+                    .as_deref()
+                    .is_some_and(|key| binding.as_deref().is_none_or(|old| crate::scan_cache::root_key_matches(old, key)));
+                let now_online = i64::from(matched);
+                let upgraded_key = match (matched, binding.as_deref(), current_key) {
+                    (true, Some(old), Some(new_k)) if old != new_k => Some(new_k),
+                    _ => None,
+                };
+                (now_online != was_online || upgraded_key.is_some()).then_some((root_id, now_online, upgraded_key))
             })
             .collect();
         if updates.is_empty() {
@@ -254,7 +318,10 @@ impl Engine {
         let changed = updates.len();
         let now = Database::now();
         let db = self.db.lock().unwrap();
-        for (root_id, now_online) in updates {
+        for (root_id, now_online, upgraded_key) in updates {
+            if let Some(ref new_key) = upgraded_key {
+                let _ = db.conn.execute("UPDATE scan_roots SET identity = ?1 WHERE root_id = ?2", params![new_key, root_id]);
+            }
             db.conn.execute("DELETE FROM scan_events WHERE root_id=?1", [&root_id])?;
             if now_online == 1 {
                 db.conn.execute(
@@ -316,19 +383,30 @@ impl Engine {
             return Ok((0, 0, 0));
         }
         let existing = self.with_read_conn(|conn| scan_index::existing(conn, root_id))?;
-        let (mut files, seen) = scanner::scan_selected(root_path, &mut snapshot, |rel,size,time,key| {
-            existing.get(rel).is_some_and(|old| old.unchanged(size,time,key))
+        let volatile_inode = snapshot.volatile_inode;
+        let (mut files, seen) = scanner::scan_selected(root_path, &mut snapshot, |rel, size, time, key| {
+            existing.get(rel).is_some_and(|old| old.unchanged_for_fs(size, time, key, volatile_inode))
         })?;
         let mut db = self.db.lock().unwrap();
         let tx = db.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // A detach/remap while filesystem work was in progress invalidates the result.
-        let alive:bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM watch_roots r LEFT JOIN scan_roots s USING(root_id)
-             WHERE r.library_id=?1 AND r.root_id=?2 AND r.abs_path=?3 AND r.is_online=1
-               AND (s.identity IS NULL OR s.identity=?4))",
-            params![library_id, root_id, root_path.to_string_lossy(),snapshot.key], |r| r.get(0)
-        )?;
-        ensure!(alive, "ROOT_OFFLINE");
+        let stored_row: Option<Option<String>> = tx
+            .query_row(
+                "SELECT s.identity FROM watch_roots r LEFT JOIN scan_roots s USING(root_id)
+                 WHERE r.library_id=?1 AND r.root_id=?2 AND r.abs_path=?3 AND r.is_online=1",
+                params![library_id, root_id, root_path.to_string_lossy()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(stored_identity) = stored_row else {
+            return Err(anyhow!("ROOT_OFFLINE"));
+        };
+        if let Some(ref old_key) = stored_identity {
+            ensure!(crate::scan_cache::root_key_matches(old_key, &snapshot.key), "ROOT_OFFLINE");
+            if old_key != &snapshot.key {
+                tx.execute("UPDATE scan_roots SET identity = ?1 WHERE root_id = ?2", params![snapshot.key, root_id])?;
+            }
+        }
         let now = Database::now();
         let (marked_missing,recovered,modified) = scan_index::reconcile(
             &tx,library_id,root_id,&existing,&seen,&files
@@ -370,4 +448,33 @@ impl Engine {
         tx.commit()?;
         Ok((added, marked_missing, recovered))
     }
+}
+
+/// 清理已无任何照片引用的孤儿人物记录与偏好/负样本。
+fn cleanup_orphan_face_identities(tx: &rusqlite::Transaction<'_>, lib_id: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM analysis_face_prefs
+         WHERE identity_id IN (
+             SELECT i.identity_id FROM analysis_face_identities i
+             WHERE i.library_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM analysis_face_observations o WHERE o.identity_id = i.identity_id)
+         )",
+        [lib_id],
+    )?;
+    tx.execute(
+        "DELETE FROM analysis_face_rejections
+         WHERE rejected_identity_id IN (
+             SELECT i.identity_id FROM analysis_face_identities i
+             WHERE i.library_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM analysis_face_observations o WHERE o.identity_id = i.identity_id)
+         )",
+        [lib_id],
+    )?;
+    tx.execute(
+        "DELETE FROM analysis_face_identities
+         WHERE library_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM analysis_face_observations o WHERE o.identity_id = analysis_face_identities.identity_id)",
+        [lib_id],
+    )?;
+    Ok(())
 }

@@ -317,27 +317,89 @@ public extension AppStore {
     }
 
     func mountNewReadOnlyDirectory(path: String) async {
-        do {
-            let url = URL(fileURLWithPath: path)
-            showToast("正在扫描并链接「\(url.lastPathComponent)」...")
-            _ = try await activeClient.libraryMountRoot(
-                LibraryMountRootParams(
-                    libraryId: activeLibraryId,
-                    absPath: path,
-                    displayName: url.lastPathComponent,
-                    autoIngestNew: true
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        if dataSourceMode == .localFolder {
+            do {
+                final class ThrottleBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var last: CFAbsoluteTime = 0
+                    func allow(interval: CFAbsoluteTime) -> Bool {
+                        lock.lock(); defer { lock.unlock() }
+                        let now = CFAbsoluteTimeGetCurrent()
+                        guard now - last >= interval else { return false }
+                        last = now; return true
+                    }
+                }
+                let throttle = ThrottleBox()
+                _ = try await localBackend.mountRootStreaming(
+                    LibraryMountRootParams(libraryId: activeLibraryId, absPath: path, displayName: name, autoIngestNew: true),
+                    onBatchReady: { [weak self] in
+                        guard throttle.allow(interval: 0.45) else { return }
+                        Task { @MainActor [weak self] in await self?.refreshAll() }
+                    },
+                    onComplete: { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            await self.refreshAll()
+                            self.persistActiveLibrarySnapshotToRegistry()
+                            self.showSuccessToast("导入目录已完成 · 已添加「\(name)」")
+                        }
+                    }
                 )
-            )
-            await refreshAll()
-            if dataSourceMode == .localFolder {
-                await syncMountedRootToDaemon(path: path)
-                await resumeBackgroundWorkersAfterMount()
-            }
-            persistActiveLibrarySnapshotToRegistry()
-            showSuccessToast("导入目录已完成 · 已添加「\(url.lastPathComponent)」")
-        } catch {
-            showToast(error.localizedDescription, isError: true)
+                await refreshAlbumsAndRoots()
+                await refreshJobs()
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.syncMountedRootToDaemon(path: path)
+                    await self.resumeBackgroundWorkersAfterMount()
+                    self.persistActiveLibrarySnapshotToRegistry()
+                }
+                showToast("已开始后台索引「\(name)」")
+            } catch { showToast(error.localizedDescription, isError: true) }
+            return
         }
+        do {
+            _ = try await activeClient.libraryMountRoot(
+                LibraryMountRootParams(libraryId: activeLibraryId, absPath: path, displayName: name, autoIngestNew: true)
+            )
+            await refreshAlbumsAndRoots()
+            await refreshJobs()
+            await refreshAll()
+            persistActiveLibrarySnapshotToRegistry()
+            showSuccessToast("已添加目录「\(name)」，后台持续建立索引")
+        } catch { showToast(error.localizedDescription, isError: true) }
+    }
+
+    /// 一键清空当前图库全部数据库索引、僵尸任务与缩略图缓存（绝不删除硬盘原片）。
+    func clearActiveLibraryIndex() async -> Result<String, POTagsBackendError> {
+        if rpcConnected, let libId = daemonBridge.daemonLibraryId {
+            do {
+                _ = try await rpcBackend.libraryClearIndex(LibraryClearIndexParams(libraryId: libId))
+            } catch let err as POTagsBackendError {
+                return .failure(err)
+            } catch {
+                return .failure(.invalidState(error.localizedDescription))
+            }
+            daemonBridge.daemonRoots = []
+            daemonBridge.syncedRootPaths = []
+            daemonBridge.daemonDetailCache.removeAll()
+            daemonBridge.daemonAssetIdByAbsPath.removeAll()
+            daemonBridge.daemonAbsPathByAssetId.removeAll()
+            daemonBridge.daemonAssetIdsByFilename.removeAll()
+            daemonBridge.lastIndexedAssetMapRefreshAt = .distantPast
+        }
+        if dataSourceMode != .unixSocketRPC { await localBackend.clearAllIndex() }
+        ThumbnailCache.shared.clearAll()
+        watchRoots = []; assets = []; cachedAllAssets = []; gridItems = []
+        assetIndexById = [:]; cachedAllAssetIndexById = [:]
+        localFilePathMap = [:]; allFilePathMap = [:]; assetIdByStandardizedPath = [:]
+        people = []; selectionState.clear(); lightboxAssetId = nil; totalLibraryAssetCount = 0
+        await refreshAll()
+        await refreshJobs()
+        persistActiveLibrarySnapshotToRegistry()
+        let msg = "已清空当前图库全部索引与缓存（硬盘原片未改动）"
+        showSuccessToast(msg)
+        return .success(msg)
     }
 
     func createUserAlbum(title: String, initialAssetIds: [String] = []) async {
