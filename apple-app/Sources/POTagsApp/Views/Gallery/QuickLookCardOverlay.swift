@@ -2,6 +2,48 @@ import SwiftUI
 import CoreGraphics
 import POTagsCore
 
+/// Isolated QuickLook + Spacebar monitor host so MainWorkspaceView.body never reads heroState.quickLookAssetId.
+struct QuickLookOverlayHost: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let store: AppStore
+    let heroState: HeroTransitionState
+    let isGalleryActive: Bool
+
+    var body: some View {
+        let isWorkspaceActive = store.launchPhase == .workspace && !store.isLightboxOpen
+        let qlAsset = heroState.quickLookAssetId.flatMap { store.assetIndexById[$0].map { store.assets[$0] } }
+        ZStack {
+            if isWorkspaceActive, let qlAsset {
+                QuickLookCardOverlay(
+                    store: store,
+                    asset: qlAsset,
+                    onDismiss: { withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) { heroState.closeQuickLook() } },
+                    onOpenDetail: { heroState.openLightboxWithHero(assetId: $0, store: store, reduceMotion: reduceMotion) }
+                )
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
+            }
+        }
+        .allowsHitTesting(isWorkspaceActive && qlAsset != nil)
+        .background(
+            SpacebarQuickLookMonitor(
+                isActive: isWorkspaceActive && isGalleryActive,
+                activeQuickLookAssetId: qlAsset?.assetId,
+                targetAssetIdProvider: { store.selectionState.primarySelectedAssetId ?? heroState.hoveredAssetId },
+                onOpen: { assetId in
+                    withAnimation(POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion)) { heroState.openQuickLook(assetId: assetId, store: store) }
+                    store.selectionState.focusSingle(assetId)
+                },
+                onClose: { withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) { heroState.closeQuickLook() } },
+                onStepSelection: { delta in
+                    store.moveSelection(delta: delta)
+                    if let nextId = store.selectionState.primarySelectedAssetId { heroState.openQuickLook(assetId: nextId, store: store) }
+                }
+            )
+            .allowsHitTesting(false)
+        )
+    }
+}
+
 /// Centered floating rounded QuickLook preview card (never fullscreen).
 /// Left ~72% displays high-res photo/video poster; right ~28% shows a clean minimalist metadata strip.
 struct QuickLookCardOverlay: View {
@@ -15,32 +57,15 @@ struct QuickLookCardOverlay: View {
     @ViewState private var previewImage: CGImage?
     @ViewState private var loadedAssetId: String = ""
 
-    private var activeDetail: AssetsDetailResult? {
-        store.selectionState.validDetail(for: asset.assetId)
-    }
-
-    private var presentation: AssetDetailPresentation {
-        AssetDetailPresentation(asset: asset, detail: activeDetail)
-    }
-
-    private var isSensitiveProtected: Bool {
-        store.isSensitiveContentProtected(for: asset, detail: activeDetail)
-    }
-
-    private var resolvedFileSizeBytes: Int64 {
-        let total = presentation.files.reduce(Int64(0)) { $0 + $1.byteSize }
-        return total > 0 ? total : 0
-    }
+    private var activeDetail: AssetsDetailResult? { store.selectionState.validDetail(for: asset.assetId) }
+    private var presentation: AssetDetailPresentation { AssetDetailPresentation(asset: asset, detail: activeDetail) }
+    private var isSensitiveProtected: Bool { store.isSensitiveContentProtected(for: asset, detail: activeDetail) }
+    private var resolvedFileSizeBytes: Int64 { max(0, presentation.files.reduce(Int64(0)) { $0 + $1.byteSize }) }
 
     private var cameraLabel: String? {
-        let parts = [asset.cameraMake, asset.cameraModel]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        let parts = [asset.cameraMake, asset.cameraModel].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         if parts.isEmpty { return nil }
-        if parts.count == 2, parts[1].localizedCaseInsensitiveContains(parts[0]) {
-            return parts[1]
-        }
-        return parts.joined(separator: " ")
+        return (parts.count == 2 && parts[1].localizedCaseInsensitiveContains(parts[0])) ? parts[1] : parts.joined(separator: " ")
     }
 
     private var dimensionsLabel: String? {
@@ -79,16 +104,11 @@ struct QuickLookCardOverlay: View {
                     infoStrip(width: cardWidth - mediaWidth - 0.5, height: cardHeight)
                 }
                 .frame(width: cardWidth, height: cardHeight)
-                .background(
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .fill(POTagsTheme.surface(for: colorScheme))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .strokeBorder(POTagsTheme.hairline(for: colorScheme), lineWidth: 0.8)
-                )
+                .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(POTagsTheme.surface(for: colorScheme)))
+                .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(POTagsTheme.hairline(for: colorScheme), lineWidth: 0.8))
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.48 : 0.22), radius: 36, x: 0, y: 18)
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.18), radius: 20, x: 0, y: 10)
+                .compositingGroup()
                 .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .onTapGesture {}
             }
@@ -341,35 +361,24 @@ struct QuickLookCardOverlay: View {
     }
 
     private func cachedFastImage() -> CGImage? {
-        guard let path = store.fastPreviewPath(for: asset.assetId) else {
-            return nil
-        }
-        return ThumbnailCache.shared.cachedMemoryImage(
-            for: path,
-            maxPixelSize: 1600,
-            fallbackPixelSize: 360
-        )
+        guard let path = store.fastPreviewPath(for: asset.assetId) else { return nil }
+        return ThumbnailCache.shared.cachedMemoryImage(for: path, maxPixelSize: 1600, fallbackPixelSize: 360)
     }
 
     private func loadPreview() async {
         let targetId = asset.assetId
         loadedAssetId = targetId
         previewImage = cachedFastImage()
+        try? await Task.sleep(for: .milliseconds(160))
+        guard !Task.isCancelled, asset.assetId == targetId else { return }
         let path = await store.resolveLocalFilePath(for: targetId)
         guard !Task.isCancelled, asset.assetId == targetId else { return }
         if let path {
             let maxPx = asset.mediaKind == .video ? 960 : 1600
-            let hi = await ThumbnailCache.shared.thumbnail(
-                for: path,
-                mediaKind: asset.mediaKind,
-                maxPixelSize: maxPx,
-                priority: .visible
-            )
+            let hi = await ThumbnailCache.shared.thumbnail(for: path, mediaKind: asset.mediaKind, maxPixelSize: maxPx, priority: .visible)
             guard !Task.isCancelled, asset.assetId == targetId else { return }
             if let hi { previewImage = hi }
         }
-        if store.selectionState.validDetail(for: targetId) == nil {
-            store.triggerSelectedAssetDetailRefresh()
-        }
+        if store.selectionState.validDetail(for: targetId) == nil { store.triggerSelectedAssetDetailRefresh() }
     }
 }

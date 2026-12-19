@@ -66,11 +66,9 @@ public struct SidebarView: View {
         return VStack(spacing: 0) {
             List(selection: selectionBinding) {
             Section(isExpanded: $isLibraryExpanded) {
-                sidebarItem(
-                    title: "全部照片",
-                    symbol: "photo.on.rectangle.angled",
-                    count: store.totalLibraryAssetCount
-                )
+                sidebarItem(title: "全部照片", symbol: "photo.on.rectangle.angled") {
+                    SidebarAllPhotosCount(store: store)
+                }
                 .tag(SidebarDestination.allPhotos)
 
                 if let photosOnly = smartById["smart-photos"] {
@@ -83,18 +81,14 @@ public struct SidebarView: View {
                         .tag(SidebarDestination.album(videosOnly.albumId))
                 }
 
-                sidebarItem(
-                    title: "人物",
-                    symbol: "person.2",
-                    count: store.people.count
-                )
+                sidebarItem(title: "人物", symbol: "person.2") {
+                    SidebarPeopleCount(store: store)
+                }
                 .tag(SidebarDestination.people)
 
-                sidebarItem(
-                    title: "地点",
-                    symbol: "map",
-                    count: store.placesState.topPlaces.count
-                )
+                sidebarItem(title: "地点", symbol: "map") {
+                    SidebarPlacesCount(placesState: store.placesState)
+                }
                 .tag(SidebarDestination.places)
 
                 if let recent = smartById["smart-recent"] {
@@ -248,6 +242,16 @@ public struct SidebarView: View {
     }
 
     private func sidebarItem(title: String, symbol: String, count: Int?) -> some View {
+        sidebarItem(title: title, symbol: symbol) {
+            if let count, count > 0 { SidebarCountBadge(count: count) }
+        }
+    }
+
+    private func sidebarItem<Trailing: View>(
+        title: String,
+        symbol: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
         HStack(spacing: 10) {
             Image(systemName: symbol)
                 .font(POTagsTheme.iconMedium)
@@ -256,14 +260,7 @@ public struct SidebarView: View {
                 .font(POTagsTheme.fontSidebarItem)
                 .lineLimit(1)
             Spacer()
-            if let count, count > 0 {
-                Text("\(count)")
-                    .font(POTagsTheme.fontSidebarCount)
-                    .monospacedDigit()
-                    .numericRollTransition()
-                    .foregroundStyle(.secondary)
-                    .animation(POTagsTheme.springSelect, value: count)
-            }
+            trailing()
         }
         .padding(.vertical, 4.5)
     }
@@ -334,25 +331,15 @@ private struct SidebarVaultRow: View {
                 .font(POTagsTheme.fontSidebarItem)
                 .lineLimit(1)
             Spacer()
-            if vaultState.vaultedCount > 0 {
-                Text("\(vaultState.vaultedCount)")
-                    .font(POTagsTheme.fontSidebarCount)
-                    .monospacedDigit()
-                    .numericRollTransition()
-                    .foregroundStyle(.secondary)
-                    .animation(POTagsTheme.springSelect, value: vaultState.vaultedCount)
-            }
+            SidebarCountBadge(count: vaultState.vaultedCount)
         }
         .padding(.vertical, 4.5)
     }
 }
 
-/// 隔离的后台任务活跃计数徽标：1Hz 后台任务推进仅刷新这一个数字，绝不牵连整个侧边栏列表重绘
-private struct SidebarActiveJobsCountBadge: View {
-    let jobsState: JobsState
-
+private struct SidebarCountBadge: View {
+    let count: Int
     var body: some View {
-        let count = jobsState.activeJobCount
         if count > 0 {
             Text("\(count)")
                 .font(POTagsTheme.fontSidebarCount)
@@ -362,4 +349,25 @@ private struct SidebarActiveJobsCountBadge: View {
                 .animation(POTagsTheme.springSelect, value: count)
         }
     }
+}
+
+private struct SidebarAllPhotosCount: View {
+    let store: AppStore
+    var body: some View { SidebarCountBadge(count: store.totalLibraryAssetCount) }
+}
+
+private struct SidebarPeopleCount: View {
+    let store: AppStore
+    var body: some View { SidebarCountBadge(count: store.people.count) }
+}
+
+private struct SidebarPlacesCount: View {
+    let placesState: PlacesIndexState
+    var body: some View { SidebarCountBadge(count: placesState.topPlaces.count) }
+}
+
+/// 隔离的后台任务活跃计数徽标：后台任务推进仅刷新这一个数字，绝不牵连整个侧边栏列表重绘
+private struct SidebarActiveJobsCountBadge: View {
+    let jobsState: JobsState
+    var body: some View { SidebarCountBadge(count: jobsState.activeJobCount) }
 }

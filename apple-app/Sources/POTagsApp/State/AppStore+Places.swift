@@ -81,10 +81,54 @@ public final class PlacesIndexState {
     }
 }
 
+@MainActor
+private enum ProgressiveRPCRegistry {
+    private final class Entry {
+        weak var store: AppStore?
+        let id: UUID
+        let task: Task<Void, Never>
+
+        init(store: AppStore, id: UUID, task: Task<Void, Never>) {
+            self.store = store
+            self.id = id
+            self.task = task
+        }
+    }
+
+    private static var entries: [ObjectIdentifier: Entry] = [:]
+
+    static func cancel(for store: AppStore) {
+        let key = ObjectIdentifier(store)
+        if let existing = entries.removeValue(forKey: key), existing.store === store {
+            existing.task.cancel()
+        }
+    }
+
+    static func set(_ task: Task<Void, Never>, id: UUID, for store: AppStore) {
+        entries = entries.filter { $0.value.store != nil }
+        let key = ObjectIdentifier(store)
+        if let existing = entries.removeValue(forKey: key), existing.store === store {
+            existing.task.cancel()
+        }
+        entries[key] = Entry(store: store, id: id, task: task)
+    }
+
+    static func clear(id: UUID, for store: AppStore) {
+        let key = ObjectIdentifier(store)
+        if let existing = entries[key], existing.id == id {
+            entries.removeValue(forKey: key)
+        }
+    }
+}
+
 /// 全量分页资产拉取、GPS 地点统计与 Apple 官方 `CoreLocation` (`CLGeocoder`) 后台地名精修
 @MainActor
 public extension AppStore {
-    /// `.unixSocketRPC` 首屏极速分页加载：先以 `limit: 400` 立即上屏（<50ms），再异步分批水合后续页避免大图库冻结
+    internal func cancelProgressiveRPCHydration() {
+        ProgressiveRPCRegistry.cancel(for: self)
+    }
+
+    /// `.unixSocketRPC` 首屏极速分页加载：先以 `limit: 400` 立即上屏（<50ms），再脱离主线程收集后续页并仅做一次干净提交
     internal func fetchAssetsProgressiveRPC(
         libraryId: String,
         albumId: String?,
@@ -92,6 +136,7 @@ public extension AppStore {
         source: SourceIdentity,
         isCurrent: @escaping @MainActor () -> Bool
     ) async throws {
+        cancelProgressiveRPCHydration()
         let client = rpcBackend
         let firstPage = try await client.assetsList(
             AssetsListParams(libraryId: libraryId, albumId: albumId, cursor: nil, limit: 400)
@@ -99,8 +144,7 @@ public extension AppStore {
         guard isCurrent() else { return }
 
         recordPrimaryAbsPaths(from: firstPage.items)
-        var collected = firstPage.items
-        let firstFiltered = applyGridFiltersAndScope(collected, allowedAlbumIds: nil, trimmedQuery: "")
+        let firstFiltered = applyGridFiltersAndScope(firstPage.items, allowedAlbumIds: nil, trimmedQuery: "")
         await commitProjectedAssets(
             firstFiltered,
             trimmedQuery: "",
@@ -113,37 +157,60 @@ public extension AppStore {
             return
         }
 
-        let reportedTotal = firstPage.totalCount
-        Task(priority: .utility) { [weak self] in
-            guard let self else { return }
+        let baseItems = firstPage.items
+        let initialTotal = firstPage.totalCount
+        let hydrationId = UUID()
+        let backgroundTask = Task.detached(priority: .utility) { [weak self] in
+            var collected = baseItems
+            if initialTotal > collected.count {
+                collected.reserveCapacity(min(initialTotal, baseItems.count + 20_000))
+            }
             var cursor: String? = initialCursor
             var pages = 0
+            var latestTotal = initialTotal
             let maxBackgroundPages = 20
+
             while let nextCursor = cursor, !nextCursor.isEmpty, pages < maxBackgroundPages {
-                try? await Task.sleep(for: .milliseconds(16))
-                guard !Task.isCancelled, self.currentSource == source, self.currentAssetRequest == requestToken else { return }
+                do {
+                    try await Task.sleep(for: .milliseconds(25))
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled else { break }
                 guard let page = try? await client.assetsList(
                     AssetsListParams(libraryId: libraryId, albumId: albumId, cursor: nextCursor, limit: 1000)
                 ) else { break }
-                guard !Task.isCancelled, self.currentSource == source, self.currentAssetRequest == requestToken else { return }
+                guard !Task.isCancelled else { break }
                 if page.items.isEmpty { break }
-                self.recordPrimaryAbsPaths(from: page.items)
                 collected.append(contentsOf: page.items)
+                latestTotal = max(latestTotal, page.totalCount)
                 pages += 1
-                let hasMore = (page.nextCursor?.isEmpty == false) && pages < maxBackgroundPages
-                if pages % 2 == 0 || !hasMore {
-                    let filtered = self.applyGridFiltersAndScope(collected, allowedAlbumIds: nil, trimmedQuery: "")
-                    await self.commitProjectedAssets(
-                        filtered,
-                        trimmedQuery: "",
-                        isCurrent: isCurrent,
-                        bumpGridNonce: false,
-                        reportedTotalCount: max(reportedTotal, page.totalCount)
-                    )
-                }
                 cursor = page.nextCursor
             }
+
+            let finishedItems: [AssetSummary]? = (!Task.isCancelled && pages > 0) ? collected : nil
+            let finalTotal = latestTotal
+            let filteredToCommit: [AssetSummary]? = await MainActor.run {
+                guard let store = self else { return nil }
+                ProgressiveRPCRegistry.clear(id: hydrationId, for: store)
+                guard let finalItems = finishedItems,
+                      !Task.isCancelled,
+                      isCurrent() else {
+                    return nil
+                }
+                return store.applyGridFiltersAndScope(finalItems, allowedAlbumIds: nil, trimmedQuery: "")
+            }
+
+            guard let filteredToCommit, let store = self else { return }
+            await store.commitProjectedAssets(
+                filteredToCommit,
+                trimmedQuery: "",
+                isCurrent: isCurrent,
+                bumpGridNonce: false,
+                reportedTotalCount: finalTotal
+            )
         }
+        ProgressiveRPCRegistry.set(backgroundTask, id: hydrationId, for: self)
     }
 
     /// 无上限分页拉取资产列表（彻底解除 5,000 项显示上限，兼容 16k–100k+ 外置盘大图库）

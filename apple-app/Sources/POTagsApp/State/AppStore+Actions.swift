@@ -15,14 +15,6 @@ public extension AppStore {
         }
 
         // P0-1 & P0-3: always clear Lightbox, Immersive mode, Inspector & hidden filters on destination switch
-        let isPeopleDrillTransition: Bool = {
-            switch (selection, destination) {
-            case (.people, .person), (.person, .people), (.person, .person):
-                return true
-            default:
-                return false
-            }
-        }()
         lightboxAssetId = nil
         isImmersivePreview = false
         showInspector = false
@@ -31,6 +23,7 @@ public extension AppStore {
         searchHighlightState.clearMatches()
         applyDefaultSearchScope(for: destination)
         searchDebounceTask?.cancel()
+        cancelProgressiveRPCHydration()
         ThumbnailCache.shared.cancelAllPrefetches()
         selectionState.clear()
         vaultState.clearSensitiveReveals()
@@ -40,19 +33,10 @@ public extension AppStore {
             ? projectAssetsLocally(for: destination)
             : nil
 
-        if isPeopleDrillTransition {
-            // Single animation owner in PeopleView — never stack nested withAnimation!
-            selection = destination
-            if let instantList {
-                applyInstantAssets(instantList, paths: allFilePathMap)
-            }
-        } else {
-            withAnimation(POTagsTheme.springEmerge) {
-                selection = destination
-                if let instantList {
-                    applyInstantAssets(instantList, paths: allFilePathMap)
-                }
-            }
+        // Native Finder / Apple Photos sidebar switch is immediate (0ms, no implicit spring tearing down 400 grid cells).
+        selection = destination
+        if let instantList {
+            applyInstantAssets(instantList, paths: allFilePathMap)
         }
 
         if destination == .vault {
@@ -414,12 +398,21 @@ public extension AppStore {
     }
 
     func rebuildCachedGridBuckets(assets: [AssetSummary], gridItems: [AssetGridItem]) {
-        cachedMonthBuckets = PhotoMonthBucket.build(assets: assets, gridItems: gridItems)
+        AppStore.ensureMonthGroupingObserver(for: self)
+        if preferences.groupByMonth {
+            cachedMonthBuckets = PhotoMonthBucket.build(assets: assets, gridItems: gridItems)
+        } else if !cachedMonthBuckets.isEmpty {
+            cachedMonthBuckets = []
+        }
         if selection == .album("smart-duplicates") {
             cachedDuplicateBuckets = DuplicateGroupBucket.build(from: assets, gridItems: gridItems)
         } else if !cachedDuplicateBuckets.isEmpty {
             cachedDuplicateBuckets = []
         }
+    }
+
+    static func ensureMonthGroupingObserver(for store: AppStore) {
+        MonthGroupingObserverRegistry.ensureObserving(store)
     }
 
     func triggerSelectedAssetDetailRefresh() {
@@ -443,6 +436,36 @@ public extension AppStore {
                 guard !Task.isCancelled, self.selectionState.primarySelectedAssetId == targetId else { return }
                 self.selectionState.selectedAssetDetail = nil
                 self.selectionState.detailLoadingAssetId = nil
+            }
+        }
+    }
+}
+
+@MainActor
+private enum MonthGroupingObserverRegistry {
+    private final class WeakStoreBox {
+        weak var store: AppStore?
+        init(_ store: AppStore) { self.store = store }
+    }
+
+    private static var observedStores: [ObjectIdentifier: WeakStoreBox] = [:]
+
+    static func ensureObserving(_ store: AppStore) {
+        let key = ObjectIdentifier(store)
+        if observedStores[key]?.store === store { return }
+        observedStores = observedStores.filter { $0.value.store != nil }
+        observedStores[key] = WeakStoreBox(store)
+        register(store)
+    }
+
+    private static func register(_ store: AppStore) {
+        withObservationTracking {
+            _ = store.preferences.groupByMonth
+        } onChange: { [weak store] in
+            Task { @MainActor [weak store] in
+                guard let store else { return }
+                store.rebuildCachedGridBuckets(assets: store.assets, gridItems: store.gridItems)
+                register(store)
             }
         }
     }

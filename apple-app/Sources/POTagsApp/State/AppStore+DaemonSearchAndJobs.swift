@@ -13,12 +13,18 @@ public extension AppStore {
         let libraryID = activeLibraryId
         let mode = dataSourceMode
         jobTickerTask = Task(priority: .utility) { [weak self] in
-            var rpcTickCount = 0
+            var elapsedSinceMetadataRefresh = 0
+            var jobsChangedSinceMetadataRefresh = false
+            var previousJobProgress: [String: (status: JobStatus, processed: Int)] = Dictionary(
+                (self?.jobsState.status.jobs ?? []).map { ($0.jobId, ($0.status, $0.processedItems)) },
+                uniquingKeysWith: { _, latest in latest }
+            )
             var previousCompletedJobIds: Set<String> = Set(
                 (self?.jobsState.status.jobs ?? []).filter(\.isFinishedSuccessfully).map(\.jobId)
             )
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+                let pollIntervalSeconds = (mode == .unixSocketRPC && self?.selection != .backgroundTasks) ? 2 : 1
+                try? await Task.sleep(for: .seconds(pollIntervalSeconds))
                 guard let self, !Task.isCancelled else { break }
                 let active = self.jobsState.hasRunningOrQueuedJobs || self.daemonBridge.hasRunningOrQueuedDaemonJobs
                 if self.activeLibraryId != libraryID || self.dataSourceMode != mode
@@ -28,17 +34,33 @@ public extension AppStore {
                 }
                 if mode == .unixSocketRPC {
                     // The Rust scheduler advances independently. Never tick the local prototype here.
-                    rpcTickCount += 1
+                    elapsedSinceMetadataRefresh += pollIntervalSeconds
                     let quickScanWasActive = self.jobsState.status.jobs.contains {
                         $0.jobType == "quick_scan" && ($0.status == .running || $0.status == .queued)
                     }
                     await self.refreshJobs()
                     guard !Task.isCancelled, self.activeLibraryId == libraryID, self.dataSourceMode == mode else { break }
-                    let nowCompleted = Set(self.jobsState.status.jobs.filter(\.isFinishedSuccessfully).map(\.jobId))
+                    let currentJobs = self.jobsState.status.jobs
+                    let nowProgress: [String: (status: JobStatus, processed: Int)] = Dictionary(
+                        currentJobs.map { ($0.jobId, (status: $0.status, processed: $0.processedItems)) },
+                        uniquingKeysWith: { _, latest in latest }
+                    )
+                    if nowProgress.count != previousJobProgress.count || nowProgress.contains(where: { key, value in
+                        guard let prev = previousJobProgress[key] else { return true }
+                        return prev.status != value.status || prev.processed != value.processed
+                    }) {
+                        jobsChangedSinceMetadataRefresh = true
+                        previousJobProgress = nowProgress
+                    }
+                    let nowCompleted = Set(currentJobs.filter(\.isFinishedSuccessfully).map(\.jobId))
                     let anyNewlyCompleted = !nowCompleted.subtracting(previousCompletedJobIds).isEmpty
                     previousCompletedJobIds = nowCompleted
                     let stillActive = self.jobsState.hasRunningOrQueuedJobs || self.daemonBridge.hasRunningOrQueuedDaemonJobs
-                    if anyNewlyCompleted || !stillActive || rpcTickCount % 4 == 0 {
+                    let shouldRefreshMetadata = anyNewlyCompleted || !stillActive
+                        || (elapsedSinceMetadataRefresh >= 6 && jobsChangedSinceMetadataRefresh)
+                    if shouldRefreshMetadata {
+                        elapsedSinceMetadataRefresh = 0
+                        jobsChangedSinceMetadataRefresh = false
                         await self.refreshRPCRootsAndPeople()
                         if let albumsRes = try? await self.rpcBackend.albumsList(AlbumsListParams(libraryId: libraryID)) {
                             guard !Task.isCancelled, self.activeLibraryId == libraryID, self.dataSourceMode == mode else { break }

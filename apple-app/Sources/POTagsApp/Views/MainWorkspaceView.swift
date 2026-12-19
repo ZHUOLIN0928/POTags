@@ -20,11 +20,6 @@ public struct MainWorkspaceView: View {
         }
     }
 
-    private var quickLookAsset: AssetSummary? {
-        guard let id = heroState.quickLookAssetId else { return nil }
-        return store.assetIndexById[id].map { store.assets[$0] }
-    }
-
     public init(store: AppStore) {
         self.store = store
     }
@@ -91,20 +86,21 @@ public struct MainWorkspaceView: View {
                         ? 0
                         : (isSidebarHidden ? dynamicLeadingSafeInset : 0)
 
-                    ZStack(alignment: .trailing) {
-                        LightboxDetailView(
-                            store: store,
-                            asset: activeLightboxAsset,
-                            leadingSafeInset: topBarSafeInset,
-                            fixedSlideWidth: max(640, windowWidth - effectiveLeading),
-                            isImmersiveOverlay: store.isImmersivePreview,
-                            isSystemFullScreen: store.isSystemFullScreen,
-                            onRequestClose: { heroState.closeLightboxWithHero(store: store, reduceMotion: reduceMotion) }
-                        )
+                    HeroLightboxOpacityWrapper(heroState: heroState) {
+                        ZStack(alignment: .trailing) {
+                            LightboxDetailView(
+                                store: store,
+                                asset: activeLightboxAsset,
+                                leadingSafeInset: topBarSafeInset,
+                                fixedSlideWidth: max(640, windowWidth - effectiveLeading),
+                                isImmersiveOverlay: store.isImmersivePreview,
+                                isSystemFullScreen: store.isSystemFullScreen,
+                                onRequestClose: { heroState.closeLightboxWithHero(store: store, reduceMotion: reduceMotion) }
+                            )
+                        }
+                        .ignoresSafeArea()
+                        .padding(.leading, effectiveLeading)
                     }
-                    .ignoresSafeArea()
-                    .padding(.leading, effectiveLeading)
-                    .opacity(heroState.phase == .expanding ? 0 : 1)
                     .transition(.opacity)
                 }
             }
@@ -121,23 +117,11 @@ public struct MainWorkspaceView: View {
             HeroTransitionOverlayView(heroState: heroState)
                 .zIndex(55)
 
-            ZStack {
-                if store.launchPhase == .workspace, !store.isLightboxOpen, let qlAsset = quickLookAsset {
-                    QuickLookCardOverlay(
-                        store: store,
-                        asset: qlAsset,
-                        onDismiss: {
-                            withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) {
-                                heroState.closeQuickLook()
-                            }
-                        },
-                        onOpenDetail: { assetId in
-                            heroState.openLightboxWithHero(assetId: assetId, store: store, reduceMotion: reduceMotion)
-                        }
-                    )
-                    .transition(reduceMotion ? .opacity : .scale(scale: 0.94).combined(with: .opacity))
-                }
-            }
+            QuickLookOverlayHost(
+                store: store,
+                heroState: heroState,
+                isGalleryActive: isGalleryDestination
+            )
             .zIndex(65)
 
             // 全场景悬浮液态玻璃检视器（网格态与大图态统一可用，⌘I 随时呼出）
@@ -191,34 +175,10 @@ public struct MainWorkspaceView: View {
             if rect.width > 300 && abs(windowWidth - rect.width) > 2 { windowWidth = rect.width }
         }
         .background(
-            ZStack {
-                WindowToolbarVisibilityController(
-                    isHidden: store.launchPhase == .workspace && (store.isImmersivePreview || store.isSystemFullScreen),
-                    onFullScreenChange: { store.handleWindowFullScreenChange(isFullScreen: $0) }
-                )
-                SpacebarQuickLookMonitor(
-                    isActive: store.launchPhase == .workspace && !store.isLightboxOpen && isGalleryDestination,
-                    activeQuickLookAssetId: quickLookAsset?.assetId,
-                    targetAssetIdProvider: {
-                        store.selectionState.primarySelectedAssetId ?? heroState.hoveredAssetId
-                    },
-                    onOpen: { assetId in
-                        store.selectionState.focusSingle(assetId)
-                        withAnimation(POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion)) {
-                            heroState.openQuickLook(assetId: assetId, store: store)
-                        }
-                    },
-                    onClose: {
-                        withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) {
-                            heroState.closeQuickLook()
-                        }
-                    },
-                    onStepSelection: { delta in
-                        store.moveSelection(delta: delta)
-                        if let nextId = store.selectionState.primarySelectedAssetId { heroState.openQuickLook(assetId: nextId, store: store) }
-                    }
-                )
-            }
+            WindowToolbarVisibilityController(
+                isHidden: store.launchPhase == .workspace && (store.isImmersivePreview || store.isSystemFullScreen),
+                onFullScreenChange: { store.handleWindowFullScreenChange(isFullScreen: $0) }
+            )
             .allowsHitTesting(false)
         )
         .onChange(of: store.isLightboxOpen) { _, open in if open { heroState.closeQuickLook() } }
@@ -291,6 +251,16 @@ public struct MainWorkspaceView: View {
         .navigationSplitViewStyle(.balanced)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .allowsHitTesting(!store.isImmersivePreview)
+    }
+}
+
+private struct HeroLightboxOpacityWrapper<Content: View>: View {
+    let heroState: HeroTransitionState
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .opacity(heroState.phase == .expanding ? 0 : 1)
     }
 }
 

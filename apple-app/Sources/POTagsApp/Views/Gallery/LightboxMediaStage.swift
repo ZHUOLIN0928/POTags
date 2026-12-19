@@ -38,6 +38,8 @@ struct LightboxMediaStage: View {
     @ViewState private var dragDelta: CGSize = .zero
     @ViewState private var stageSize: CGSize = CGSize(width: 1000, height: 700)
     @ViewState private var isLiveTextLocked: Bool = false
+    @ViewState private var lastReportedZoom: CGFloat = 1.0
+    @ViewState private var lastReportedPinching: Bool = false
 
     private var effectiveZoom: CGFloat {
         let raw = baseZoomScale * pinchFactor
@@ -86,8 +88,8 @@ struct LightboxMediaStage: View {
                             .blur(radius: isSensitiveProtected ? 34 : 0)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .transition(.opacity)
-                    } else if let analysis = liveTextAnalysis, !isPlayingLivePhoto {
-                        // 原生 VisionKit 实况文本承载层：100% 原生跨行拖选/翻译/拷贝，由外层右下角液态玻璃按钮控制高亮
+                    } else if let analysis = liveTextAnalysis, !isPlayingLivePhoto, !isPinching, !isZoomedIn {
+                        // 原生 VisionKit 实况文本承载层：100% 原生跨行拖选/翻译/拷贝，缩放时让位于纯 GPU Image
                         NativeVisionKitLiveTextView(
                             cgImage: img,
                             analysis: analysis,
@@ -97,8 +99,6 @@ struct LightboxMediaStage: View {
                             }
                         )
                         .blur(radius: isSensitiveProtected ? 34 : 0)
-                        .scaleEffect(effectiveZoom)
-                        .offset(effectiveOffset)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         Image(decorative: img, scale: 1.0)
@@ -174,7 +174,7 @@ struct LightboxMediaStage: View {
                 .clipped()
                 .contentShape(Rectangle())
                 .gesture(isLiveTextLocked ? nil : magnifyGesture)
-                .simultaneousGesture((isZoomedIn && liveTextAnalysis == nil && !isLiveTextLocked) ? panGesture : nil)
+                .simultaneousGesture((isZoomedIn && !isLiveTextLocked) ? panGesture : nil)
                 .onTapGesture(count: 2) {
                     if !isLiveTextLocked { toggleDoubleClickZoom() }
                 }
@@ -210,12 +210,19 @@ struct LightboxMediaStage: View {
         }
     }
 
+    private func reportZoomState(_ zoom: CGFloat, pinching: Bool, force: Bool = false) {
+        guard force || pinching != lastReportedPinching || abs(zoom - lastReportedZoom) >= 0.06 else { return }
+        lastReportedZoom = zoom
+        lastReportedPinching = pinching
+        onZoomStateChange(zoom, pinching)
+    }
+
     private var magnifyGesture: some Gesture {
         MagnifyGesture()
             .onChanged { value in
                 isPinching = true
                 pinchFactor = value.magnification
-                onZoomStateChange(effectiveZoom, true)
+                reportZoomState(effectiveZoom, pinching: true)
             }
             .onEnded { value in
                 let finalZoom = max(1.0, min(8.0, baseZoomScale * value.magnification))
@@ -231,7 +238,7 @@ struct LightboxMediaStage: View {
                     pinchFactor = 1.0
                     dragDelta = .zero
                 }
-                onZoomStateChange(finalZoom < 1.12 ? 1.0 : finalZoom, false)
+                reportZoomState(finalZoom < 1.12 ? 1.0 : finalZoom, pinching: false, force: true)
             }
     }
 
@@ -298,7 +305,7 @@ struct LightboxMediaStage: View {
         } else {
             applyUpdate()
         }
-        onZoomStateChange(target, false)
+        reportZoomState(target, pinching: false, force: true)
     }
 
     private func resetZoom() {
@@ -314,7 +321,7 @@ struct LightboxMediaStage: View {
             dragDelta = .zero
             baseOffset = .zero
         }
-        onZoomStateChange(target, false)
+        reportZoomState(target, pinching: false, force: true)
     }
 }
 
