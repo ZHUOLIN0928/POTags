@@ -16,7 +16,7 @@ public extension AppStore {
         guard !Task.isCancelled else { return }
 
         await checkForUpdatesNow(userInitiated: false)
-        if preferences.enableAnonymousTelemetry {
+        if preferences.effectiveTelemetryConsent.isAnyEnabled {
             await sendTelemetryHeartbeatNow(force: false)
         }
     }
@@ -28,7 +28,7 @@ public extension AppStore {
         }
 
         do {
-            let manifest = try await AppUpdateService.fetchManifest()
+            let manifest = try await AppUpdateService.fetchManifest(channel: preferences.updateChannel)
             cloudState.lastCheckedAt = Date()
 
             let dismissed = Set(preferences.dismissedAnnouncementIds)
@@ -54,7 +54,8 @@ public extension AppStore {
                AppUpdateService.isUpdateAvailable(
                    release,
                    currentVersion: CloudServiceConfig.currentAppVersion,
-                   skippedVersion: skipped
+                   skippedVersion: skipped,
+                   channel: preferences.updateChannel
                ) {
                 cloudState.availableUpdate = release
                 cloudState.updatePhase = .available
@@ -146,15 +147,49 @@ public extension AppStore {
         cloudState.activeAnnouncements.removeAll { $0.id == id }
     }
 
+    func setUpdateChannel(_ channel: UpdateChannel) {
+        guard preferences.updateChannel != channel else { return }
+        preferences.updateChannel = channel
+        refreshTelemetryPreviewJSON()
+
+        if channel == .stable,
+           let release = cloudState.availableUpdate,
+           !AppUpdateService.isUpdateAvailable(
+               release,
+               currentVersion: CloudServiceConfig.currentAppVersion,
+               skippedVersion: "",
+               channel: .stable
+           ) {
+            cloudState.availableUpdate = nil
+            cloudState.verifiedArchiveURL = nil
+            cloudState.updatePhase = .idle
+        }
+
+        if channel == .beta {
+            showToast("已加入测试版频道，正在检查可用测试版")
+            Task { await checkForUpdatesNow(userInitiated: false) }
+        } else {
+            showToast("已切回正式版频道，恢复自定义诊断选项")
+        }
+    }
+
+    func recordFeatureUsage(_ key: TelemetryFeatureKey) {
+        guard preferences.effectiveTelemetryConsent.featureUsage else { return }
+        TelemetryService.recordFeatureUse(key)
+    }
+
     func refreshTelemetryPreviewJSON() {
         let payload = TelemetryService.buildPayload(
             jobsStatus: jobsState.status,
             totalOnlineAssets: max(totalLibraryAssetCount, cachedAllAssets.count),
             eventType: "heartbeat",
             errorCodes: [:],
-            coremlCircuitTrips: 0
+            coremlCircuitTrips: 0,
+            channel: preferences.updateChannel,
+            consent: preferences.effectiveTelemetryConsent
         )
         cloudState.anonymousInstallId = payload.installId
+        cloudState.telemetryPreviewPayload = payload
         cloudState.telemetryPreviewJSON = payload.prettyJSONString()
     }
 
@@ -167,8 +202,11 @@ public extension AppStore {
     }
 
     func sendTelemetryHeartbeatNow(force: Bool = false) async {
+        let effective = preferences.effectiveTelemetryConsent
         let result = await TelemetryService.sendIfDue(
-            enabled: preferences.enableAnonymousTelemetry,
+            enabled: effective.isAnyEnabled,
+            channel: preferences.updateChannel,
+            consent: effective,
             jobsStatus: jobsState.status,
             totalOnlineAssets: max(totalLibraryAssetCount, cachedAllAssets.count),
             eventType: "heartbeat",
@@ -182,10 +220,16 @@ public extension AppStore {
     }
 
     func acknowledgeTelemetryNotice(keepEnabled: Bool) {
-        preferences.enableAnonymousTelemetry = keepEnabled
-        preferences.didAcknowledgeTelemetryNotice = true
         if !keepEnabled {
-            showToast("已关闭匿名诊断与遥测")
+            if preferences.updateChannel == .beta {
+                preferences.telemetryFeatureUsage = false
+                showToast("已关闭功能使用统计（测试版保留必需诊断）")
+            } else {
+                preferences.enableAnonymousTelemetry = false
+                showToast("已关闭全部匿名诊断与统计")
+            }
         }
+        preferences.didAcknowledgeTelemetryNotice = true
+        refreshTelemetryPreviewJSON()
     }
 }

@@ -16,6 +16,7 @@ extension AppStore {
     ) async throws {
         deepSearchTask?.cancel()
         deepSearchTask = nil
+        recordFeatureUsage(.semanticSearch)
         searchHighlightState.isDeepSearching = false
         searchHighlightState.matchMetaByAssetId.removeAll()
         daemonBridge.matchedVideoSegmentsByAssetId.removeAll()

@@ -29,11 +29,12 @@ public enum AppUpdateError: LocalizedError, Sendable {
 public enum AppUpdateService {
     public static func fetchManifest(
         endpointURL: String = CloudServiceConfig.defaultEndpointURL,
+        channel: UpdateChannel = .stable,
         session: URLSession = .shared
     ) async throws -> CloudManifestResponse {
         let trimmedBase = endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let base = trimmedBase.hasSuffix("/") ? String(trimmedBase.dropLast()) : trimmedBase
-        if let manifestURL = URL(string: "\(base)/v1/manifest.json") {
+        if let manifestURL = URL(string: "\(base)/v1/manifest.json?channel=\(channel.rawValue)") {
             do {
                 var request = URLRequest(url: manifestURL)
                 request.timeoutInterval = 12
@@ -145,12 +146,17 @@ public enum AppUpdateService {
         _ release: ReleaseUpdateInfo,
         currentVersion: String = CloudServiceConfig.currentAppVersion,
         skippedVersion: String = "",
+        channel: UpdateChannel = .stable,
         osVersion: String = currentOSVersionString()
     ) -> Bool {
         guard let releaseVer = SemVer(string: release.version),
               let currentVer = SemVer(string: currentVersion),
               releaseVer > currentVer else {
             return false
+        }
+        if channel == .stable {
+            let isBetaRelease = !releaseVer.prerelease.isEmpty || release.channel?.lowercased() == UpdateChannel.beta.rawValue
+            if isBetaRelease { return false }
         }
         if !skippedVersion.isEmpty,
            let skippedVer = SemVer(string: skippedVersion),

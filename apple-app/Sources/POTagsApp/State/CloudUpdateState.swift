@@ -32,6 +32,7 @@ public final class CloudUpdateState {
     public var updatePhase: UpdatePhase = .idle
     public var showUpdateSheet: Bool = false
     public var showTelemetryPreviewSheet: Bool = false
+    public var telemetryPreviewPayload: TelemetryReportPayload?
     public var telemetryPreviewJSON: String = ""
     public var lastCheckedAt: Date?
     public var lastTelemetrySentAt: Date?

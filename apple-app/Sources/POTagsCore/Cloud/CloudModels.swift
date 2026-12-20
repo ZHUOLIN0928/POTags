@@ -110,6 +110,66 @@ public struct SemVer: Comparable, Hashable, Sendable, CustomStringConvertible {
     }
 }
 
+public enum UpdateChannel: String, Codable, CaseIterable, Sendable, Hashable, Identifiable {
+    case stable
+    case beta
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .stable: return "正式版"
+        case .beta: return "测试版"
+        }
+    }
+}
+
+public struct TelemetryConsentOptions: Codable, Sendable, Equatable {
+    public var crashAndErrors: Bool
+    public var performanceAndAI: Bool
+    public var featureUsage: Bool
+
+    public init(
+        crashAndErrors: Bool = true,
+        performanceAndAI: Bool = true,
+        featureUsage: Bool = true
+    ) {
+        self.crashAndErrors = crashAndErrors
+        self.performanceAndAI = performanceAndAI
+        self.featureUsage = featureUsage
+    }
+
+    public static let allEnabled = TelemetryConsentOptions(
+        crashAndErrors: true,
+        performanceAndAI: true,
+        featureUsage: true
+    )
+
+    public static let allDisabled = TelemetryConsentOptions(
+        crashAndErrors: false,
+        performanceAndAI: false,
+        featureUsage: false
+    )
+
+    /// 测试版频道强制保留崩溃与性能诊断以定位问题，功能使用统计仍由用户自由控制。
+    public func effective(for channel: UpdateChannel) -> TelemetryConsentOptions {
+        switch channel {
+        case .stable:
+            return self
+        case .beta:
+            return TelemetryConsentOptions(
+                crashAndErrors: true,
+                performanceAndAI: true,
+                featureUsage: featureUsage
+            )
+        }
+    }
+
+    public var isAnyEnabled: Bool {
+        crashAndErrors || performanceAndAI || featureUsage
+    }
+}
+
 public struct TelemetryPipelineCounts: Codable, Sendable, Equatable {
     public var ocrDone: Int
     public var ocrFailed: Int
@@ -158,6 +218,7 @@ public struct TelemetryPipelineCounts: Codable, Sendable, Equatable {
 public struct TelemetryReportPayload: Codable, Sendable, Equatable {
     public let installId: String
     public let appVersion: String
+    public let channel: String
     public let osVersion: String
     public let arch: String
     public let chipTier: String
@@ -168,10 +229,12 @@ public struct TelemetryReportPayload: Codable, Sendable, Equatable {
     public let pipelines: TelemetryPipelineCounts
     public let coremlCircuitTrips: Int
     public let errorCodes: [String: Int]
+    public let featureCounts: [String: Int]
 
     enum CodingKeys: String, CodingKey {
         case installId = "install_id"
         case appVersion = "app_version"
+        case channel
         case osVersion = "os_version"
         case arch
         case chipTier = "chip_tier"
@@ -182,11 +245,13 @@ public struct TelemetryReportPayload: Codable, Sendable, Equatable {
         case pipelines
         case coremlCircuitTrips = "coreml_circuit_trips"
         case errorCodes = "error_codes"
+        case featureCounts = "feature_counts"
     }
 
     public init(
         installId: String,
         appVersion: String,
+        channel: String = UpdateChannel.stable.rawValue,
         osVersion: String,
         arch: String,
         chipTier: String,
@@ -196,10 +261,12 @@ public struct TelemetryReportPayload: Codable, Sendable, Equatable {
         totalAssets: Int,
         pipelines: TelemetryPipelineCounts,
         coremlCircuitTrips: Int = 0,
-        errorCodes: [String: Int] = [:]
+        errorCodes: [String: Int] = [:],
+        featureCounts: [String: Int] = [:]
     ) {
         self.installId = installId
         self.appVersion = appVersion
+        self.channel = channel
         self.osVersion = osVersion
         self.arch = arch
         self.chipTier = chipTier
@@ -210,6 +277,7 @@ public struct TelemetryReportPayload: Codable, Sendable, Equatable {
         self.pipelines = pipelines
         self.coremlCircuitTrips = coremlCircuitTrips
         self.errorCodes = errorCodes
+        self.featureCounts = featureCounts
     }
 
     public static func libraryBucket(for count: Int) -> String {
@@ -235,6 +303,7 @@ public struct TelemetryReportPayload: Codable, Sendable, Equatable {
 
 public struct ReleaseUpdateInfo: Codable, Sendable, Equatable {
     public let version: String
+    public let channel: String?
     public let build: Int?
     public let tag: String?
     public let publishedAt: String?
@@ -247,6 +316,7 @@ public struct ReleaseUpdateInfo: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case version
+        case channel
         case build
         case tag
         case publishedAt = "published_at"
@@ -260,6 +330,7 @@ public struct ReleaseUpdateInfo: Codable, Sendable, Equatable {
 
     public init(
         version: String,
+        channel: String? = nil,
         build: Int? = nil,
         tag: String? = nil,
         publishedAt: String? = nil,
@@ -271,6 +342,7 @@ public struct ReleaseUpdateInfo: Codable, Sendable, Equatable {
         minMacos: String? = nil
     ) {
         self.version = version
+        self.channel = channel
         self.build = build
         self.tag = tag
         self.publishedAt = publishedAt

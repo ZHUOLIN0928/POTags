@@ -14,6 +14,7 @@ import {
 	normalizeTimestamp,
 	readBoundedJson,
 	type AnnouncementRow,
+	type ReleaseChannel,
 	type ReleaseRow,
 } from "./types.ts";
 
@@ -25,6 +26,17 @@ const VERSION_RE = /^[0-9A-Za-z._+-]{1,32}$/;
 const TAG_RE = /^[0-9A-Za-z._+-]{1,40}$/;
 const SHA256_RE = /^[0-9a-fA-F]{64}$/;
 const BASE64_RE = /^[A-Za-z0-9+/=_-]{16,512}$/;
+
+const FEATURE_LABELS: Record<string, string> = {
+	quicklook_open: "空格快速预览",
+	hero_lightbox: "大图沉浸浏览",
+	semantic_search: "智能搜索",
+	map_view: "足迹地图",
+	video_jump: "视频时间轴跳转",
+	people_view: "人物相册",
+	export_run: "导出/归档",
+	vault_open: "私密保险箱",
+};
 
 interface WindowCountsRow {
 	unique_24h: number;
@@ -59,6 +71,10 @@ interface ErrorCodesRow {
 	error_codes_json: string;
 }
 
+interface FeatureCountsRow {
+	feature_counts_json: string;
+}
+
 interface RecentReportRow {
 	id: number;
 	received_at: string;
@@ -70,6 +86,7 @@ interface RecentReportRow {
 	ram_gb: number;
 	library_bucket: string;
 	event_type: string;
+	channel: string;
 	total_assets: number;
 	ocr_done: number;
 	ocr_failed: number;
@@ -93,7 +110,7 @@ function errorRatePct(done: number, failed: number): number {
 	return Math.round((failed / total) * 10000) / 100;
 }
 
-function parseErrorCodesMap(jsonText: string): Record<string, number> {
+function parseCounterMap(jsonText: string): Record<string, number> {
 	try {
 		const parsed: unknown = JSON.parse(jsonText);
 		if (!isRecord(parsed)) {
@@ -213,7 +230,9 @@ async function handleGetStats(db: D1Database): Promise<Response> {
 		pipelineTotals,
 		versionDist,
 		chipDist,
+		channelDist,
 		errorRows,
+		featureRows,
 		recentRows,
 	] = await Promise.all([
 		db
@@ -284,6 +303,19 @@ async function handleGetStats(db: D1Database): Promise<Response> {
 			.all<DistributionRow>(),
 		db
 			.prepare(
+				`WITH latest AS (
+					SELECT channel,
+						ROW_NUMBER() OVER (PARTITION BY install_id ORDER BY datetime(received_at) DESC, id DESC) AS rn
+					FROM telemetry_reports
+				)
+				SELECT channel AS label, COUNT(*) AS count
+				FROM latest
+				WHERE rn = 1
+				GROUP BY channel`,
+			)
+			.all<DistributionRow>(),
+		db
+			.prepare(
 				`SELECT error_codes_json
 				 FROM telemetry_reports
 				 WHERE datetime(received_at) >= datetime('now', '-30 day')
@@ -294,8 +326,18 @@ async function handleGetStats(db: D1Database): Promise<Response> {
 			.all<ErrorCodesRow>(),
 		db
 			.prepare(
+				`SELECT feature_counts_json
+				 FROM telemetry_reports
+				 WHERE datetime(received_at) >= datetime('now', '-30 day')
+					AND feature_counts_json != '{}'
+				 ORDER BY datetime(received_at) DESC, id DESC
+				 LIMIT 2000`,
+			)
+			.all<FeatureCountsRow>(),
+		db
+			.prepare(
 				`SELECT id, received_at, install_id, app_version, os_version, arch,
-					chip_tier, ram_gb, library_bucket, event_type, total_assets,
+					chip_tier, ram_gb, library_bucket, event_type, channel, total_assets,
 					ocr_done, ocr_failed, siglip_done, siglip_failed,
 					face_done, face_failed, video_done, video_failed,
 					thumb_done, thumb_failed, coreml_circuit_trips, error_codes_json
@@ -322,9 +364,18 @@ async function handleGetStats(db: D1Database): Promise<Response> {
 		coreml_circuit_trips: 0,
 	};
 
+	const channelBreakdown = { stable: 0, beta: 0 };
+	for (const row of channelDist.results ?? []) {
+		if (row.label === "beta") {
+			channelBreakdown.beta += row.count;
+		} else {
+			channelBreakdown.stable += row.count;
+		}
+	}
+
 	const errorTotals = new Map<string, number>();
 	for (const row of errorRows.results ?? []) {
-		const map = parseErrorCodesMap(row.error_codes_json);
+		const map = parseCounterMap(row.error_codes_json);
 		for (const [code, count] of Object.entries(map)) {
 			if (count > 0) {
 				errorTotals.set(code, (errorTotals.get(code) ?? 0) + count);
@@ -334,6 +385,24 @@ async function handleGetStats(db: D1Database): Promise<Response> {
 	const topErrors = Array.from(errorTotals.entries())
 		.map(([code, count]) => ({ code, count }))
 		.sort((a, b) => b.count - a.count || a.code.localeCompare(b.code))
+		.slice(0, 20);
+
+	const featureTotals = new Map<string, number>();
+	for (const row of featureRows.results ?? []) {
+		const map = parseCounterMap(row.feature_counts_json);
+		for (const [key, count] of Object.entries(map)) {
+			if (count > 0) {
+				featureTotals.set(key, (featureTotals.get(key) ?? 0) + count);
+			}
+		}
+	}
+	const featureCounts = Array.from(featureTotals.entries())
+		.map(([key, count]) => ({
+			key,
+			label: FEATURE_LABELS[key] ?? key,
+			count,
+		}))
+		.sort((a, b) => b.count - a.count || a.key.localeCompare(b.key))
 		.slice(0, 20);
 
 	const recentReports = (recentRows.results ?? []).map((row) => ({
@@ -347,6 +416,7 @@ async function handleGetStats(db: D1Database): Promise<Response> {
 		ram_gb: row.ram_gb,
 		library_bucket: row.library_bucket,
 		event_type: row.event_type,
+		channel: row.channel === "beta" ? "beta" : "stable",
 		total_assets: row.total_assets,
 		ocr_done: row.ocr_done,
 		ocr_failed: row.ocr_failed,
@@ -359,7 +429,7 @@ async function handleGetStats(db: D1Database): Promise<Response> {
 		thumb_done: row.thumb_done,
 		thumb_failed: row.thumb_failed,
 		coreml_circuit_trips: row.coreml_circuit_trips,
-		error_codes: parseErrorCodesMap(row.error_codes_json),
+		error_codes: parseCounterMap(row.error_codes_json),
 	}));
 
 	return jsonResponse(
@@ -414,6 +484,8 @@ async function handleGetStats(db: D1Database): Promise<Response> {
 			],
 			versions: versionDist.results ?? [],
 			chips: chipDist.results ?? [],
+			channel_breakdown: channelBreakdown,
+			feature_counts: featureCounts,
 			top_errors: topErrors,
 			recent_reports: recentReports,
 		},
@@ -734,7 +806,7 @@ async function handleListReleases(db: D1Database): Promise<Response> {
 	const result = await db
 		.prepare(
 			`SELECT version, build, tag, published_at, notes,
-				download_url, sha256, byte_size, ed25519_sig, min_macos, active
+				download_url, sha256, byte_size, ed25519_sig, min_macos, active, channel
 			 FROM releases
 			 ORDER BY datetime(published_at) DESC, published_at DESC
 			 LIMIT 50`,
@@ -838,12 +910,25 @@ async function handleUpsertRelease(
 		return errorResponse("Invalid active flag", 400);
 	}
 
+	let channel: ReleaseChannel = "stable";
+	if (raw.channel !== undefined && raw.channel !== null) {
+		if (typeof raw.channel !== "string") {
+			return errorResponse("Invalid channel", 400);
+		}
+		const trimmedChannel = raw.channel.trim();
+		if (trimmedChannel === "stable" || trimmedChannel === "beta") {
+			channel = trimmedChannel;
+		} else {
+			return errorResponse("Invalid channel", 400);
+		}
+	}
+
 	await db
 		.prepare(
 			`INSERT INTO releases (
 				version, build, tag, published_at, notes,
-				download_url, sha256, byte_size, ed25519_sig, min_macos, active
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				download_url, sha256, byte_size, ed25519_sig, min_macos, active, channel
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(version) DO UPDATE SET
 				build = excluded.build,
 				tag = excluded.tag,
@@ -854,7 +939,8 @@ async function handleUpsertRelease(
 				byte_size = excluded.byte_size,
 				ed25519_sig = excluded.ed25519_sig,
 				min_macos = excluded.min_macos,
-				active = excluded.active`,
+				active = excluded.active,
+				channel = excluded.channel`,
 		)
 		.bind(
 			version,
@@ -868,6 +954,7 @@ async function handleUpsertRelease(
 			ed25519Sig,
 			minMacos,
 			active,
+			channel,
 		)
 		.run();
 
@@ -883,6 +970,7 @@ async function handleUpsertRelease(
 		ed25519_sig: ed25519Sig,
 		min_macos: minMacos,
 		active,
+		channel,
 	};
 
 	return jsonResponse({ release }, 201, { "Cache-Control": "no-store" });

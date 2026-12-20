@@ -102,6 +102,7 @@ public final class HeroTransitionState {
             return
         }
         quickLookAssetId = assetId
+        store.recordFeatureUsage(.quickLookOpen)
     }
 
     public func closeQuickLook() {

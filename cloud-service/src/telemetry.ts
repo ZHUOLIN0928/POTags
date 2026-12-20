@@ -4,14 +4,15 @@ import {
 	isRecord,
 	jsonResponse,
 	readBoundedJson,
+	type ReleaseChannel,
 	type TelemetryPipelines,
 	type ValidatedTelemetry,
 } from "./types.ts";
 
 const MAX_TELEMETRY_BYTES = 8 * 1024;
 const MAX_COUNT = 50_000_000;
-const MAX_ERROR_COUNT = 10_000_000;
-const MAX_ERROR_KEYS = 32;
+const MAX_MAP_COUNT = 10_000_000;
+const MAX_MAP_KEYS = 32;
 
 const INSTALL_ID_RE = /^[a-zA-Z0-9-]{8,64}$/;
 const VERSION_RE = /^[0-9A-Za-z._+-]{1,32}$/;
@@ -20,7 +21,7 @@ const ARCH_RE = /^[a-zA-Z0-9_-]{1,24}$/;
 const CHIP_TIER_RE = /^[a-zA-Z0-9 ._+()-]{1,48}$/;
 const LIBRARY_BUCKET_RE = /^[a-zA-Z0-9<>_+ -]{1,24}$/;
 const EVENT_TYPE_RE = /^[a-z0-9_-]{1,32}$/;
-const ERROR_CODE_KEY_RE = /^[a-z0-9_]{1,48}$/;
+const COUNTER_KEY_RE = /^[a-z0-9_]{1,48}$/;
 
 function containsForbiddenPiiChar(value: string): boolean {
 	return value.includes("/") || value.includes("\\") || value.includes("@");
@@ -116,25 +117,42 @@ function validatePipelines(
 	return { ok: true, value: parsed };
 }
 
-function validateErrorCodes(
+function validateChannel(
 	raw: unknown,
+): { ok: true; value: ReleaseChannel } | { ok: false; error: string } {
+	if (raw === undefined || raw === null) {
+		return { ok: true, value: "stable" };
+	}
+	if (typeof raw !== "string") {
+		return { ok: false, error: "Invalid channel" };
+	}
+	const trimmed = raw.trim();
+	if (trimmed === "stable" || trimmed === "beta") {
+		return { ok: true, value: trimmed };
+	}
+	return { ok: false, error: "Invalid channel" };
+}
+
+function validateCounterMap(
+	raw: unknown,
+	fieldName: string,
 ): { ok: true; value: Record<string, number> } | { ok: false; error: string } {
 	if (raw === undefined || raw === null) {
 		return { ok: true, value: {} };
 	}
 	if (!isRecord(raw)) {
-		return { ok: false, error: "Invalid error_codes" };
+		return { ok: false, error: `Invalid ${fieldName}` };
 	}
 	const entries = Object.entries(raw);
-	if (entries.length > MAX_ERROR_KEYS) {
-		return { ok: false, error: `error_codes exceeds ${MAX_ERROR_KEYS} keys` };
+	if (entries.length > MAX_MAP_KEYS) {
+		return { ok: false, error: `${fieldName} exceeds ${MAX_MAP_KEYS} keys` };
 	}
 	const result: Record<string, number> = {};
 	for (const [key, value] of entries) {
-		if (containsForbiddenPiiChar(key) || !ERROR_CODE_KEY_RE.test(key)) {
-			return { ok: false, error: "Invalid error_codes key" };
+		if (containsForbiddenPiiChar(key) || !COUNTER_KEY_RE.test(key)) {
+			return { ok: false, error: `Invalid ${fieldName} key` };
 		}
-		const countRes = readSafeInt(value, 0, MAX_ERROR_COUNT, `error_codes.${key}`);
+		const countRes = readSafeInt(value, 0, MAX_MAP_COUNT, `${fieldName}.${key}`);
 		if (!countRes.ok) {
 			return countRes;
 		}
@@ -178,6 +196,9 @@ function validateTelemetryPayload(
 	const eventType = readSafeString(body.event_type, EVENT_TYPE_RE, "event_type");
 	if (!eventType.ok) return eventType;
 
+	const channel = validateChannel(body.channel);
+	if (!channel.ok) return channel;
+
 	const totalAssets = readSafeInt(body.total_assets, 0, MAX_COUNT, "total_assets");
 	if (!totalAssets.ok) return totalAssets;
 
@@ -192,8 +213,11 @@ function validateTelemetryPayload(
 	);
 	if (!coremlTrips.ok) return coremlTrips;
 
-	const errorCodes = validateErrorCodes(body.error_codes);
+	const errorCodes = validateCounterMap(body.error_codes, "error_codes");
 	if (!errorCodes.ok) return errorCodes;
+
+	const featureCounts = validateCounterMap(body.feature_counts, "feature_counts");
+	if (!featureCounts.ok) return featureCounts;
 
 	return {
 		ok: true,
@@ -206,10 +230,12 @@ function validateTelemetryPayload(
 			ram_gb: ramGb.value,
 			library_bucket: libraryBucket.value,
 			event_type: eventType.value,
+			channel: channel.value,
 			total_assets: totalAssets.value,
 			pipelines: pipelines.value,
 			coreml_circuit_trips: coremlTrips.value,
 			error_codes: errorCodes.value,
+			feature_counts: featureCounts.value,
 		},
 	};
 }
@@ -236,6 +262,7 @@ export async function handlePostTelemetry(
 	const data = validated.value;
 	const receivedAt = new Date().toISOString();
 	const errorCodesJson = JSON.stringify(data.error_codes);
+	const featureCountsJson = JSON.stringify(data.feature_counts);
 
 	await db
 		.prepare(
@@ -249,6 +276,7 @@ export async function handlePostTelemetry(
 				ram_gb,
 				library_bucket,
 				event_type,
+				channel,
 				total_assets,
 				ocr_done,
 				ocr_failed,
@@ -261,8 +289,9 @@ export async function handlePostTelemetry(
 				thumb_done,
 				thumb_failed,
 				coreml_circuit_trips,
-				error_codes_json
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				error_codes_json,
+				feature_counts_json
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		)
 		.bind(
 			receivedAt,
@@ -274,6 +303,7 @@ export async function handlePostTelemetry(
 			data.ram_gb,
 			data.library_bucket,
 			data.event_type,
+			data.channel,
 			data.total_assets,
 			data.pipelines.ocr_done,
 			data.pipelines.ocr_failed,
@@ -287,6 +317,7 @@ export async function handlePostTelemetry(
 			data.pipelines.thumb_failed,
 			data.coreml_circuit_trips,
 			errorCodesJson,
+			featureCountsJson,
 		)
 		.run();
 

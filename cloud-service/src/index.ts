@@ -29,7 +29,7 @@ export default {
 			}
 
 			if (path === "/v1/manifest.json" && method === "GET") {
-				return await handleGetManifest(env);
+				return await handleGetManifest(env, url);
 			}
 
 			if (path.startsWith("/v1/admin/")) {

@@ -284,8 +284,36 @@ public final class AppPreferences {
             }
         }
     }
+    public var updateChannel: UpdateChannel {
+        didSet { defaults.set(updateChannel.rawValue, forKey: Key.updateChannel) }
+    }
+    public var telemetryCrashAndErrors: Bool {
+        didSet { defaults.set(telemetryCrashAndErrors, forKey: Key.telemetryCrashAndErrors) }
+    }
+    public var telemetryPerformanceAndAI: Bool {
+        didSet { defaults.set(telemetryPerformanceAndAI, forKey: Key.telemetryPerformanceAndAI) }
+    }
+    public var telemetryFeatureUsage: Bool {
+        didSet { defaults.set(telemetryFeatureUsage, forKey: Key.telemetryFeatureUsage) }
+    }
+    public var savedTelemetryConsent: TelemetryConsentOptions {
+        TelemetryConsentOptions(
+            crashAndErrors: telemetryCrashAndErrors,
+            performanceAndAI: telemetryPerformanceAndAI,
+            featureUsage: telemetryFeatureUsage
+        )
+    }
+    public var effectiveTelemetryConsent: TelemetryConsentOptions {
+        savedTelemetryConsent.effective(for: updateChannel)
+    }
     public var enableAnonymousTelemetry: Bool {
-        didSet { defaults.set(enableAnonymousTelemetry, forKey: Key.enableAnonymousTelemetry) }
+        get { effectiveTelemetryConsent.isAnyEnabled }
+        set {
+            telemetryCrashAndErrors = newValue
+            telemetryPerformanceAndAI = newValue
+            telemetryFeatureUsage = newValue
+            defaults.set(newValue, forKey: Key.enableAnonymousTelemetry)
+        }
     }
     public var didAcknowledgeTelemetryNotice: Bool {
         didSet { defaults.set(didAcknowledgeTelemetryNotice, forKey: Key.didAcknowledgeTelemetryNotice) }
@@ -346,7 +374,11 @@ public final class AppPreferences {
         self.customLUTSearchDirs = defaults.stringArray(forKey: Key.customLUTSearchDirs) ?? []
         self.windowCloseBehavior = defaults.string(forKey: Key.windowCloseBehavior).flatMap(WindowCloseBehavior.init(rawValue:)) ?? .ask
         self.showMenuBarStatusItem = defaults.object(forKey: Key.showMenuBarStatusItem) as? Bool ?? true
-        self.enableAnonymousTelemetry = defaults.object(forKey: Key.enableAnonymousTelemetry) as? Bool ?? true
+        let legacyTelemetry = defaults.object(forKey: Key.enableAnonymousTelemetry) as? Bool ?? true
+        self.updateChannel = defaults.string(forKey: Key.updateChannel).flatMap(UpdateChannel.init(rawValue:)) ?? .stable
+        self.telemetryCrashAndErrors = defaults.object(forKey: Key.telemetryCrashAndErrors) as? Bool ?? legacyTelemetry
+        self.telemetryPerformanceAndAI = defaults.object(forKey: Key.telemetryPerformanceAndAI) as? Bool ?? legacyTelemetry
+        self.telemetryFeatureUsage = defaults.object(forKey: Key.telemetryFeatureUsage) as? Bool ?? legacyTelemetry
         self.didAcknowledgeTelemetryNotice = defaults.object(forKey: Key.didAcknowledgeTelemetryNotice) as? Bool ?? false
         self.enableAutoUpdateCheck = defaults.object(forKey: Key.enableAutoUpdateCheck) as? Bool ?? true
         self.skippedUpdateVersion = defaults.string(forKey: Key.skippedUpdateVersion) ?? ""
@@ -387,6 +419,10 @@ public final class AppPreferences {
         static let customLUTSearchDirs = "potags.pref.customLUTSearchDirs"
         static let windowCloseBehavior = "potags.pref.windowCloseBehavior"
         static let showMenuBarStatusItem = "potags.pref.showMenuBarStatusItem"
+        static let updateChannel = "potags.pref.updateChannel"
+        static let telemetryCrashAndErrors = "potags.pref.telemetryCrashAndErrors"
+        static let telemetryPerformanceAndAI = "potags.pref.telemetryPerformanceAndAI"
+        static let telemetryFeatureUsage = "potags.pref.telemetryFeatureUsage"
         static let enableAnonymousTelemetry = "potags.pref.enableAnonymousTelemetry"
         static let didAcknowledgeTelemetryNotice = "potags.pref.didAcknowledgeTelemetryNotice"
         static let enableAutoUpdateCheck = "potags.pref.enableAutoUpdateCheck"

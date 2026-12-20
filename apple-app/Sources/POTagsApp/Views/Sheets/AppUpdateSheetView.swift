@@ -43,6 +43,17 @@ public struct AppUpdateSheetView: View {
                                 .foregroundStyle(.secondary)
                             Text("v\(release.version)")
                                 .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
+                            if isBetaRelease(release) {
+                                Text("测试版")
+                                    .font(POTagsTheme.fontMicro)
+                                    .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(POTagsTheme.elevatedSurface(for: colorScheme))
+                                    )
+                            }
                         }
                         .font(POTagsTheme.fontSubheadlineMedium)
                         .monospacedDigit()
@@ -145,90 +156,17 @@ public struct AppUpdateSheetView: View {
         .background(POTagsTheme.canvas(for: colorScheme))
     }
 
+    private func isBetaRelease(_ release: ReleaseUpdateInfo) -> Bool {
+        if release.channel?.lowercased() == UpdateChannel.beta.rawValue { return true }
+        return !(SemVer(string: release.version)?.prerelease.isEmpty ?? true)
+    }
+
     private var primaryActionTitle: String {
         switch phase {
         case .readyToInstall: return "重启并应用更新"
         case .downloading, .verifying: return "正在准备..."
         case .installing: return "正在重启..."
         default: return "下载并安装更新"
-        }
-    }
-}
-
-public struct TelemetryPreviewSheetView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.dismiss) private var dismiss
-    @Bindable var store: AppStore
-    @ViewState private var copiedFeedback: Bool = false
-
-    public init(store: AppStore) {
-        self.store = store
-    }
-
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 10) {
-                Image(systemName: "doc.text.magnifyingglass")
-                    .font(POTagsTheme.iconLarge)
-                    .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("匿名诊断数据预览")
-                        .font(POTagsTheme.fontTitle3)
-                    Text("仅包含下方白名单统计字段，不含任何照片路径、文件名或个人身份信息。")
-                        .font(POTagsTheme.fontCaption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-
-            if copiedFeedback {
-                InlineFeedbackBanner(message: "已复制预览 JSON") {
-                    copiedFeedback = false
-                }
-            }
-
-            ScrollView {
-                Text(store.cloudState.telemetryPreviewJSON.isEmpty ? "{}" : store.cloudState.telemetryPreviewJSON)
-                    .font(POTagsTheme.fontMono)
-                    .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(14)
-            }
-            .frame(maxWidth: .infinity, minHeight: 240, maxHeight: 360)
-            .quietSurfaceCard(cornerRadius: 14)
-
-            HStack(spacing: 10) {
-                Button("复制") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(store.cloudState.telemetryPreviewJSON, forType: .string)
-                    copiedFeedback = true
-                }
-                .buttonStyle(QuietSecondaryButtonStyle())
-
-                if store.preferences.enableAnonymousTelemetry {
-                    Button("立即关闭遥测") {
-                        store.acknowledgeTelemetryNotice(keepEnabled: false)
-                        store.cloudState.showTelemetryPreviewSheet = false
-                        dismiss()
-                    }
-                    .buttonStyle(DestructiveSecondaryButtonStyle())
-                }
-
-                Spacer()
-
-                Button("关闭") {
-                    store.cloudState.showTelemetryPreviewSheet = false
-                    dismiss()
-                }
-                .buttonStyle(PrimaryActionButtonStyle())
-            }
-        }
-        .padding(24)
-        .frame(width: 560)
-        .background(POTagsTheme.canvas(for: colorScheme))
-        .onAppear {
-            store.refreshTelemetryPreviewJSON()
         }
     }
 }

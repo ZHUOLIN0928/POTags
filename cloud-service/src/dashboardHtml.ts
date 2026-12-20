@@ -403,10 +403,51 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   line-height: 1.15;
 }
 
+.page-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 6px;
+}
+
 .page-meta {
   font-size: 12px;
   color: var(--ink-muted);
-  margin-top: 6px;
+}
+
+.channel-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.channel-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.channel-dot.stable {
+  background: var(--ok);
+}
+
+.channel-dot.beta {
+  background: var(--warn);
+}
+
+.channel-sep {
+  color: var(--ink-muted);
 }
 
 .tabs {
@@ -606,6 +647,47 @@ html[data-theme="dark"] .tab-btn[aria-selected="true"] {
   white-space: nowrap;
 }
 
+.feature-row {
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--hairline);
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr) 96px;
+  align-items: center;
+  gap: 16px;
+}
+
+.feature-row:last-child {
+  border-bottom: none;
+}
+
+.feature-label-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.feature-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.feature-key {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.inline-version-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 /* Badges */
 .badge {
   display: inline-flex;
@@ -795,7 +877,8 @@ tbody tr:hover {
   .form-grid-3 {
     grid-template-columns: 1fr;
   }
-  .pipeline-row {
+  .pipeline-row,
+  .feature-row {
     grid-template-columns: 1fr;
     gap: 8px;
   }
@@ -912,7 +995,10 @@ tbody tr:hover {
   <div class="hero-header">
     <div>
       <h1 class="page-title">控制台</h1>
-      <div id="last-updated" class="page-meta num">正在同步数据…</div>
+      <div class="page-meta-row">
+        <div id="last-updated" class="page-meta num">正在同步数据…</div>
+        <div id="channel-pill" class="channel-pill num hidden" aria-label="频道分布"></div>
+      </div>
     </div>
     <div class="tabs" role="tablist" aria-label="控制台视图">
       <button class="tab-btn" type="button" role="tab" data-tab="overview" aria-selected="true">
@@ -965,6 +1051,14 @@ tbody tr:hover {
         </div>
         <div class="surface-block" id="chips-list"></div>
       </div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">
+        <h2 class="section-title">功能使用分布</h2>
+        <span class="section-note">近 30 天累计</span>
+      </div>
+      <div class="surface-block" id="features-list"></div>
     </div>
 
     <div class="section">
@@ -1127,7 +1221,14 @@ tbody tr:hover {
           <label class="field-label" for="rel-sig">Ed25519 签名（Base64）</label>
           <input id="rel-sig" class="input mono" placeholder="Ed25519 signature" required />
         </div>
-        <div class="form-grid-2">
+        <div class="form-grid-3">
+          <div class="field">
+            <label class="field-label" for="rel-channel">发布频道</label>
+            <select id="rel-channel" class="select">
+              <option value="stable">正式版（stable）</option>
+              <option value="beta">测试版（beta）</option>
+            </select>
+          </div>
           <div class="field">
             <label class="field-label" for="rel-published">发布时间（可选 ISO）</label>
             <input id="rel-published" class="input mono" placeholder="留空默认当前 UTC 时间" />
@@ -1259,6 +1360,16 @@ tbody tr:hover {
     $("last-updated").textContent = "已更新于 " + fmtTime(data.generated_at) +
       (data.kpis.last_report_at ? " · 最近上报 " + fmtTime(data.kpis.last_report_at) : " · 暂无上报记录");
 
+    const channelPill = $("channel-pill");
+    clear(channelPill);
+    const ch = data.channel_breakdown || { stable: 0, beta: 0 };
+    channelPill.appendChild(el("span", "channel-dot stable"));
+    channelPill.appendChild(el("span", "", "正式版 " + fmtNum(ch.stable)));
+    channelPill.appendChild(el("span", "channel-sep", "·"));
+    channelPill.appendChild(el("span", "channel-dot beta"));
+    channelPill.appendChild(el("span", "", "测试版 " + fmtNum(ch.beta)));
+    channelPill.classList.remove("hidden");
+
     const kpiGrid = $("kpi-grid");
     clear(kpiGrid);
     const cards = [
@@ -1305,6 +1416,32 @@ tbody tr:hover {
     renderDistribution($("versions-list"), data.versions, "暂无版本分布数据");
     renderDistribution($("chips-list"), data.chips, "暂无芯片分布数据");
 
+    const featuresList = $("features-list");
+    clear(featuresList);
+    if (!data.feature_counts || data.feature_counts.length === 0) {
+      featuresList.appendChild(el("div", "empty-state", "近 30 天暂无功能使用记录"));
+    } else {
+      const maxFeature = Math.max(1, ...data.feature_counts.map((x) => x.count));
+      for (const item of data.feature_counts) {
+        const row = el("div", "feature-row");
+        const labelGroup = el("div", "feature-label-group");
+        labelGroup.appendChild(el("span", "feature-label", item.label));
+        if (item.label !== item.key) {
+          labelGroup.appendChild(el("span", "feature-key mono", item.key));
+        }
+        row.appendChild(labelGroup);
+
+        const track = el("div", "bar-track");
+        const fill = el("div", "bar-fill");
+        fill.style.width = Math.max(2, Math.round((item.count / maxFeature) * 100)) + "%";
+        track.appendChild(fill);
+        row.appendChild(track);
+
+        row.appendChild(el("div", "pipeline-metrics num", fmtNum(item.count) + " 次"));
+        featuresList.appendChild(row);
+      }
+    }
+
     const errorsList = $("errors-list");
     clear(errorsList);
     if (!data.top_errors || data.top_errors.length === 0) {
@@ -1332,7 +1469,14 @@ tbody tr:hover {
         const failTotal = r.ocr_failed + r.siglip_failed + r.face_failed + r.video_failed + r.thumb_failed;
         tr.appendChild(el("td", "num", fmtTime(r.received_at)));
         tr.appendChild(el("td", "mono", r.install_id_prefix));
-        tr.appendChild(el("td", "mono", r.app_version));
+        const verTd = el("td");
+        const verWrap = el("span", "inline-version-cell");
+        verWrap.appendChild(el("span", "mono", r.app_version));
+        if (r.channel === "beta") {
+          verWrap.appendChild(el("span", "badge badge-warning", "beta"));
+        }
+        verTd.appendChild(verWrap);
+        tr.appendChild(verTd);
         tr.appendChild(el("td", "", "macOS " + r.os_version + " · " + r.chip_tier));
         tr.appendChild(el("td", "td-right num", r.ram_gb + " GB"));
         tr.appendChild(el("td", "mono", r.event_type));
@@ -1524,6 +1668,8 @@ tbody tr:hover {
       const head = el("div", "list-item-head");
       head.appendChild(el("span", "list-item-title mono", "v" + r.version));
       head.appendChild(el("span", "badge badge-info mono", r.tag));
+      const isBeta = r.channel === "beta";
+      head.appendChild(el("span", "badge " + (isBeta ? "badge-warning" : "badge-info"), isBeta ? "测试版" : "正式版"));
       head.appendChild(el("span", "badge " + (r.active === 1 ? "badge-ok" : "badge-info"), r.active === 1 ? "已激活" : "已停用"));
       head.appendChild(el("span", "badge badge-info mono", "macOS " + r.min_macos + "+"));
       main.appendChild(head);
@@ -1569,6 +1715,7 @@ tbody tr:hover {
       if (typeof m.byte_size === "number") $("rel-size").value = String(m.byte_size);
       if (m.ed25519_sig) $("rel-sig").value = m.ed25519_sig;
       if (m.min_macos) $("rel-macos").value = m.min_macos;
+      if (m.channel === "beta" || m.channel === "stable") $("rel-channel").value = m.channel;
       if (m.published_at) $("rel-published").value = m.published_at;
       if (m.notes) $("rel-notes").value = m.notes;
       $("rel-parse-msg").textContent = "已解析并填充字段";
@@ -1588,6 +1735,7 @@ tbody tr:hover {
       byte_size: Number($("rel-size").value || "0"),
       ed25519_sig: $("rel-sig").value.trim(),
       min_macos: $("rel-macos").value.trim() || "15.0",
+      channel: $("rel-channel").value,
       published_at: $("rel-published").value.trim() || undefined,
       notes: $("rel-notes").value,
       active: $("rel-active").checked,

@@ -277,6 +277,7 @@ public struct ExportSheetView: View {
                 )
                 await store.refreshJobs()
                 store.ensureJobTickerRunning()
+                store.recordFeatureUsage(.exportRun)
                 store.showToast("已开始导出 \(targetAssetIds.count) 项")
                 dismiss()
             } catch {

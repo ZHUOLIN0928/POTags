@@ -44,14 +44,19 @@ public extension AppStore {
             applyInstantAssets(instantList, paths: allFilePathMap)
         }
 
-        if destination == .vault {
+        if destination == .places {
+            recordFeatureUsage(.mapView)
+        } else if destination == .people {
+            recordFeatureUsage(.peopleView)
+        } else if destination == .vault {
+            recordFeatureUsage(.vaultOpen)
             Task {
                 await refreshVaultStatus()
                 if !vaultState.status.locked {
                     await refreshVaultItems()
                 }
             }
-        } else if destination != .backgroundTasks && destination != .people && destination != .places {
+        } else if destination != .backgroundTasks {
             if instantList == nil {
                 triggerAssetsRefresh()
             } else if showInspector {
@@ -229,6 +234,7 @@ public extension AppStore {
 
     func openLightbox(assetId: String) {
         guard assetIndexById[assetId] != nil else { return }
+        recordFeatureUsage(.heroLightbox)
         ThumbnailCache.shared.cancelAllPrefetches()
         prefetchLightboxNeighbors(around: assetId)
         withAnimation(POTagsTheme.springEmerge) {

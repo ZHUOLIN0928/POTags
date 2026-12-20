@@ -7,6 +7,7 @@ import {
 	toManifestRelease,
 	type AnnouncementRow,
 	type ManifestRelease,
+	type ReleaseChannel,
 	type ReleaseRow,
 } from "./types.ts";
 
@@ -47,6 +48,7 @@ function parseReleaseMetaJson(
 	fallbackTag: string,
 	fallbackPublishedAt: string,
 	fallbackNotes: string,
+	fallbackChannel: ReleaseChannel,
 ): ManifestRelease | null {
 	if (!isRecord(raw)) {
 		return null;
@@ -86,6 +88,8 @@ function parseReleaseMetaJson(
 		typeof raw.min_macos === "string" && raw.min_macos.trim().length > 0
 			? raw.min_macos.trim()
 			: "15.0";
+	const channel: ReleaseChannel =
+		raw.channel === "beta" || raw.channel === "stable" ? raw.channel : fallbackChannel;
 
 	return {
 		version,
@@ -98,6 +102,7 @@ function parseReleaseMetaJson(
 		byte_size: byteSize,
 		ed25519_sig: ed25519Sig,
 		min_macos: minMacos,
+		channel,
 	};
 }
 
@@ -157,22 +162,10 @@ async function fetchBoundedJson(
 	}
 }
 
-async function fetchLatestGitHubRelease(
-	githubRepo: string,
+async function buildManifestReleaseFromGitHub(
+	gh: Record<string, unknown>,
+	fallbackChannel: ReleaseChannel,
 ): Promise<ManifestRelease | null> {
-	if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(githubRepo)) {
-		return null;
-	}
-
-	const releaseResult = await fetchBoundedJson(
-		`https://api.github.com/repos/${githubRepo}/releases/latest`,
-		"application/vnd.github+json",
-	);
-	if (!releaseResult || releaseResult.status === 404 || !isRecord(releaseResult.data)) {
-		return null;
-	}
-
-	const gh = releaseResult.data;
 	const tagName = typeof gh.tag_name === "string" ? gh.tag_name.trim() : "";
 	const publishedAt =
 		typeof gh.published_at === "string" && gh.published_at.trim().length > 0
@@ -193,6 +186,7 @@ async function fetchLatestGitHubRelease(
 				tagName,
 				publishedAt,
 				notes,
+				fallbackChannel,
 			);
 			if (parsedMeta) {
 				return parsedMeta;
@@ -219,10 +213,75 @@ async function fetchLatestGitHubRelease(
 		byte_size: archiveAsset.size,
 		ed25519_sig: "",
 		min_macos: "15.0",
+		channel: fallbackChannel,
 	};
 }
 
-export async function handleGetManifest(env: Env): Promise<Response> {
+async function fetchLatestGitHubRelease(
+	githubRepo: string,
+	channel: ReleaseChannel,
+): Promise<ManifestRelease | null> {
+	if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(githubRepo)) {
+		return null;
+	}
+
+	if (channel === "beta") {
+		const listResult = await fetchBoundedJson(
+			`https://api.github.com/repos/${githubRepo}/releases?per_page=5`,
+			"application/vnd.github+json",
+		);
+		if (!listResult || listResult.status === 404 || !Array.isArray(listResult.data)) {
+			return null;
+		}
+		for (const item of listResult.data) {
+			if (!isRecord(item) || item.draft === true) {
+				continue;
+			}
+			const itemChannel: ReleaseChannel = item.prerelease === true ? "beta" : "stable";
+			const parsed = await buildManifestReleaseFromGitHub(item, itemChannel);
+			if (parsed) {
+				return parsed;
+			}
+		}
+		return null;
+	}
+
+	const releaseResult = await fetchBoundedJson(
+		`https://api.github.com/repos/${githubRepo}/releases/latest`,
+		"application/vnd.github+json",
+	);
+	if (!releaseResult || releaseResult.status === 404 || !isRecord(releaseResult.data)) {
+		return null;
+	}
+	if (releaseResult.data.draft === true || releaseResult.data.prerelease === true) {
+		return null;
+	}
+	return buildManifestReleaseFromGitHub(releaseResult.data, "stable");
+}
+
+export async function handleGetManifest(env: Env, url: URL): Promise<Response> {
+	const rawChannel = url.searchParams.get("channel");
+	const channel: ReleaseChannel = rawChannel === "beta" ? "beta" : "stable";
+
+	const releaseQuery =
+		channel === "beta"
+			? env.DB.prepare(
+					`SELECT version, build, tag, published_at, notes,
+						download_url, sha256, byte_size, ed25519_sig, min_macos, active, channel
+					 FROM releases
+					 WHERE active = 1 AND channel IN ('stable', 'beta')
+					 ORDER BY datetime(published_at) DESC, published_at DESC
+					 LIMIT 1`,
+				)
+			: env.DB.prepare(
+					`SELECT version, build, tag, published_at, notes,
+						download_url, sha256, byte_size, ed25519_sig, min_macos, active, channel
+					 FROM releases
+					 WHERE active = 1 AND channel = 'stable'
+					 ORDER BY datetime(published_at) DESC, published_at DESC
+					 LIMIT 1`,
+				);
+
 	const [announcementsResult, releaseResult] = await Promise.all([
 		env.DB.prepare(
 			`SELECT id, title, body, severity, min_version, max_version,
@@ -233,14 +292,7 @@ export async function handleGetManifest(env: Env): Promise<Response> {
 			 ORDER BY datetime(created_at) DESC, created_at DESC
 			 LIMIT 20`,
 		).all<AnnouncementRow>(),
-		env.DB.prepare(
-			`SELECT version, build, tag, published_at, notes,
-				download_url, sha256, byte_size, ed25519_sig, min_macos, active
-			 FROM releases
-			 WHERE active = 1
-			 ORDER BY datetime(published_at) DESC, published_at DESC
-			 LIMIT 1`,
-		).first<ReleaseRow>(),
+		releaseQuery.first<ReleaseRow>(),
 	]);
 
 	let latestRelease: ManifestRelease | null = releaseResult
@@ -248,7 +300,7 @@ export async function handleGetManifest(env: Env): Promise<Response> {
 		: null;
 
 	if (!latestRelease) {
-		latestRelease = await fetchLatestGitHubRelease(env.GITHUB_REPO);
+		latestRelease = await fetchLatestGitHubRelease(env.GITHUB_REPO, channel);
 	}
 
 	const announcements = (announcementsResult.results ?? []).map(

@@ -50,7 +50,8 @@ public struct CloudNotificationOverlayHost: View {
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             } else if shouldShowDisclosure {
                 TelemetryDisclosureCard(
-                    onPreview: {
+                    isBeta: store.preferences.updateChannel == .beta,
+                    onCustomize: {
                         store.refreshTelemetryPreviewJSON()
                         store.cloudState.showTelemetryPreviewSheet = true
                     },
@@ -93,7 +94,7 @@ public struct CloudNotificationOverlayHost: View {
             AppUpdateSheetView(store: store)
         }
         .sheet(isPresented: $cloud.showTelemetryPreviewSheet) {
-            TelemetryPreviewSheetView(store: store)
+            TelemetryPrivacySheetView(store: store)
         }
     }
 
@@ -184,7 +185,8 @@ private struct AnnouncementFloatingCard: View {
 
 private struct TelemetryDisclosureCard: View {
     @Environment(\.colorScheme) private var colorScheme
-    let onPreview: () -> Void
+    let isBeta: Bool
+    let onCustomize: () -> Void
     let onDisable: () -> Void
     let onAcknowledge: () -> Void
 
@@ -196,16 +198,16 @@ private struct TelemetryDisclosureCard: View {
                     .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
                     .padding(.top, 2)
 
-                Text("POTags 默认上报完全匿名的性能与错误计数以持续改进质量")
+                Text("为持续优化识别准度与稳定性，POTags 默认共享匿名的错误与性能统计，绝不涉及照片与隐私。")
                     .font(POTagsTheme.fontFootnoteMedium)
                     .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(spacing: 8) {
-                Button("查看数据", action: onPreview)
+                Button("自定义选项", action: onCustomize)
                     .buttonStyle(InlineTextButtonStyle(prominent: true))
-                Button("关闭上报", action: onDisable)
+                Button(isBeta ? "仅保留必需" : "全部关闭", action: onDisable)
                     .buttonStyle(InlineTextButtonStyle())
                 Spacer()
                 Button("知道了", action: onAcknowledge)
@@ -213,7 +215,7 @@ private struct TelemetryDisclosureCard: View {
             }
         }
         .padding(14)
-        .frame(maxWidth: 372, alignment: .leading)
+        .frame(maxWidth: 386, alignment: .leading)
         .nativeLiquidGlassPanel(cornerRadius: 18)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
     }

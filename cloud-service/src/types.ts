@@ -15,6 +15,8 @@ export interface TelemetryPipelines {
 	thumb_failed: number;
 }
 
+export type ReleaseChannel = "stable" | "beta";
+
 export interface ValidatedTelemetry {
 	install_id: string;
 	app_version: string;
@@ -24,10 +26,12 @@ export interface ValidatedTelemetry {
 	ram_gb: number;
 	library_bucket: string;
 	event_type: string;
+	channel: ReleaseChannel;
 	total_assets: number;
 	pipelines: TelemetryPipelines;
 	coreml_circuit_trips: number;
 	error_codes: Record<string, number>;
+	feature_counts: Record<string, number>;
 }
 
 export type AnnouncementSeverity = "info" | "warning" | "critical";
@@ -73,6 +77,7 @@ export interface ReleaseRow {
 	ed25519_sig: string;
 	min_macos: string;
 	active: number;
+	channel: string;
 }
 
 export interface ManifestRelease {
@@ -86,6 +91,7 @@ export interface ManifestRelease {
 	byte_size: number;
 	ed25519_sig: string;
 	min_macos: string;
+	channel: ReleaseChannel;
 }
 
 export class BodyReadError extends Error {
@@ -225,6 +231,10 @@ export function normalizeSeverity(raw: string): AnnouncementSeverity {
 	return "info";
 }
 
+export function normalizeChannel(raw: string): ReleaseChannel {
+	return raw === "beta" ? "beta" : "stable";
+}
+
 export function toManifestAnnouncement(row: AnnouncementRow): ManifestAnnouncement {
 	return {
 		id: row.id,
@@ -253,5 +263,6 @@ export function toManifestRelease(row: ReleaseRow): ManifestRelease {
 		byte_size: row.byte_size,
 		ed25519_sig: row.ed25519_sig,
 		min_macos: row.min_macos,
+		channel: normalizeChannel(row.channel),
 	};
 }
