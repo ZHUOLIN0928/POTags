@@ -225,6 +225,8 @@ fn load_cpu_int8_session(path: &std::path::Path, model_name: &str) -> Result<Ses
     let mut builder = Session::builder(crate::onnx_analysis::runtime()?)
         .map_err(|e| anyhow!(e.to_string()))?;
     builder = builder
+        .with_execution_providers([ort::ep::CPU::default().build()])
+        .map_err(|e| anyhow!(e.to_string()))?
         .with_intra_threads(2)
         .map_err(|e| anyhow!(e.to_string()))?
         .with_inter_threads(1)
