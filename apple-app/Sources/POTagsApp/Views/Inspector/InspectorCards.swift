@@ -292,7 +292,6 @@ struct InspectorPrivacyGuardCard: View {
 
 /// 检视器可折叠「识别详情」区（默认收纳次级技术信号，降低首屏信息密度）
 struct InspectorTechnicalDisclosureSection: View {
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let backend: BackendAnalysisPresentation
     @Binding var isExpanded: Bool
@@ -319,9 +318,8 @@ struct InspectorTechnicalDisclosureSection: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .background(inspectorCardBackdrop(colorScheme: colorScheme))
             }
-            .buttonStyle(SubtleCardButtonStyle(cornerRadius: 14, fillWhenIdle: false))
+            .buttonStyle(SubtleCardButtonStyle(cornerRadius: 14, fillWhenIdle: true))
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 14) {

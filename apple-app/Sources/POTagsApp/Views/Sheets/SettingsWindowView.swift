@@ -222,15 +222,6 @@ struct SettingsToggleRow: View {
     }
 }
 
-struct SettingsPlaceholderToggleRow: View {
-    let title: String
-    var infoHint: String? = nil
-
-    var body: some View {
-        SettingsToggleRow(title: title, infoHint: infoHint, isOn: .constant(false), isDisabled: true)
-    }
-}
-
 struct SettingsPickerRow<SelectionValue: Hashable>: View {
     let title: String
     var infoHint: String? = nil

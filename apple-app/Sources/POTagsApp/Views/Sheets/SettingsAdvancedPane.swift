@@ -1,7 +1,7 @@
 import SwiftUI
 import POTagsCore
 
-/// 设置 -> 导出、隐私与安全、高级分栏（零冗余备注，暂不可用项统一原生禁用灰态）
+/// 设置 -> 导出、隐私与安全、高级分栏（零冗余备注）
 struct SettingsExportPane: View {
     @Bindable var store: AppStore
 
@@ -46,10 +46,6 @@ struct SettingsExportPane: View {
                 SettingsToggleRow(title: "附带元数据文件", isOn: $prefs.enableXMPSidecar)
                 SettingsRowDivider()
                 SettingsToggleRow(title: "导出时移除位置信息", isOn: $prefs.stripLocationOnExport)
-            }
-
-            SettingsGroupCard("归档") {
-                SettingsPlaceholderToggleRow(title: "定期加密备份")
             }
         }
     }
@@ -322,12 +318,6 @@ struct SettingsAdvancedPane: View {
                     }
                 }
                 .padding(16)
-            }
-
-            SettingsGroupCard("协作") {
-                SettingsPlaceholderToggleRow(title: "外部协作接口")
-                SettingsRowDivider()
-                SettingsPlaceholderToggleRow(title: "共享时隐藏本地路径")
             }
         }
     }

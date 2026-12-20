@@ -148,11 +148,6 @@ struct SettingsBrowsingPane: View {
                 SettingsToggleRow(title: "自动播放实况照片", isOn: $prefs.autoPlayLivePhoto)
                 SettingsRowDivider()
                 SettingsToggleRow(title: "缩放时隐藏控制条", isOn: $prefs.hideChromeOnZoom)
-                SettingsRowDivider()
-                SettingsPlaceholderToggleRow(
-                    title: "极速筛选模式",
-                    infoHint: "通过上下滑动手势快速浏览并标记保留、收藏或跳过连拍照片。"
-                )
             }
         }
     }

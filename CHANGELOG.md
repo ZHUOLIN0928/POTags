@@ -2,6 +2,27 @@
 
 All notable changes to **POTags v2** are documented in this file.
 
+## [2.2.0] — 2026-12-20
+
+### 1. 深度审计与安全加固（Wave 1 & Wave 2）
+- **私密保险箱与导出加密加固**：完善保险箱 AAD 绑定、路径校验与权限收紧（`vault_crypto.rs`）；修复加密导出与恢复口令处理缺陷（`export_crypto.rs`、`export_restore.rs`、`export_stream_crypto.rs`）。
+- **并发与稳定性修复**：增强 `potagsd` Unix Socket RPC 并发控制与背压管理（`rpc.rs`）；修复 Obj-C 桥接层（`image_io.m`、`video_io.m`、`speech_asr.m`、`system_metrics.m`）内存泄漏；为 SigLIP2/NSFW CPU 回退会话显式固定 `CPUExecutionProvider`，并在推理调度中加入 CoreML 3 批次熔断保护。
+- **SQLite 索引与检索提速**：补齐 10 项关键查询索引，优化 FTS5 与混合检索路径为 `O(log N)` 查询复杂度。
+
+### 2. 120Hz 交互体验与前端状态隔离
+- **QuickLook 与 Hero 真实缩放动画**：重构空格键 QuickLook 卡片与大图 Hero 过渡动画、内联视频播放与进度条拖拽体验；收紧 `ThumbnailCache` 等前端缓存上限并隔离高频订阅状态域，提升高刷屏缩放与滚动流畅度。
+- **多端视图与地图稳定性**：优化瀑布流网格单元、重复照片分组、地图视图、人物复核弹窗与用户标签/保险箱状态同步逻辑。
+
+### 3. 云端协同、隐私优先遥测与原生自动更新
+- **Ed25519 签名原生自动更新**：新增基于 Ed25519 验签的应用内更新流程（`AppUpdateService`、`AppUpdateSheetView`）及 `Stable` / `Beta` 更新通道，配套发布打包与签名脚本（`scripts/package-release.sh`、`scripts/sign-release.swift`）。
+- **隐私优先遥测与透明说明**：新增面向用户的可读隐私说明弹窗（`TelemetryPrivacySheetView`）、3 项独立精细化授权开关与功能使用统计上报（`TelemetryService`）。
+- **远程公告与管理后台**：新增 Cloudflare Worker + D1 云端服务（`cloud-service/`）、清单分发、遥测聚合与可视化管理后台，以及客户端内远程公告横幅（`CloudAnnouncementBanner`）。
+
+### 4. 设置页与历史清单清理（`#018`）
+- 移除设置页 5 处未接入的灰色占位开关（`多设备索引同步`、`极速筛选模式`、`定期加密备份`、`外部协作接口`、`共享时隐藏本地路径`），同步清理空的「归档」「协作」分组卡片与 `SettingsPlaceholderToggleRow`。
+- 修复 RPC 模式下设置页图库重命名仅写本地 `UserDefaults` 导致重启回退的误导性交互（改为只读展示，待后端 `library.rename` 契约补齐后开放）。
+- 统一检视器 `.technicalDetails` 模块标题为「识别详情」，消除折叠按钮悬停时的双层圆角底色叠加；完成「相机原片」（`smart-camera`）过滤逻辑复核。
+
 ## [2026-12-19] — 架构统一、120Hz 交互升级与多模态管线加固
 
 ### 1. 架构与存储引擎（Rust `potagsd` + SQLite）

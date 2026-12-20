@@ -38,19 +38,27 @@ struct SettingsLibraryPane: View {
                     Text("图库名称")
                         .font(POTagsTheme.fontBody)
                     Spacer()
-                    TextField("图库名称", text: $libraryNameDraft)
-                        .textFieldStyle(.plain)
-                        .font(POTagsTheme.fontBody)
-                        .multilineTextAlignment(.trailing)
-                        .focused($isNameFocused)
-                        .frame(width: 220)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .potagsFieldChrome(isFocused: isNameFocused, cornerRadius: 8)
-                        .onSubmit { commitLibraryName() }
-                        .onChange(of: isNameFocused) { _, focused in
-                            if !focused { commitLibraryName() }
-                        }
+                    if store.dataSourceMode == .unixSocketRPC {
+                        Text(store.activeLibraryName)
+                            .font(POTagsTheme.fontSubheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        TextField("图库名称", text: $libraryNameDraft)
+                            .textFieldStyle(.plain)
+                            .font(POTagsTheme.fontBody)
+                            .multilineTextAlignment(.trailing)
+                            .focused($isNameFocused)
+                            .frame(width: 220)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .potagsFieldChrome(isFocused: isNameFocused, cornerRadius: 8)
+                            .onSubmit { commitLibraryName() }
+                            .onChange(of: isNameFocused) { _, focused in
+                                if !focused { commitLibraryName() }
+                            }
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 9)
@@ -115,8 +123,6 @@ struct SettingsLibraryPane: View {
                     store.showRemapSheet = true
                     SettingsWindowView.bringMainWindowToFront()
                 }
-                SettingsRowDivider()
-                SettingsPlaceholderToggleRow(title: "多设备索引同步")
                 SettingsRowDivider()
                 HStack(spacing: 12) {
                     Text("清空当前图库全部索引")
@@ -316,6 +322,10 @@ struct SettingsLibraryPane: View {
     }
 
     private func commitLibraryName() {
+        guard store.dataSourceMode != .unixSocketRPC else {
+            libraryNameDraft = store.activeLibraryName
+            return
+        }
         let trimmed = libraryNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != store.activeLibraryName else {
             libraryNameDraft = store.activeLibraryName

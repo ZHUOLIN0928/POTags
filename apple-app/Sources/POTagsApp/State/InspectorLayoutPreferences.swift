@@ -24,7 +24,7 @@ public enum InspectorSectionKind: String, CaseIterable, Identifiable, Codable, H
         case .basicInfo: return "基本属性"
         case .peopleAndScene: return "人物与场景"
         case .ocrText: return "图中文字"
-        case .technicalDetails: return "分析详情"
+        case .technicalDetails: return "识别详情"
         case .files: return "文件位置"
         }
     }
