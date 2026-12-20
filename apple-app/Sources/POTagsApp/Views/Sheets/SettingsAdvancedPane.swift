@@ -192,6 +192,7 @@ struct SettingsPrivacyPane: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 11)
             }
+            SettingsTelemetryCardView(store: store)
         }
         .task {
             await store.refreshVaultStatus()

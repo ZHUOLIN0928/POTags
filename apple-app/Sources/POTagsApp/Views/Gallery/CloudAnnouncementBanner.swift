@@ -1,0 +1,241 @@
+import AppKit
+import POTagsCore
+import SwiftUI
+
+public struct CloudNotificationOverlayHost: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Bindable var store: AppStore
+
+    public init(store: AppStore) {
+        self.store = store
+    }
+
+    private var shouldShowDisclosure: Bool {
+        store.launchPhase == .workspace
+            && store.cloudState.currentAnnouncement == nil
+            && !store.preferences.didAcknowledgeTelemetryNotice
+            && !store.isImmersivePreview
+            && !store.isLightboxOpen
+    }
+
+    private var shouldShowUpdatePill: Bool {
+        store.launchPhase == .workspace
+            && store.cloudState.availableUpdate != nil
+            && store.cloudState.currentAnnouncement == nil
+            && store.preferences.didAcknowledgeTelemetryNotice
+            && !store.isImmersivePreview
+            && !store.isLightboxOpen
+    }
+
+    public var body: some View {
+        @Bindable var cloud = store.cloudState
+        ZStack(alignment: .bottomTrailing) {
+            Color.clear
+                .allowsHitTesting(false)
+
+            if let notice = store.cloudState.currentAnnouncement, !store.isImmersivePreview {
+                AnnouncementFloatingCard(
+                    notice: notice,
+                    colorScheme: colorScheme,
+                    onAction: { openActionURL(notice.actionUrl) },
+                    onDismiss: {
+                        withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) {
+                            store.dismissAnnouncement(notice.id)
+                        }
+                    }
+                )
+                .padding(.trailing, store.showInspector ? 366 : 20)
+                .padding(.bottom, 20)
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            } else if shouldShowDisclosure {
+                TelemetryDisclosureCard(
+                    onPreview: {
+                        store.refreshTelemetryPreviewJSON()
+                        store.cloudState.showTelemetryPreviewSheet = true
+                    },
+                    onDisable: {
+                        withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) {
+                            store.acknowledgeTelemetryNotice(keepEnabled: false)
+                        }
+                    },
+                    onAcknowledge: {
+                        withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) {
+                            store.acknowledgeTelemetryNotice(keepEnabled: true)
+                        }
+                    }
+                )
+                .padding(.trailing, store.showInspector ? 366 : 20)
+                .padding(.bottom, 20)
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            } else if shouldShowUpdatePill, let release = store.cloudState.availableUpdate {
+                UpdateAvailablePill(version: release.version) {
+                    store.cloudState.showUpdateSheet = true
+                }
+                .padding(.trailing, store.showInspector ? 366 : 20)
+                .padding(.bottom, 20)
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(
+            POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion),
+            value: store.cloudState.currentAnnouncement?.id
+        )
+        .animation(
+            POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion),
+            value: store.preferences.didAcknowledgeTelemetryNotice
+        )
+        .animation(
+            POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion),
+            value: store.cloudState.availableUpdate?.version
+        )
+        .sheet(isPresented: $cloud.showUpdateSheet) {
+            AppUpdateSheetView(store: store)
+        }
+        .sheet(isPresented: $cloud.showTelemetryPreviewSheet) {
+            TelemetryPreviewSheetView(store: store)
+        }
+    }
+
+    private func openActionURL(_ raw: String?) {
+        guard let raw, let url = URL(string: raw), url.scheme?.lowercased() == "https" else { return }
+        NSWorkspace.shared.open(url)
+    }
+}
+
+private struct AnnouncementFloatingCard: View {
+    let notice: RemoteAnnouncement
+    let colorScheme: ColorScheme
+    let onAction: () -> Void
+    let onDismiss: () -> Void
+
+    private var symbolName: String {
+        switch notice.severity.lowercased() {
+        case "critical": return "exclamationmark.triangle.fill"
+        case "warning": return "exclamationmark.circle.fill"
+        default: return "megaphone.fill"
+        }
+    }
+
+    private var accentColor: Color {
+        switch notice.severity.lowercased() {
+        case "critical": return Color.red
+        case "warning": return Color.orange
+        default: return POTagsTheme.primaryText(for: colorScheme)
+        }
+    }
+
+    private var hasValidAction: Bool {
+        guard let raw = notice.actionUrl, let url = URL(string: raw) else { return false }
+        return url.scheme?.lowercased() == "https"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: symbolName)
+                    .font(POTagsTheme.iconRegular)
+                    .foregroundStyle(accentColor)
+                    .padding(.top, 2)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(notice.title)
+                        .font(POTagsTheme.fontSubheadlineSemibold)
+                        .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
+                    Text(notice.body)
+                        .font(POTagsTheme.fontFootnote)
+                        .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 4)
+
+                if notice.dismissible {
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(POTagsTheme.iconMicro)
+                            .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
+                    }
+                    .buttonStyle(GhostIconButtonStyle(size: 24))
+                    .help("关闭通知")
+                }
+            }
+
+            if hasValidAction || notice.dismissible {
+                HStack(spacing: 8) {
+                    Spacer()
+                    if notice.dismissible && hasValidAction {
+                        Button("稍后", action: onDismiss)
+                            .buttonStyle(InlineTextButtonStyle())
+                    }
+                    if hasValidAction {
+                        Button(notice.actionLabel ?? "查看详情", action: onAction)
+                            .buttonStyle(QuietSecondaryButtonStyle())
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: 360, alignment: .leading)
+        .nativeLiquidGlassPanel(cornerRadius: 18)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+}
+
+private struct TelemetryDisclosureCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let onPreview: () -> Void
+    let onDisable: () -> Void
+    let onAcknowledge: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "hand.raised.fill")
+                    .font(POTagsTheme.iconRegular)
+                    .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
+                    .padding(.top, 2)
+
+                Text("POTags 默认上报完全匿名的性能与错误计数以持续改进质量")
+                    .font(POTagsTheme.fontFootnoteMedium)
+                    .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 8) {
+                Button("查看数据", action: onPreview)
+                    .buttonStyle(InlineTextButtonStyle(prominent: true))
+                Button("关闭上报", action: onDisable)
+                    .buttonStyle(InlineTextButtonStyle())
+                Spacer()
+                Button("知道了", action: onAcknowledge)
+                    .buttonStyle(QuietSecondaryButtonStyle())
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: 372, alignment: .leading)
+        .nativeLiquidGlassPanel(cornerRadius: 18)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+}
+
+private struct UpdateAvailablePill: View {
+    let version: String
+    let onOpen: () -> Void
+
+    var body: some View {
+        Button(action: onOpen) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(POTagsTheme.iconRegular)
+                Text("发现新版本 v\(version)")
+                    .font(POTagsTheme.fontFootnoteMedium)
+                    .monospacedDigit()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+        }
+        .buttonStyle(InlineTextButtonStyle(prominent: true))
+        .nativeLiquidGlassCapsule()
+    }
+}

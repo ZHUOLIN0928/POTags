@@ -1,0 +1,294 @@
+import {
+	BodyReadError,
+	errorResponse,
+	isRecord,
+	jsonResponse,
+	readBoundedJson,
+	type TelemetryPipelines,
+	type ValidatedTelemetry,
+} from "./types.ts";
+
+const MAX_TELEMETRY_BYTES = 8 * 1024;
+const MAX_COUNT = 50_000_000;
+const MAX_ERROR_COUNT = 10_000_000;
+const MAX_ERROR_KEYS = 32;
+
+const INSTALL_ID_RE = /^[a-zA-Z0-9-]{8,64}$/;
+const VERSION_RE = /^[0-9A-Za-z._+-]{1,32}$/;
+const OS_VERSION_RE = /^[0-9A-Za-z._ -]{1,32}$/;
+const ARCH_RE = /^[a-zA-Z0-9_-]{1,24}$/;
+const CHIP_TIER_RE = /^[a-zA-Z0-9 ._+()-]{1,48}$/;
+const LIBRARY_BUCKET_RE = /^[a-zA-Z0-9<>_+ -]{1,24}$/;
+const EVENT_TYPE_RE = /^[a-z0-9_-]{1,32}$/;
+const ERROR_CODE_KEY_RE = /^[a-z0-9_]{1,48}$/;
+
+function containsForbiddenPiiChar(value: string): boolean {
+	return value.includes("/") || value.includes("\\") || value.includes("@");
+}
+
+function readSafeString(
+	value: unknown,
+	pattern: RegExp,
+	fieldName: string,
+): { ok: true; value: string } | { ok: false; error: string } {
+	if (typeof value !== "string") {
+		return { ok: false, error: `Invalid ${fieldName}` };
+	}
+	const trimmed = value.trim();
+	if (containsForbiddenPiiChar(trimmed) || !pattern.test(trimmed)) {
+		return { ok: false, error: `Invalid ${fieldName}` };
+	}
+	return { ok: true, value: trimmed };
+}
+
+function readSafeInt(
+	value: unknown,
+	min: number,
+	max: number,
+	fieldName: string,
+): { ok: true; value: number } | { ok: false; error: string } {
+	if (value === undefined) {
+		return { ok: true, value: 0 };
+	}
+	if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+		return { ok: false, error: `Invalid ${fieldName}` };
+	}
+	return { ok: true, value };
+}
+
+function validatePipelines(
+	raw: unknown,
+): { ok: true; value: TelemetryPipelines } | { ok: false; error: string } {
+	if (raw === undefined) {
+		return {
+			ok: true,
+			value: {
+				ocr_done: 0,
+				ocr_failed: 0,
+				siglip_done: 0,
+				siglip_failed: 0,
+				face_done: 0,
+				face_failed: 0,
+				video_done: 0,
+				video_failed: 0,
+				thumb_done: 0,
+				thumb_failed: 0,
+			},
+		};
+	}
+	if (!isRecord(raw)) {
+		return { ok: false, error: "Invalid pipelines" };
+	}
+
+	const keys = [
+		"ocr_done",
+		"ocr_failed",
+		"siglip_done",
+		"siglip_failed",
+		"face_done",
+		"face_failed",
+		"video_done",
+		"video_failed",
+		"thumb_done",
+		"thumb_failed",
+	] as const;
+
+	const parsed: TelemetryPipelines = {
+		ocr_done: 0,
+		ocr_failed: 0,
+		siglip_done: 0,
+		siglip_failed: 0,
+		face_done: 0,
+		face_failed: 0,
+		video_done: 0,
+		video_failed: 0,
+		thumb_done: 0,
+		thumb_failed: 0,
+	};
+
+	for (const key of keys) {
+		const res = readSafeInt(raw[key], 0, MAX_COUNT, `pipelines.${key}`);
+		if (!res.ok) {
+			return res;
+		}
+		parsed[key] = res.value;
+	}
+	return { ok: true, value: parsed };
+}
+
+function validateErrorCodes(
+	raw: unknown,
+): { ok: true; value: Record<string, number> } | { ok: false; error: string } {
+	if (raw === undefined || raw === null) {
+		return { ok: true, value: {} };
+	}
+	if (!isRecord(raw)) {
+		return { ok: false, error: "Invalid error_codes" };
+	}
+	const entries = Object.entries(raw);
+	if (entries.length > MAX_ERROR_KEYS) {
+		return { ok: false, error: `error_codes exceeds ${MAX_ERROR_KEYS} keys` };
+	}
+	const result: Record<string, number> = {};
+	for (const [key, value] of entries) {
+		if (containsForbiddenPiiChar(key) || !ERROR_CODE_KEY_RE.test(key)) {
+			return { ok: false, error: "Invalid error_codes key" };
+		}
+		const countRes = readSafeInt(value, 0, MAX_ERROR_COUNT, `error_codes.${key}`);
+		if (!countRes.ok) {
+			return countRes;
+		}
+		result[key] = countRes.value;
+	}
+	return { ok: true, value: result };
+}
+
+function validateTelemetryPayload(
+	body: unknown,
+): { ok: true; value: ValidatedTelemetry } | { ok: false; error: string } {
+	if (!isRecord(body)) {
+		return { ok: false, error: "Payload must be a JSON object" };
+	}
+
+	const installId = readSafeString(body.install_id, INSTALL_ID_RE, "install_id");
+	if (!installId.ok) return installId;
+
+	const appVersion = readSafeString(body.app_version, VERSION_RE, "app_version");
+	if (!appVersion.ok) return appVersion;
+
+	const osVersion = readSafeString(body.os_version, OS_VERSION_RE, "os_version");
+	if (!osVersion.ok) return osVersion;
+
+	const arch = readSafeString(body.arch, ARCH_RE, "arch");
+	if (!arch.ok) return arch;
+
+	const chipTier = readSafeString(body.chip_tier, CHIP_TIER_RE, "chip_tier");
+	if (!chipTier.ok) return chipTier;
+
+	const ramGb = readSafeInt(body.ram_gb, 0, 2048, "ram_gb");
+	if (!ramGb.ok) return ramGb;
+
+	const libraryBucket = readSafeString(
+		body.library_bucket,
+		LIBRARY_BUCKET_RE,
+		"library_bucket",
+	);
+	if (!libraryBucket.ok) return libraryBucket;
+
+	const eventType = readSafeString(body.event_type, EVENT_TYPE_RE, "event_type");
+	if (!eventType.ok) return eventType;
+
+	const totalAssets = readSafeInt(body.total_assets, 0, MAX_COUNT, "total_assets");
+	if (!totalAssets.ok) return totalAssets;
+
+	const pipelines = validatePipelines(body.pipelines);
+	if (!pipelines.ok) return pipelines;
+
+	const coremlTrips = readSafeInt(
+		body.coreml_circuit_trips,
+		0,
+		1_000_000,
+		"coreml_circuit_trips",
+	);
+	if (!coremlTrips.ok) return coremlTrips;
+
+	const errorCodes = validateErrorCodes(body.error_codes);
+	if (!errorCodes.ok) return errorCodes;
+
+	return {
+		ok: true,
+		value: {
+			install_id: installId.value,
+			app_version: appVersion.value,
+			os_version: osVersion.value,
+			arch: arch.value,
+			chip_tier: chipTier.value,
+			ram_gb: ramGb.value,
+			library_bucket: libraryBucket.value,
+			event_type: eventType.value,
+			total_assets: totalAssets.value,
+			pipelines: pipelines.value,
+			coreml_circuit_trips: coremlTrips.value,
+			error_codes: errorCodes.value,
+		},
+	};
+}
+
+export async function handlePostTelemetry(
+	request: Request,
+	db: D1Database,
+): Promise<Response> {
+	let rawBody: unknown;
+	try {
+		rawBody = await readBoundedJson(request, MAX_TELEMETRY_BYTES);
+	} catch (error) {
+		if (error instanceof BodyReadError) {
+			return errorResponse(error.message, error.status);
+		}
+		return errorResponse("Invalid request body", 400);
+	}
+
+	const validated = validateTelemetryPayload(rawBody);
+	if (!validated.ok) {
+		return errorResponse(validated.error, 400);
+	}
+
+	const data = validated.value;
+	const receivedAt = new Date().toISOString();
+	const errorCodesJson = JSON.stringify(data.error_codes);
+
+	await db
+		.prepare(
+			`INSERT INTO telemetry_reports (
+				received_at,
+				install_id,
+				app_version,
+				os_version,
+				arch,
+				chip_tier,
+				ram_gb,
+				library_bucket,
+				event_type,
+				total_assets,
+				ocr_done,
+				ocr_failed,
+				siglip_done,
+				siglip_failed,
+				face_done,
+				face_failed,
+				video_done,
+				video_failed,
+				thumb_done,
+				thumb_failed,
+				coreml_circuit_trips,
+				error_codes_json
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		)
+		.bind(
+			receivedAt,
+			data.install_id,
+			data.app_version,
+			data.os_version,
+			data.arch,
+			data.chip_tier,
+			data.ram_gb,
+			data.library_bucket,
+			data.event_type,
+			data.total_assets,
+			data.pipelines.ocr_done,
+			data.pipelines.ocr_failed,
+			data.pipelines.siglip_done,
+			data.pipelines.siglip_failed,
+			data.pipelines.face_done,
+			data.pipelines.face_failed,
+			data.pipelines.video_done,
+			data.pipelines.video_failed,
+			data.pipelines.thumb_done,
+			data.pipelines.thumb_failed,
+			data.coreml_circuit_trips,
+			errorCodesJson,
+		)
+		.run();
+
+	return jsonResponse({ ok: true }, 202, { "Cache-Control": "no-store" });
+}

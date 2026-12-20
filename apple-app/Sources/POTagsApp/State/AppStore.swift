@@ -29,6 +29,7 @@ public final class AppStore {
     @ObservationIgnored public let lutState = LUTState()
     @ObservationIgnored public let modelDownloads = ModelDownloadManager()
     @ObservationIgnored public let performancePrefs = PerformancePreferences()
+    @ObservationIgnored public let cloudState = CloudUpdateState()
 
     // MARK: - Data Source & RPC Connection
 

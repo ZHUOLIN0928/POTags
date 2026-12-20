@@ -15,6 +15,7 @@ public extension AppStore {
         libraryRegistry.purgeLegacyDaemonLibraryMap()
         knownLibraries = libraryRegistry.loadRecords()
         Task { await refreshLocalLUTInventory() }
+        Task { await bootstrapCloudServicesIfNeeded() }
 
         guard let savedActiveDir = libraryRegistry.loadActiveDbDir(), !savedActiveDir.isEmpty else {
             if !knownLibraries.isEmpty {

@@ -71,6 +71,8 @@ struct SettingsGeneralPane: View {
                     SettingsWindowView.bringMainWindowToFront()
                 }
             }
+            SettingsUpdateCardView(store: store)
+
             SettingsGroupCard("关于 POTags") {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {

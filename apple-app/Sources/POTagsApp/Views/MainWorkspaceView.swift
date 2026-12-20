@@ -131,6 +131,9 @@ public struct MainWorkspaceView: View {
                 value: store.showInspector
             )
 
+            CloudNotificationOverlayHost(store: store)
+                .zIndex(90)
+
             VStack {
                 Spacer()
                 ToastOverlayView(

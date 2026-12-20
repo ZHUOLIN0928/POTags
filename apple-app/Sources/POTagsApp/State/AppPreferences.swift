@@ -284,6 +284,21 @@ public final class AppPreferences {
             }
         }
     }
+    public var enableAnonymousTelemetry: Bool {
+        didSet { defaults.set(enableAnonymousTelemetry, forKey: Key.enableAnonymousTelemetry) }
+    }
+    public var didAcknowledgeTelemetryNotice: Bool {
+        didSet { defaults.set(didAcknowledgeTelemetryNotice, forKey: Key.didAcknowledgeTelemetryNotice) }
+    }
+    public var enableAutoUpdateCheck: Bool {
+        didSet { defaults.set(enableAutoUpdateCheck, forKey: Key.enableAutoUpdateCheck) }
+    }
+    public var skippedUpdateVersion: String {
+        didSet { defaults.set(skippedUpdateVersion, forKey: Key.skippedUpdateVersion) }
+    }
+    public var dismissedAnnouncementIds: [String] {
+        didSet { defaults.set(dismissedAnnouncementIds, forKey: Key.dismissedAnnouncementIds) }
+    }
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -331,6 +346,11 @@ public final class AppPreferences {
         self.customLUTSearchDirs = defaults.stringArray(forKey: Key.customLUTSearchDirs) ?? []
         self.windowCloseBehavior = defaults.string(forKey: Key.windowCloseBehavior).flatMap(WindowCloseBehavior.init(rawValue:)) ?? .ask
         self.showMenuBarStatusItem = defaults.object(forKey: Key.showMenuBarStatusItem) as? Bool ?? true
+        self.enableAnonymousTelemetry = defaults.object(forKey: Key.enableAnonymousTelemetry) as? Bool ?? true
+        self.didAcknowledgeTelemetryNotice = defaults.object(forKey: Key.didAcknowledgeTelemetryNotice) as? Bool ?? false
+        self.enableAutoUpdateCheck = defaults.object(forKey: Key.enableAutoUpdateCheck) as? Bool ?? true
+        self.skippedUpdateVersion = defaults.string(forKey: Key.skippedUpdateVersion) ?? ""
+        self.dismissedAnnouncementIds = defaults.stringArray(forKey: Key.dismissedAnnouncementIds) ?? []
     }
 
     private enum Key {
@@ -367,5 +387,10 @@ public final class AppPreferences {
         static let customLUTSearchDirs = "potags.pref.customLUTSearchDirs"
         static let windowCloseBehavior = "potags.pref.windowCloseBehavior"
         static let showMenuBarStatusItem = "potags.pref.showMenuBarStatusItem"
+        static let enableAnonymousTelemetry = "potags.pref.enableAnonymousTelemetry"
+        static let didAcknowledgeTelemetryNotice = "potags.pref.didAcknowledgeTelemetryNotice"
+        static let enableAutoUpdateCheck = "potags.pref.enableAutoUpdateCheck"
+        static let skippedUpdateVersion = "potags.pref.skippedUpdateVersion"
+        static let dismissedAnnouncementIds = "potags.pref.dismissedAnnouncementIds"
     }
 }
