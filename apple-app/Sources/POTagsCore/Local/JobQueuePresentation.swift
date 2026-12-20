@@ -8,6 +8,21 @@ package extension BackgroundJob {
         status == .failed || (status == .completed && failedItems > 0)
     }
 
+    var isHighFailureRate: Bool {
+        totalItems > 0 && Double(failedItems) / Double(totalItems) > 0.05
+    }
+
+    /// Completed with a tiny fraction of unprocessable/corrupt items (<= 5%):
+    /// shown calmly in details with a single-click retry, without a permanent red sidebar alarm.
+    var isMinorSkippedCompletion: Bool {
+        status == .completed && failedItems > 0 && totalItems > 0 && !isHighFailureRate
+    }
+
+    /// Whole-job crash or high failure rate (> 5%) that warrants an urgent footer retry badge.
+    var requiresUrgentRetryAlert: Bool {
+        status == .failed || (status == .completed && failedItems > 0 && (totalItems == 0 || isHighFailureRate))
+    }
+
     /// A local placeholder is not a daemon identifier. In particular, never
     /// implement a single row's pause by changing the whole library's policy.
     func controlTarget(mode: DataSourceMode, daemonJobs: [BackgroundJob]) -> JobControlTarget? {
@@ -57,7 +72,8 @@ package enum JobQueuePresentation {
         let running = jobs.first { $0.status == .running }
         let queued = jobs.first { $0.status == .queued }
         let paused = jobs.first { $0.status == .paused }
-        let failed = jobs.first { $0.isTerminalFailure }
+        let failed = jobs.first { $0.requiresUrgentRetryAlert }
+        let hasMinorSkipped = jobs.contains { $0.isMinorSkippedCompletion }
         if status.globalPolicy == .paused, let suspended = paused ?? running ?? queued {
             return ("已暂停 · \(suspended.title)", suspended.progress)
         }
@@ -68,7 +84,8 @@ package enum JobQueuePresentation {
         if let failed { return ("需重试 · \(failed.title)", failed.progress) }
         if let queued { return ("排队中 · \(queued.title)", queued.progress) }
         if let paused { return ("已暂停 · \(paused.title)", paused.progress) }
-        return (status.globalPolicy == .paused ? "后台任务已暂停" : "已就绪", 1)
+        if status.globalPolicy == .paused { return ("后台任务已暂停", 1) }
+        return (hasMinorSkipped ? "已完成 · 少量跳过" : "已就绪", 1)
     }
 }
 

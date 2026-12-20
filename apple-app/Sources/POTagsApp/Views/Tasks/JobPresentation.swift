@@ -16,7 +16,8 @@ extension BackgroundJob {
     }
 
     var spokenProgress: String {
-        if isTerminalFailure { return failedItems > 0 ? "需重试，失败 \(failedItems) 项" : "需重试" }
+        if requiresUrgentRetryAlert { return failedItems > 0 ? "需重试，失败 \(failedItems) 项" : "需重试" }
+        if isMinorSkippedCompletion { return "已完成，跳过 \(failedItems) 项" }
         if status == .running, totalItems > 0 {
             let failure = failedItems > 0 ? "，失败 \(failedItems) 项" : ""
             return "运行中，已处理 \(processedItems) 项，共 \(totalItems) 项\(failure)"
@@ -24,12 +25,9 @@ extension BackgroundJob {
         return status.displayName
     }
 
-    var isHighFailureRate: Bool {
-        totalItems > 0 && Double(failedItems) / Double(totalItems) > 0.05
-    }
-
     var countLabel: String {
         if status == .failed { return failedItems > 0 ? "失败 \(failedItems) 项" : "需重试" }
+        if isMinorSkippedCompletion { return "\(processedItems) / \(totalItems) · 跳过 \(failedItems) 项" }
         if (status == .running || status == .queued), totalItems > 0 {
             return failedItems > 0
                 ? "\(processedItems) / \(totalItems) · \(failedItems) 跳过/失败"

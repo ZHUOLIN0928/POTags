@@ -301,12 +301,16 @@ public struct BackgroundTasksDetailView: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(POTagsTheme.iconRegular)
                         .foregroundStyle(Color.green)
+                } else if job.isMinorSkippedCompletion {
+                    Image(systemName: "checkmark.circle")
+                        .font(POTagsTheme.iconRegular)
+                        .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
                         Text(job.title)
                             .font(POTagsTheme.fontBodyStrong)
-                        Text(job.isTerminalFailure ? "需重试" : job.status.displayName)
+                        Text(job.requiresUrgentRetryAlert ? "需重试" : (job.isMinorSkippedCompletion ? "跳过 \(job.failedItems) 项" : job.status.displayName))
                             .font(POTagsTheme.fontMicro)
                             .foregroundStyle(statusPillColor(for: job, done: done))
                             .padding(.horizontal, 8)
@@ -345,7 +349,8 @@ public struct BackgroundTasksDetailView: View {
 
     private func statusPillColor(for job: BackgroundJob, done: Bool) -> Color {
         if job.status == .failed { return Color.red }
-        if job.isTerminalFailure { return Color.orange }
+        if job.requiresUrgentRetryAlert { return Color.orange }
+        if job.isMinorSkippedCompletion { return POTagsTheme.secondaryText(for: colorScheme) }
         if done { return Color.green }
         return POTagsTheme.secondaryText(for: colorScheme)
     }

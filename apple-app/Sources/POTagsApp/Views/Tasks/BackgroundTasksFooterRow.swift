@@ -21,7 +21,7 @@ public struct BackgroundTasksFooterRow: View {
         let stale = jobsState.statusUnavailable
         let paused = status.globalPolicy == .paused || (!jobsState.hasRunningOrQueuedJobs && jobsState.hasPausedJobs)
         let running = paused || stale ? nil : jobsState.runningJob
-        let failed = stale ? nil : status.jobs.first(where: { $0.isTerminalFailure })
+        let failed = stale ? nil : status.jobs.first(where: { $0.requiresUrgentRetryAlert })
         let summary = stale ? "状态未更新" : status.activeSummary
 
         Button {
@@ -144,6 +144,21 @@ private struct BackgroundTasksPopoverView: View {
                                                         ? Color.orange
                                                         : POTagsTheme.secondaryText(for: colorScheme))
                                             )
+                                    }
+                                    if job.isTerminalFailure, store.jobControlTarget(job) != nil {
+                                        let scope = store.jobScope
+                                        Button {
+                                            Task { await store.changeJob(job, retry: true, scope: scope) }
+                                        } label: {
+                                            Image(systemName: "arrow.clockwise")
+                                                .font(POTagsTheme.iconMicro)
+                                        }
+                                        .buttonStyle(GhostIconButtonStyle(size: 22, filledBackground: true))
+                                        .help("仅重试失败项")
+                                        .accessibilityLabel("重试「\(job.title)」失败项")
+                                        .disabled(status.globalPolicy == .paused
+                                                  || store.jobsState.statusUnavailable
+                                                  || store.jobsState.pendingJobIDs.contains(job.jobId))
                                     }
                                 }
                                 ProgressView(value: job.progress)

@@ -75,6 +75,33 @@ struct JobQueuePresentationTests {
         #expect(newAccepted)
     }
 
+    @Test("Completed jobs with minor skipped items stay calm instead of triggering an urgent retry alarm")
+    func minorSkippedCompletionDoesNotTriggerUrgentAlert() {
+        let minor = BackgroundJob(
+            jobId: "job-thumb", jobType: "thumbnail_gen", title: "离线缩略图生成",
+            status: .completed, schedulePolicy: .auto,
+            totalItems: 12018, processedItems: 12017, failedItems: 1,
+            currentItemLabel: "", updatedAt: "2026-12-20T13:00:00Z"
+        )
+        #expect(!minor.isFinishedSuccessfully)
+        #expect(minor.isTerminalFailure)
+        #expect(minor.isMinorSkippedCompletion)
+        #expect(!minor.requiresUrgentRetryAlert)
+        let minorStatus = JobsStatusResult(globalPolicy: .auto, overallProgress: 1, activeSummary: "", jobs: [minor])
+        #expect(JobQueuePresentation.summary(for: minorStatus).label == "已完成 · 少量跳过")
+
+        let severe = BackgroundJob(
+            jobId: "job-sem", jobType: "semantic_embed", title: "SigLIP2 开放语义向量",
+            status: .completed, schedulePolicy: .auto,
+            totalItems: 100, processedItems: 90, failedItems: 10,
+            currentItemLabel: "", updatedAt: "2026-12-20T13:00:00Z"
+        )
+        #expect(!severe.isMinorSkippedCompletion)
+        #expect(severe.requiresUrgentRetryAlert)
+        let severeStatus = JobsStatusResult(globalPolicy: .auto, overallProgress: 1, activeSummary: "", jobs: [severe])
+        #expect(JobQueuePresentation.summary(for: severeStatus).label == "需重试 · SigLIP2 开放语义向量")
+    }
+
     @Test("A pending newer read does not starve a slower but still current poll")
     func overlappingReads() {
         var order = JobRefreshOrder()
