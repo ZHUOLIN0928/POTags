@@ -311,6 +311,10 @@ public enum AppUpdateService {
             sleep 0.1
             i=$((i + 1))
         done
+        if kill -0 "$PID" 2>/dev/null; then
+            kill -TERM "$PID" >/dev/null 2>&1 || true
+            sleep 0.5
+        fi
         /usr/bin/pkill -TERM -x potagsd >/dev/null 2>&1 || true
 
         rm -rf "$BACKUP_APP"
@@ -325,7 +329,7 @@ public enum AppUpdateService {
         fi
 
         rm -rf "$BACKUP_APP" "$ARCHIVE_FILE" "$STAGING_DIR"
-        /usr/bin/open "$TARGET_APP"
+        /usr/bin/open -n "$TARGET_APP"
         rm -f "$0"
         """
     }

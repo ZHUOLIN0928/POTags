@@ -113,8 +113,24 @@ public final class BackgroundResidencyController: NSObject, NSMenuDelegate {
         }
     }
 
+    /// 供原生自更新器调用：标记显式退出并立即关闭所有附着弹窗，防止 SwiftUI `.sheet` 阻断 `NSApp.terminate`。
+    public func markExplicitQuitForSelfUpdate() {
+        isQuittingExplicitly = true
+        removeStatusItem()
+        for window in NSApp.windows {
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet)
+            }
+        }
+    }
+
     /// 供 `applicationShouldTerminate` 调用：若通过 `⌘Q` 直接退出，异步刷盘断点并优雅停掉托管 `potagsd` 后放行退出。
     public func prepareForApplicationTermination() -> NSApplication.TerminateReply {
+        for window in NSApp.windows {
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet)
+            }
+        }
         if isQuittingExplicitly {
             return .terminateNow
         }

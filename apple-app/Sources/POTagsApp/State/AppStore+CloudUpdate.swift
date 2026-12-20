@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import POTagsCore
 
@@ -121,10 +122,15 @@ public extension AppStore {
                 archiveURL: archiveURL,
                 currentBundleURL: Bundle.main.bundleURL
             ) { [weak self] in
-                self?.cancelBackgroundWorkers()
+                self?.cloudState.showUpdateSheet = false
+                self?.cancelBackgroundWorkersForShutdown()
                 LibraryWindowRegistry.shared.terminateSecondaryDaemons()
                 self?.daemonProcess.terminateManagedDaemon()
+                BackgroundResidencyController.shared.markExplicitQuitForSelfUpdate()
                 NSApp.terminate(nil)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    Darwin.exit(0)
+                }
             }
         } catch {
             cloudState.updatePhase = .error(error.localizedDescription)
