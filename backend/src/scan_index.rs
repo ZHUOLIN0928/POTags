@@ -163,6 +163,15 @@ pub(crate) fn reconcile(
         if old.missing {
             recovered += 1;
         }
+        if crate::payload_hash::matches_existing_payload_hash(tx, &old.id, &f.path)? {
+            let now = crate::db::Database::now();
+            tx.prepare_cached(
+                "UPDATE file_instances SET byte_size=?1, mtime_ns=?2, quick_hash=?3,
+                 hash_state='verified', last_verified_at=?4 WHERE file_id=?5",
+            )?
+            .execute(params![f.byte_size, f.mtime_ns, f.quick_hash, now, old.id])?;
+            continue;
+        }
         modified += tx
             .prepare_cached(
                 "UPDATE file_instances SET byte_size=?1, mtime_ns=?2, quick_hash=?3,

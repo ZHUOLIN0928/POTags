@@ -71,7 +71,8 @@ public extension AppStore {
         let trimmed = rawNote.trimmingCharacters(in: .whitespacesAndNewlines)
         let payload: JSONValue = .object([
             "action": .string("set_note"),
-            "note": .string(trimmed)
+            "note": .string(trimmed),
+            "embed_exif": .bool(preferences.embedNotesToPhotos)
         ])
         _ = await performUserTagMutation(asset: asset, payload: payload)
         showToast(trimmed.isEmpty ? "已清空照片备注" : "已保存备注并更新搜索索引")

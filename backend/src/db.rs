@@ -258,6 +258,15 @@ CREATE TABLE IF NOT EXISTS analysis_fts_rowid (
     asset_id TEXT PRIMARY KEY,
     fts_rowid INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS analysis_payload_hashes (
+    file_id TEXT PRIMARY KEY,
+    asset_id TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    hash_kind TEXT NOT NULL DEFAULT 'full',
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_payload_hashes_hash ON analysis_payload_hashes(payload_hash);
+CREATE INDEX IF NOT EXISTS idx_payload_hashes_asset ON analysis_payload_hashes(asset_id);
 ";
 
 pub struct Database {

@@ -736,15 +736,26 @@ public struct ExportCreateParams: Codable, Sendable, Equatable {
 public struct ExportCreateResult: Codable, Sendable, Equatable {
     public let jobId: String
     public let exportId: String
+    public let recoveryKey: String?
+    public let archivePath: String?
 
     enum CodingKeys: String, CodingKey {
         case jobId = "job_id"
         case exportId = "export_id"
+        case recoveryKey = "recovery_key"
+        case archivePath = "archive_path"
     }
 
-    public init(jobId: String, exportId: String) {
+    public init(
+        jobId: String,
+        exportId: String,
+        recoveryKey: String? = nil,
+        archivePath: String? = nil
+    ) {
         self.jobId = jobId
         self.exportId = exportId
+        self.recoveryKey = recoveryKey
+        self.archivePath = archivePath
     }
 }
 

@@ -248,6 +248,9 @@ public final class AppPreferences {
     public var enableXMPSidecar: Bool {
         didSet { defaults.set(enableXMPSidecar, forKey: Key.enableXMPSidecar) }
     }
+    public var embedNotesToPhotos: Bool {
+        didSet { defaults.set(embedNotesToPhotos, forKey: Key.embedNotesToPhotos) }
+    }
     public var stripLocationOnExport: Bool {
         didSet { defaults.set(stripLocationOnExport, forKey: Key.stripLocationOnExport) }
     }
@@ -363,6 +366,7 @@ public final class AppPreferences {
         self.defaultExportDir = defaults.string(forKey: Key.defaultExportDir) ?? POTagsFormatters.defaultExportDirectory()
         self.defaultExportMode = defaults.string(forKey: Key.defaultExportMode).flatMap(ExportMode.init(rawValue:)) ?? .filesOnly
         self.enableXMPSidecar = defaults.object(forKey: Key.enableXMPSidecar) as? Bool ?? true
+        self.embedNotesToPhotos = defaults.object(forKey: Key.embedNotesToPhotos) as? Bool ?? true
         self.stripLocationOnExport = defaults.object(forKey: Key.stripLocationOnExport) as? Bool ?? false
 
         self.externalModelDir = defaults.string(forKey: Key.externalModelDir) ?? POTagsFormatters.defaultExtensionsDirectory()
@@ -409,6 +413,7 @@ public final class AppPreferences {
         static let defaultExportDir = "potags.pref.defaultExportDir"
         static let defaultExportMode = "potags.pref.defaultExportMode"
         static let enableXMPSidecar = "potags.pref.enableXMPSidecar"
+        static let embedNotesToPhotos = "potags.pref.embedNotesToPhotos"
         static let stripLocationOnExport = "potags.pref.stripLocationOnExport"
         static let externalModelDir = "potags.pref.externalModelDir"
         static let enableSensitiveContentBlur = "potags.pref.enableSensitiveContentBlur"

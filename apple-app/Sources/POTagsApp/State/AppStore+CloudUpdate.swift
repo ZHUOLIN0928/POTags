@@ -87,7 +87,7 @@ public extension AppStore {
         guard !cloudState.updatePhase.isBusy else { return }
 
         guard cloudState.isUpdateSigned else {
-            cloudState.updatePhase = .error(AppUpdateError.unsignedRelease.localizedDescription ?? "未签名版本")
+            cloudState.updatePhase = .error(AppUpdateError.unsignedRelease.localizedDescription)
             return
         }
 

@@ -34,6 +34,7 @@ public struct ExportSheetView: View {
     @ViewState private var restorePassphrase: String = ""
     @ViewState private var inlineError: String?
     @ViewState private var isSubmitting: Bool = false
+    @ViewState private var pendingRecovery: (key: String, archivePath: String?)?
     @FocusState private var focusedField: String?
 
     public init(store: AppStore) {
@@ -59,6 +60,38 @@ public struct ExportSheetView: View {
     }
 
     public var body: some View {
+        Group {
+            if let recovery = pendingRecovery {
+                ExportRecoveryKeyCard(
+                    recoveryKey: recovery.key,
+                    archivePath: recovery.archivePath,
+                    onDismiss: { dismiss() }
+                )
+            } else {
+                mainSheetContent
+            }
+        }
+        .sheet(isPresented: $showResumableExport) { ResumableExportSheet(store: store) }
+        .frame(width: 520, height: 550)
+        .background(POTagsTheme.canvas(for: colorScheme))
+        .onAppear {
+            activeTab = store.exportInitialTab
+            selectedMode = store.preferences.defaultExportMode
+            exportTargetPath = store.preferences.defaultExportDir
+            if selectedIdsInCurrentView.isEmpty && !store.assets.isEmpty {
+                exportAllVisible = true
+            }
+        }
+        .interactiveDismissDisabled(isSubmitting || pendingRecovery != nil)
+        .onDisappear {
+            passphrase = ""
+            passphraseConfirm = ""
+            restorePassphrase = ""
+            pendingRecovery = nil
+        }
+    }
+
+    private var mainSheetContent: some View {
         VStack(spacing: 0) {
             HStack {
                 Text("导出")
@@ -136,23 +169,6 @@ public struct ExportSheetView: View {
             .padding(.horizontal, 24)
             .padding(.vertical, 16)
         }
-        .sheet(isPresented: $showResumableExport) { ResumableExportSheet(store: store) }
-        .frame(width: 520, height: 550)
-        .background(POTagsTheme.canvas(for: colorScheme))
-        .onAppear {
-            activeTab = store.exportInitialTab
-            selectedMode = store.preferences.defaultExportMode
-            exportTargetPath = store.preferences.defaultExportDir
-            if selectedIdsInCurrentView.isEmpty && !store.assets.isEmpty {
-                exportAllVisible = true
-            }
-        }
-        .interactiveDismissDisabled(isSubmitting)
-        .onDisappear {
-            passphrase = ""
-            passphraseConfirm = ""
-            restorePassphrase = ""
-        }
     }
 
     private var exportContent: some View {
@@ -218,6 +234,11 @@ public struct ExportSheetView: View {
                         .focused($focusedField, equals: "p2")
                         .padding(12)
                         .potagsFieldChrome(isFocused: focusedField == "p2", cornerRadius: 12)
+                    Text("抗量子流式加密（不压缩）· 导出后自动生成恢复密钥")
+                        .font(POTagsTheme.fontCaption)
+                        .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 4)
                 }
                 .transition(.opacity)
             }
@@ -266,7 +287,7 @@ public struct ExportSheetView: View {
                 }
             }
             do {
-                _ = try await store.activeClient.exportCreate(
+                let result = try await store.activeClient.exportCreate(
                     ExportCreateParams(
                         libraryId: store.activeLibraryId,
                         assetIds: targetAssetIds,
@@ -278,6 +299,14 @@ public struct ExportSheetView: View {
                 await store.refreshJobs()
                 store.ensureJobTickerRunning()
                 store.recordFeatureUsage(.exportRun)
+                if selectedMode == .encryptedArchive, let key = result.recoveryKey, !key.isEmpty {
+                    passphrase = ""
+                    passphraseConfirm = ""
+                    withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                        pendingRecovery = (key: key, archivePath: result.archivePath)
+                    }
+                    return
+                }
                 store.showToast("已开始导出 \(targetAssetIds.count) 项")
                 dismiss()
             } catch {

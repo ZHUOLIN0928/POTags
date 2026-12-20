@@ -162,3 +162,55 @@ bool potags_crop_multi(const char *path, uint32_t *size, size_t count, const uin
         return all_ok;
     }
 }
+
+bool potags_write_image_note(const char *src_path, const char *dst_path, const char *note_utf8) {
+    @autoreleasepool {
+        if (!src_path || !dst_path) return false;
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL(src_path), NULL);
+        if (!src) return false;
+        CFStringRef uti = CGImageSourceGetType(src);
+        if (!uti) { CFRelease(src); return false; }
+        CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)fileURL(dst_path), uti, 1, NULL);
+        if (!dst) { CFRelease(src); return false; }
+
+        CGImageMetadataRef existing = CGImageSourceCopyMetadataAtIndex(src, 0, NULL);
+        CGMutableImageMetadataRef meta = existing ? CGImageMetadataCreateMutableCopy(existing) : CGImageMetadataCreateMutable();
+        if (existing) CFRelease(existing);
+        if (!meta) { CFRelease(dst); CFRelease(src); return false; }
+
+        CGImageMetadataRegisterNamespaceForPrefix(meta, kCGImageMetadataNamespaceDublinCore, kCGImageMetadataPrefixDublinCore, NULL);
+        CGImageMetadataRegisterNamespaceForPrefix(meta, kCGImageMetadataNamespaceTIFF, kCGImageMetadataPrefixTIFF, NULL);
+        CGImageMetadataRegisterNamespaceForPrefix(meta, kCGImageMetadataNamespaceExif, kCGImageMetadataPrefixExif, NULL);
+
+        NSString *note = note_utf8 ? [NSString stringWithUTF8String:note_utf8] : @"";
+        BOOL clearing = (note.length == 0);
+        if (clearing) {
+            CGImageMetadataRemoveTagWithPath(meta, NULL, CFSTR("dc:description"));
+            CGImageMetadataRemoveTagWithPath(meta, NULL, CFSTR("tiff:ImageDescription"));
+            CGImageMetadataRemoveTagWithPath(meta, NULL, CFSTR("exif:UserComment"));
+        } else {
+            CFStringRef cfNote = (__bridge CFStringRef)note;
+            CGImageMetadataRemoveTagWithPath(meta, NULL, CFSTR("dc:description"));
+            CGImageMetadataSetValueMatchingImageProperty(meta, kCGImagePropertyIPTCDictionary, kCGImagePropertyIPTCCaptionAbstract, cfNote);
+            CGImageMetadataSetValueMatchingImageProperty(meta, kCGImagePropertyTIFFDictionary, kCGImagePropertyTIFFImageDescription, cfNote);
+            CGImageMetadataSetValueMatchingImageProperty(meta, kCGImagePropertyExifDictionary, kCGImagePropertyExifUserComment, cfNote);
+        }
+
+        // Lossless metadata rewrite: copy compressed image data directly without re-encoding pixels.
+        // Clearing uses merge=@NO against our mutable copy so removed rdf:Alt tags do not linger.
+        NSDictionary *opts = @{
+            (id)kCGImageDestinationMetadata: (__bridge id)meta,
+            (id)kCGImageDestinationMergeMetadata: clearing ? @NO : @YES
+        };
+        CFErrorRef err = NULL;
+        bool ok = CGImageDestinationCopyImageSource(dst, src, (__bridge CFDictionaryRef)opts, &err);
+        if (!ok && err) {
+            NSLog(@"[potags_write_image_note] failed: %@", (__bridge NSError *)err);
+        }
+        if (err) CFRelease(err);
+        CFRelease(meta);
+        CFRelease(dst);
+        CFRelease(src);
+        return ok;
+    }
+}

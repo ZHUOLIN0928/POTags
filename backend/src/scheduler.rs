@@ -37,12 +37,14 @@ impl Engine {
             return Ok(0);
         }
         let workers = runtime_performance_config().worker_concurrency.clamp(1, 8).min(files.len());
-        let computed = run_parallel(&files, workers, |(_, path)| scanner::full_blake3(path));
+        let computed = run_parallel(&files, workers, |(_, path)| {
+            (scanner::full_blake3(path), crate::payload_hash::payload_blake3(path).ok())
+        });
         let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = db.tx()?;
         let now = Database::now();
         let mut promoted_vault = false;
-        for (file_id, hash) in computed {
+        for (file_id, (hash, payload)) in computed {
             let Some((old, role)) = tx
                 .query_row(
                     "SELECT asset_id, role FROM file_instances WHERE file_id = ?1 AND hash_state = 'pending'",
@@ -54,8 +56,15 @@ impl Engine {
                 continue;
             };
             let failed = if let Ok(hash) = hash {
-                if role == "primary" && old.starts_with("temp:") {
-                    promoted_vault |= promote_asset_id(&tx, &old, &format!("b3:{hash}"), &now)?;
+                let aid = if role == "primary" && old.starts_with("temp:") {
+                    let target = crate::payload_hash::pick_canonical_id(&tx, library_id, &hash, payload.as_ref())?;
+                    promoted_vault |= promote_asset_id(&tx, &old, &target, &now)?;
+                    target
+                } else {
+                    old
+                };
+                if let Some(ref ph) = payload {
+                    crate::payload_hash::store_payload_hash(&tx, &file_id, &aid, ph, &now)?;
                 }
                 tx.execute(
                     "UPDATE file_instances SET blake3_hash = ?1, hash_state = 'verified', last_verified_at = ?2 WHERE file_id = ?3",
@@ -391,7 +400,7 @@ fn promote_asset_id(tx: &Transaction<'_>, old: &str, canonical: &str, now: &str)
     for table in [
         "asset_signals", "album_assets", "analysis_face_observations", "analysis_face_rejections",
         "analysis_semantic_vectors", "analysis_media_fingerprints",
-        "analysis_capability_state", "analysis_video_segments", "analysis_video_transcripts", "analysis_user_tags", "analysis_vault_entries",
+        "analysis_capability_state", "analysis_video_segments", "analysis_video_transcripts", "analysis_user_tags", "analysis_vault_entries", "analysis_payload_hashes",
     ] {
         tx.execute(&format!("UPDATE OR IGNORE {table} SET asset_id = ?1 WHERE asset_id = ?2"), params![canonical, old])?;
     }

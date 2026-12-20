@@ -38,6 +38,8 @@ pub fn apply_user_tag_action(
         })
         .unwrap_or_default();
     let note = payload.get("note").and_then(Value::as_str).map(str::trim);
+    let embed_exif = payload.get("embed_exif").and_then(Value::as_bool).unwrap_or(true);
+    let mut note_to_embed: Option<&str> = None;
     let library_id: String = tx.query_row(
         "SELECT origin_library_id FROM logical_assets WHERE asset_id = ?1",
         [asset_id],
@@ -60,6 +62,7 @@ pub fn apply_user_tag_action(
             }
             if let Some(note_text) = note {
                 upsert_note(tx, asset_id, note_text, now)?;
+                note_to_embed = Some(note_text);
             }
         }
         "remove" => {
@@ -89,7 +92,9 @@ pub fn apply_user_tag_action(
             strip_rejected_from_auto_tags_signal(tx, asset_id, &tags, now)?;
         }
         "set_note" => {
-            upsert_note(tx, asset_id, note.ok_or_else(|| anyhow!("INVALID_PARAMS"))?, now)?;
+            let note_text = note.ok_or_else(|| anyhow!("INVALID_PARAMS"))?;
+            upsert_note(tx, asset_id, note_text, now)?;
+            note_to_embed = Some(note_text);
         }
         _ => return Err(anyhow!("INVALID_PARAMS")),
     }
@@ -100,8 +105,23 @@ pub fn apply_user_tag_action(
     }
     sync_user_tags_signal(tx, asset_id, now)?;
     rebuild_asset_tags_fts(tx, asset_id)?;
+    let note_embedded = if embed_exif {
+        if let Some(note_text) = note_to_embed {
+            match crate::payload_hash::sync_note_to_primary_photo(tx, asset_id, note_text, now) {
+                Ok(ok) => ok,
+                Err(err) => {
+                    eprintln!("POTags note embed skipped for {asset_id}: {err}");
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
-    Ok(json!({ "action": action, "asset_id": asset_id, "prototypes": prototypes }))
+    Ok(json!({ "action": action, "asset_id": asset_id, "prototypes": prototypes, "note_embedded": note_embedded }))
 }
 
 fn upsert_note(tx: &Transaction<'_>, asset_id: &str, note_text: &str, now: &str) -> Result<()> {

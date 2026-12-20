@@ -51,7 +51,7 @@ struct ExportRestorePane: View {
             .buttonStyle(SubtleCardButtonStyle(cornerRadius: 12))
             .help(restoreDir)
 
-            SecureField("输入解密口令", text: $restorePassphrase)
+            SecureField("输入解密口令或恢复密钥（POTAGS-REC-…）", text: $restorePassphrase)
                 .textFieldStyle(.plain)
                 .font(POTagsTheme.fontBody)
                 .focused(focusedField, equals: "r1")

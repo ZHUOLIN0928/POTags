@@ -1,0 +1,1477 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; connect-src 'none';">
+<title>POTags 离线解密器 · POTAGSENC4</title>
+<script>
+(function(){
+  try {
+    var saved = localStorage.getItem('potags_dec_theme');
+    var dark = saved ? saved === 'dark' : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  } catch (e) {}
+})();
+</script>
+<style>
+:root {
+  --bg: #ffffff;
+  --surface: #f5f5f7;
+  --surface-2: #ececef;
+  --text: #1d1d1f;
+  --text-2: #6e6e73;
+  --text-3: #86868b;
+  --line: rgba(0, 0, 0, 0.08);
+  --line-strong: rgba(0, 0, 0, 0.14);
+  --btn-bg: #1d1d1f;
+  --btn-fg: #ffffff;
+  --accent: #0071e3;
+  --danger: #b42318;
+  --danger-bg: rgba(180, 35, 24, 0.07);
+  --ok: #1b6e35;
+  --ok-bg: rgba(27, 110, 53, 0.08);
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --ease: cubic-bezier(0.23, 1, 0.32, 1);
+}
+[data-theme="dark"] {
+  --bg: #000000;
+  --surface: #151517;
+  --surface-2: #1f1f22;
+  --text: #f5f5f7;
+  --text-2: #a1a1a6;
+  --text-3: #6e6e73;
+  --line: rgba(255, 255, 255, 0.09);
+  --line-strong: rgba(255, 255, 255, 0.16);
+  --btn-bg: #f5f5f7;
+  --btn-fg: #000000;
+  --accent: #409cff;
+  --danger: #ff7a70;
+  --danger-bg: rgba(255, 122, 112, 0.12);
+  --ok: #5cd685;
+  --ok-bg: rgba(92, 214, 133, 0.1);
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  line-height: 1.6;
+}
+body { min-height: 100vh; padding: 0 20px 80px; }
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 18px 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border-bottom: 1px solid var(--line);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+  font-size: 14px;
+  letter-spacing: -0.01em;
+}
+.brand-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  display: grid;
+  place-items: center;
+  color: var(--text);
+}
+.pill {
+  appearance: none;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font: 500 12px/1 var(--font-sans);
+  padding: 7px 13px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background 180ms var(--ease), transform 140ms var(--ease);
+}
+.pill:hover { background: var(--surface-2); }
+.pill:active { transform: scale(0.97); }
+.pill:focus-visible, button:focus-visible, input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+main { max-width: 720px; margin: 0 auto; padding-top: 40px; }
+h1 {
+  margin: 0;
+  font-size: clamp(26px, 4.2vw, 34px);
+  font-weight: 600;
+  letter-spacing: -0.032em;
+  line-height: 1.18;
+}
+.subtitle {
+  margin: 10px 0 0;
+  color: var(--text-2);
+  font-size: 14px;
+  max-width: 56ch;
+}
+.offline-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 14px;
+  font-size: 12px;
+  color: var(--text-2);
+  background: var(--surface);
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+.section { margin-top: 28px; }
+.dropzone {
+  border: 1.5px dashed var(--line-strong);
+  background: var(--surface);
+  border-radius: 18px;
+  padding: 36px 24px;
+  text-align: center;
+  cursor: pointer;
+  transition: background 180ms var(--ease), border-color 180ms var(--ease), transform 180ms var(--ease);
+}
+.dropzone:hover, .dropzone.drag {
+  background: var(--surface-2);
+  border-color: var(--text-2);
+}
+.dropzone svg { color: var(--text-2); margin-bottom: 10px; }
+.dropzone-title { font-size: 15px; font-weight: 500; }
+.dropzone-hint { font-size: 12.5px; color: var(--text-3); margin-top: 4px; }
+.hidden { display: none !important; }
+.panel {
+  background: var(--surface);
+  border-radius: 16px;
+  padding: 18px 20px;
+}
+.meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 14px 18px;
+  font-variant-numeric: tabular-nums;
+}
+.meta-k { font-size: 11.5px; color: var(--text-3); letter-spacing: 0.01em; }
+.meta-v { font-size: 13px; font-weight: 500; margin-top: 2px; word-break: break-word; }
+.mono { font-family: var(--font-mono); font-size: 12.5px; }
+.field-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+  font-weight: 500;
+  margin-bottom: 8px;
+}
+.badge {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-2);
+  background: var(--surface);
+  padding: 2px 9px;
+  border-radius: 999px;
+}
+.badge.ok { color: var(--ok); background: var(--ok-bg); }
+.badge.err { color: var(--danger); background: var(--danger-bg); }
+.input-row {
+  display: flex;
+  gap: 10px;
+  align-items: stretch;
+}
+input[type="text"], input[type="password"] {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--text);
+  border-radius: 12px;
+  padding: 11px 14px;
+  font: 400 14px/1.4 var(--font-mono);
+  transition: border-color 160ms var(--ease);
+}
+input:hover { border-color: var(--text-3); }
+.cta {
+  appearance: none;
+  border: none;
+  background: var(--btn-bg);
+  color: var(--btn-fg);
+  font: 500 14px/1 var(--font-sans);
+  padding: 0 22px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 160ms var(--ease), transform 140ms var(--ease);
+}
+.cta:hover:not(:disabled) { opacity: 0.88; }
+.cta:active:not(:disabled) { transform: scale(0.97); }
+.cta:disabled { opacity: 0.4; cursor: not-allowed; }
+.progress-wrap { margin-top: 16px; }
+.progress-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--text-2);
+  margin-bottom: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.progress-track {
+  height: 4px;
+  background: var(--surface-2);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.progress-bar {
+  height: 100%;
+  width: 0%;
+  background: var(--text);
+  border-radius: 999px;
+  transition: width 160ms var(--ease);
+}
+.notice {
+  margin-top: 14px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  font-size: 13px;
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+.result-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.result-title { font-size: 18px; font-weight: 600; letter-spacing: -0.02em; }
+.result-stats { font-size: 12.5px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.file-list { margin-top: 8px; }
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+}
+.file-row:last-child { border-bottom: none; }
+.thumb {
+  width: 52px;
+  height: 52px;
+  border-radius: 10px;
+  object-fit: cover;
+  background: var(--surface-2);
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  color: var(--text-3);
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+.file-info { flex: 1; min-width: 0; }
+.file-name { font-size: 13.5px; font-weight: 500; word-break: break-all; }
+.file-meta { font-size: 12px; color: var(--text-2); margin-top: 2px; font-variant-numeric: tabular-nums; }
+.chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.chip {
+  font-size: 11px;
+  color: var(--text-2);
+  background: var(--surface);
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+.row-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.foot-note {
+  margin-top: 40px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--text-3);
+}
+@media (max-width: 560px) {
+  .input-row { flex-direction: column; }
+  .cta { padding: 12px 22px; }
+  .file-row { align-items: flex-start; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+    </span>
+    <span>POTags 离线解密器</span>
+  </div>
+  <button id="themeBtn" class="pill" type="button" aria-label="切换明暗外观">
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+    <span id="themeLabel">外观</span>
+  </button>
+</header>
+
+<main>
+  <h1>POTAGSENC4 离线解密</h1>
+  <p class="subtitle">在本地浏览器内存中验证并解开 4 级后量子流式加密归档。无网络请求、无外部脚本，文件不会离开本机。</p>
+  <div class="offline-tag">
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+    <span>CSP connect-src 'none' · Argon2id + BLAKE3 + XChaCha20-Poly1305</span>
+  </div>
+
+  <section class="section">
+    <div id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="选择或拖入加密归档文件">
+      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+      <div class="dropzone-title" id="dropTitle">拖入 .potagsenc 归档文件，或点击选择</div>
+      <div class="dropzone-hint" id="dropHint">支持 POTAGSENC4 开放格式（零压缩流式分块）</div>
+    </div>
+    <input id="fileInput" type="file" class="hidden" accept=".potagsenc,.bin,*/*">
+  </section>
+
+  <section id="headerSection" class="section hidden">
+    <div class="panel">
+      <div class="meta-grid" id="metaGrid"></div>
+    </div>
+  </section>
+
+  <section id="unlockSection" class="section hidden">
+    <label class="field-label" for="secretInput">
+      <span>口令或恢复密钥（POTAGS-REC-...）</span>
+      <span id="detectBadge" class="badge">等待输入</span>
+    </label>
+    <div class="input-row">
+      <input id="secretInput" type="password" placeholder="输入加密口令，或粘贴 256 位恢复密钥" autocomplete="off" spellcheck="false">
+      <button id="toggleVisBtn" class="pill" type="button" style="border-radius:12px;">显示</button>
+      <button id="decryptBtn" class="cta" type="button">解密并解包</button>
+    </div>
+    <div id="progressWrap" class="progress-wrap hidden">
+      <div class="progress-head">
+        <span id="progressStage">准备中</span>
+        <span id="progressPct">0%</span>
+      </div>
+      <div class="progress-track"><div id="progressBar" class="progress-bar"></div></div>
+    </div>
+    <div id="errorBox" class="notice hidden" role="alert"></div>
+  </section>
+
+  <section id="resultSection" class="section hidden">
+    <div class="result-head">
+      <div>
+        <div class="result-title" id="resultTitle">归档已解开</div>
+        <div class="result-stats" id="resultStats"></div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button id="downloadManifestBtn" class="pill hidden" type="button">导出清单 JSON</button>
+        <button id="downloadAllBtn" class="cta" type="button" style="padding:9px 18px;font-size:13px;">下载全部文件</button>
+      </div>
+    </div>
+    <div id="fileList" class="file-list"></div>
+  </section>
+
+  <p class="foot-note">本文件可独立保存至本地双击打开（file://）或静态托管。算法：Argon2id（RFC 9106 v1.3）、BLAKE3（256 位标准摘要）、XChaCha20-Poly1305（RFC 8439 + draft-irtf-cfrg-xchacha）。</p>
+</main>
+
+<script>
+(function (root) {
+  'use strict';
+
+  var MAGIC_V4 = new Uint8Array([80,79,84,65,71,83,69,78,67,52,10]); // "POTAGSENC4\n"
+  var DELIM_V4 = new Uint8Array([10,45,45,45,10]); // "\n---\n"
+  var REC_CHK_DOMAIN = new TextEncoder().encode('potags-rec-chk:');
+  var REC_KDF_DOMAIN = new TextEncoder().encode('potags-enc4-recovery-key-v1:');
+  var utf8Enc = new TextEncoder();
+  var utf8Dec = new TextDecoder('utf-8', { fatal: false });
+
+  function u32le(b, o) {
+    return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+  }
+  function putU32le(b, o, v) {
+    b[o] = v & 255; b[o + 1] = (v >>> 8) & 255; b[o + 2] = (v >>> 16) & 255; b[o + 3] = (v >>> 24) & 255;
+  }
+  function rotl32(x, n) { return ((x << n) | (x >>> (32 - n))) >>> 0; }
+  function rotr32(x, n) { return ((x >>> n) | (x << (32 - n))) >>> 0; }
+  function concatBytes(parts) {
+    var total = 0, i;
+    for (i = 0; i < parts.length; i++) total += parts[i].length;
+    var out = new Uint8Array(total), pos = 0;
+    for (i = 0; i < parts.length; i++) { out.set(parts[i], pos); pos += parts[i].length; }
+    return out;
+  }
+  function hexToBytes(hex) {
+    if (typeof hex !== 'string' || (hex.length & 1) !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) {
+      throw new Error('INVALID_HEX');
+    }
+    var out = new Uint8Array(hex.length / 2);
+    for (var i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+    return out;
+  }
+  function bytesToHex(b) {
+    var s = '';
+    for (var i = 0; i < b.length; i++) s += (b[i] < 16 ? '0' : '') + b[i].toString(16);
+    return s;
+  }
+  function eqBytes(a, b) {
+    if (a.length !== b.length) return false;
+    var d = 0;
+    for (var i = 0; i < a.length; i++) d |= a[i] ^ b[i];
+    return d === 0;
+  }
+  function zeroize(a) { if (a && a.fill) a.fill(0); }
+
+  // =========================================================================
+  // BLAKE3 (standard hash mode, 32-byte digest, arbitrary length)
+  // =========================================================================
+  var B3_IV = new Uint32Array([
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+  ]);
+  var B3_PERM = [2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8];
+  var B3_CHUNK_START = 1, B3_CHUNK_END = 2, B3_PARENT = 4, B3_ROOT = 8;
+
+  function b3G(s, a, b, c, d, mx, my) {
+    s[a] = (s[a] + s[b] + mx) >>> 0;
+    s[d] = rotr32(s[d] ^ s[a], 16);
+    s[c] = (s[c] + s[d]) >>> 0;
+    s[b] = rotr32(s[b] ^ s[c], 12);
+    s[a] = (s[a] + s[b] + my) >>> 0;
+    s[d] = rotr32(s[d] ^ s[a], 8);
+    s[c] = (s[c] + s[d]) >>> 0;
+    s[b] = rotr32(s[b] ^ s[c], 7);
+  }
+  function b3Round(s, m) {
+    b3G(s, 0, 4, 8, 12, m[0], m[1]); b3G(s, 1, 5, 9, 13, m[2], m[3]);
+    b3G(s, 2, 6, 10, 14, m[4], m[5]); b3G(s, 3, 7, 11, 15, m[6], m[7]);
+    b3G(s, 0, 5, 10, 15, m[8], m[9]); b3G(s, 1, 6, 11, 12, m[10], m[11]);
+    b3G(s, 2, 7, 8, 13, m[12], m[13]); b3G(s, 3, 4, 9, 14, m[14], m[15]);
+  }
+  function b3Compress(cv, block, blockLen, counterLo, counterHi, flags) {
+    var m = new Uint32Array(16), t = new Uint32Array(16), i;
+    for (i = 0; i < 16; i++) m[i] = u32le(block, i * 4);
+    var s = new Uint32Array(16);
+    for (i = 0; i < 8; i++) s[i] = cv[i];
+    s[8] = B3_IV[0]; s[9] = B3_IV[1]; s[10] = B3_IV[2]; s[11] = B3_IV[3];
+    s[12] = counterLo >>> 0; s[13] = counterHi >>> 0;
+    s[14] = blockLen >>> 0; s[15] = flags >>> 0;
+    for (var r = 0; r < 7; r++) {
+      b3Round(s, m);
+      if (r < 6) {
+        for (i = 0; i < 16; i++) t[i] = m[B3_PERM[i]];
+        m.set(t);
+      }
+    }
+    for (i = 0; i < 8; i++) {
+      s[i] = (s[i] ^ s[i + 8]) >>> 0;
+      s[i + 8] = (s[i + 8] ^ cv[i]) >>> 0;
+    }
+    return s;
+  }
+  function b3WordsToBytes(w, n) {
+    var out = new Uint8Array(n);
+    for (var i = 0; i < n; i++) out[i] = (w[i >>> 2] >>> ((i & 3) * 8)) & 255;
+    return out;
+  }
+  function b3ParentOutput(left, right) {
+    var block = new Uint8Array(64);
+    for (var i = 0; i < 8; i++) { putU32le(block, i * 4, left[i]); putU32le(block, 32 + i * 4, right[i]); }
+    return { cv: B3_IV, block: block, blockLen: 64, cLo: 0, cHi: 0, flags: B3_PARENT };
+  }
+  function blake3(input) {
+    var stack = [];
+    var chunkIdx = 0;
+    var offset = 0;
+    var remaining = input.length;
+    var block = new Uint8Array(64);
+    function pushCv(cv, totalChunks) {
+      var c = totalChunks;
+      while ((c & 1) === 0) {
+        var left = stack.pop();
+        var po = b3ParentOutput(left, cv);
+        var out = b3Compress(po.cv, po.block, po.blockLen, po.cLo, po.cHi, po.flags);
+        cv = out.subarray(0, 8);
+        c >>>= 1;
+      }
+      stack.push(new Uint32Array(cv));
+    }
+    while (remaining > 1024) {
+      var cv = new Uint32Array(B3_IV);
+      var cLo = chunkIdx >>> 0, cHi = Math.floor(chunkIdx / 0x100000000) >>> 0;
+      for (var bi = 0; bi < 16; bi++) {
+        block.set(input.subarray(offset, offset + 64));
+        offset += 64;
+        var fl = (bi === 0 ? B3_CHUNK_START : 0) | (bi === 15 ? B3_CHUNK_END : 0);
+        cv = b3Compress(cv, block, 64, cLo, cHi, fl).subarray(0, 8);
+      }
+      chunkIdx++;
+      remaining -= 1024;
+      pushCv(cv, chunkIdx);
+    }
+    var lastCv = new Uint32Array(B3_IV);
+    var lcLo = chunkIdx >>> 0, lcHi = Math.floor(chunkIdx / 0x100000000) >>> 0;
+    var blocks = 0;
+    while (remaining > 64) {
+      block.set(input.subarray(offset, offset + 64));
+      offset += 64;
+      remaining -= 64;
+      var fl2 = blocks === 0 ? B3_CHUNK_START : 0;
+      lastCv = b3Compress(lastCv, block, 64, lcLo, lcHi, fl2).subarray(0, 8);
+      blocks++;
+    }
+    block.fill(0);
+    if (remaining > 0) block.set(input.subarray(offset, offset + remaining));
+    var outObj = {
+      cv: lastCv,
+      block: block,
+      blockLen: remaining,
+      cLo: lcLo,
+      cHi: lcHi,
+      flags: (blocks === 0 ? B3_CHUNK_START : 0) | B3_CHUNK_END
+    };
+    while (stack.length > 0) {
+      var curCv = b3Compress(outObj.cv, outObj.block, outObj.blockLen, outObj.cLo, outObj.cHi, outObj.flags).subarray(0, 8);
+      outObj = b3ParentOutput(stack.pop(), curCv);
+    }
+    return b3WordsToBytes(b3Compress(outObj.cv, outObj.block, outObj.blockLen, outObj.cLo, outObj.cHi, outObj.flags | B3_ROOT), 32);
+  }
+
+  // =========================================================================
+  // BLAKE2b (32-bit pair arithmetic for speed)
+  // =========================================================================
+  var B2B_IV = new Uint32Array([
+    0xF3BCC908, 0x6A09E667, 0x84CAA73B, 0xBB67AE85,
+    0xFE94F82B, 0x3C6EF372, 0x5F1D36F1, 0xA54FF53A,
+    0xADE682D1, 0x510E527F, 0x2B3E6C1F, 0x9B05688C,
+    0xFB41BD6B, 0x1F83D9AB, 0x137E2179, 0x5BE0CD19
+  ]);
+  var B2B_SIGMA = [
+    0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+    14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3,
+    11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4,
+    7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8,
+    9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13,
+    2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9,
+    12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11,
+    13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10,
+    6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5,
+    10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0,
+    0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+    14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3
+  ];
+  var B2B_V = new Uint32Array(32);
+  var B2B_M = new Uint32Array(32);
+
+  function add64(arr, i, j) {
+    var l = (arr[i] + arr[j]) >>> 0;
+    var c = l < arr[i] ? 1 : 0;
+    arr[i] = l;
+    arr[i + 1] = (arr[i + 1] + arr[j + 1] + c) >>> 0;
+  }
+  function b2bG(a, b, c, d, x, y) {
+    var v = B2B_V, m = B2B_M;
+    // a = a + b + x
+    var l = (v[a] + v[b]) >>> 0, carry = l < v[a] ? 1 : 0;
+    var h = (v[a + 1] + v[b + 1] + carry) >>> 0;
+    var l2 = (l + m[x]) >>> 0; carry = l2 < l ? 1 : 0;
+    v[a] = l2; v[a + 1] = (h + m[x + 1] + carry) >>> 0;
+    // d = rotr(d ^ a, 32)
+    l = v[d] ^ v[a]; h = v[d + 1] ^ v[a + 1];
+    v[d] = h; v[d + 1] = l;
+    // c = c + d
+    add64(v, c, d);
+    // b = rotr(b ^ c, 24)
+    l = v[b] ^ v[c]; h = v[b + 1] ^ v[c + 1];
+    v[b] = (l >>> 24) | (h << 8); v[b + 1] = (h >>> 24) | (l << 8);
+    // a = a + b + y
+    l = (v[a] + v[b]) >>> 0; carry = l < v[a] ? 1 : 0;
+    h = (v[a + 1] + v[b + 1] + carry) >>> 0;
+    l2 = (l + m[y]) >>> 0; carry = l2 < l ? 1 : 0;
+    v[a] = l2; v[a + 1] = (h + m[y + 1] + carry) >>> 0;
+    // d = rotr(d ^ a, 16)
+    l = v[d] ^ v[a]; h = v[d + 1] ^ v[a + 1];
+    v[d] = (l >>> 16) | (h << 16); v[d + 1] = (h >>> 16) | (l << 16);
+    // c = c + d
+    add64(v, c, d);
+    // b = rotr(b ^ c, 63) == rotl(b ^ c, 1)
+    l = v[b] ^ v[c]; h = v[b + 1] ^ v[c + 1];
+    v[b] = (l << 1) | (h >>> 31); v[b + 1] = (h << 1) | (l >>> 31);
+  }
+  function b2bCompress(h, buf, tLo, tHi, last) {
+    var i, s, v = B2B_V, m = B2B_M;
+    for (i = 0; i < 16; i++) { v[i] = h[i]; v[i + 16] = B2B_IV[i]; }
+    v[24] ^= tLo; v[25] ^= tHi;
+    if (last) { v[28] = ~v[28]; v[29] = ~v[29]; }
+    for (i = 0; i < 32; i++) m[i] = u32le(buf, i * 4);
+    for (var r = 0; r < 12; r++) {
+      s = r * 16;
+      b2bG(0, 8, 16, 24, B2B_SIGMA[s] * 2, B2B_SIGMA[s + 1] * 2);
+      b2bG(2, 10, 18, 26, B2B_SIGMA[s + 2] * 2, B2B_SIGMA[s + 3] * 2);
+      b2bG(4, 12, 20, 28, B2B_SIGMA[s + 4] * 2, B2B_SIGMA[s + 5] * 2);
+      b2bG(6, 14, 22, 30, B2B_SIGMA[s + 6] * 2, B2B_SIGMA[s + 7] * 2);
+      b2bG(0, 10, 20, 30, B2B_SIGMA[s + 8] * 2, B2B_SIGMA[s + 9] * 2);
+      b2bG(2, 12, 22, 24, B2B_SIGMA[s + 10] * 2, B2B_SIGMA[s + 11] * 2);
+      b2bG(4, 14, 16, 26, B2B_SIGMA[s + 12] * 2, B2B_SIGMA[s + 13] * 2);
+      b2bG(6, 8, 18, 28, B2B_SIGMA[s + 14] * 2, B2B_SIGMA[s + 15] * 2);
+    }
+    for (i = 0; i < 16; i++) h[i] ^= v[i] ^ v[i + 16];
+  }
+  function blake2b(input, outLen) {
+    outLen = outLen || 64;
+    var h = new Uint32Array(B2B_IV);
+    h[0] ^= 0x01010000 ^ outLen;
+    var buf = new Uint8Array(128);
+    var pos = 0, len = input.length, tLo = 0, tHi = 0;
+    while (len - pos > 128) {
+      buf.set(input.subarray(pos, pos + 128));
+      pos += 128;
+      var nLo = (tLo + 128) >>> 0;
+      if (nLo < tLo) tHi = (tHi + 1) >>> 0;
+      tLo = nLo;
+      b2bCompress(h, buf, tLo, tHi, false);
+    }
+    buf.fill(0);
+    var rem = len - pos;
+    if (rem > 0) buf.set(input.subarray(pos, len));
+    var fLo = (tLo + rem) >>> 0;
+    if (fLo < tLo) tHi = (tHi + 1) >>> 0;
+    b2bCompress(h, buf, fLo, tHi, true);
+    var out = new Uint8Array(outLen);
+    for (var i = 0; i < outLen; i++) out[i] = (h[i >>> 2] >>> ((i & 3) * 8)) & 255;
+    return out;
+  }
+
+  // =========================================================================
+  // Argon2id (RFC 9106 v0x13) — Uint32Array 32-bit pairs, zero GC per block
+  // =========================================================================
+  var ARG_R = new Uint32Array(256);
+  var ARG_Q = new Uint32Array(256);
+  var ARG_ZERO = new Uint32Array(256);
+  var ARG_ADDR = new Uint32Array(256);
+  var ARG_ADDR_IN = new Uint32Array(256);
+
+  function argGB(q, a, b, c, d) {
+    var al = q[a], ah = q[a + 1], bl = q[b], bh = q[b + 1];
+    var cl = q[c], ch = q[c + 1], dl = q[d], dh = q[d + 1];
+    // a = a + b + 2 * lo(a) * lo(b)
+    var mulLo = Math.imul(al, bl) >>> 0;
+    // high 32 bits of unsigned al * bl
+    var a0 = al & 0xffff, a1 = al >>> 16, b0 = bl & 0xffff, b1 = bl >>> 16;
+    var p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    var mid = (p00 >>> 16) + (p01 & 0xffff) + (p10 & 0xffff);
+    var mulHi = (p11 + (p01 >>> 16) + (p10 >>> 16) + (mid >>> 16)) >>> 0;
+    var tmulLo = (mulLo << 1) >>> 0;
+    var tmulHi = ((mulHi << 1) | (mulLo >>> 31)) >>> 0;
+    var s1l = (al + bl) >>> 0, s1c = s1l < al ? 1 : 0;
+    var s1h = (ah + bh + s1c) >>> 0;
+    al = (s1l + tmulLo) >>> 0; s1c = al < s1l ? 1 : 0;
+    ah = (s1h + tmulHi + s1c) >>> 0;
+    // d = rotr(d ^ a, 32)
+    var tl = dl ^ al, th = dh ^ ah;
+    dl = th; dh = tl;
+    // c = c + d + 2 * lo(c) * lo(d)
+    var c0 = cl & 0xffff, c1 = cl >>> 16, d0 = dl & 0xffff, d1 = dl >>> 16;
+    mulLo = Math.imul(cl, dl) >>> 0;
+    p00 = c0 * d0; p01 = c0 * d1; p10 = c1 * d0; p11 = c1 * d1;
+    mid = (p00 >>> 16) + (p01 & 0xffff) + (p10 & 0xffff);
+    mulHi = (p11 + (p01 >>> 16) + (p10 >>> 16) + (mid >>> 16)) >>> 0;
+    tmulLo = (mulLo << 1) >>> 0;
+    tmulHi = ((mulHi << 1) | (mulLo >>> 31)) >>> 0;
+    s1l = (cl + dl) >>> 0; s1c = s1l < cl ? 1 : 0;
+    s1h = (ch + dh + s1c) >>> 0;
+    cl = (s1l + tmulLo) >>> 0; s1c = cl < s1l ? 1 : 0;
+    ch = (s1h + tmulHi + s1c) >>> 0;
+    // b = rotr(b ^ c, 24)
+    tl = bl ^ cl; th = bh ^ ch;
+    bl = (tl >>> 24) | (th << 8); bh = (th >>> 24) | (tl << 8);
+    // a = a + b + 2 * lo(a) * lo(b)
+    a0 = al & 0xffff; a1 = al >>> 16; b0 = bl & 0xffff; b1 = bl >>> 16;
+    mulLo = Math.imul(al, bl) >>> 0;
+    p00 = a0 * b0; p01 = a0 * b1; p10 = a1 * b0; p11 = a1 * b1;
+    mid = (p00 >>> 16) + (p01 & 0xffff) + (p10 & 0xffff);
+    mulHi = (p11 + (p01 >>> 16) + (p10 >>> 16) + (mid >>> 16)) >>> 0;
+    tmulLo = (mulLo << 1) >>> 0;
+    tmulHi = ((mulHi << 1) | (mulLo >>> 31)) >>> 0;
+    s1l = (al + bl) >>> 0; s1c = s1l < al ? 1 : 0;
+    s1h = (ah + bh + s1c) >>> 0;
+    al = (s1l + tmulLo) >>> 0; s1c = al < s1l ? 1 : 0;
+    ah = (s1h + tmulHi + s1c) >>> 0;
+    // d = rotr(d ^ a, 16)
+    tl = dl ^ al; th = dh ^ ah;
+    dl = (tl >>> 16) | (th << 16); dh = (th >>> 16) | (tl << 16);
+    // c = c + d + 2 * lo(c) * lo(d)
+    c0 = cl & 0xffff; c1 = cl >>> 16; d0 = dl & 0xffff; d1 = dl >>> 16;
+    mulLo = Math.imul(cl, dl) >>> 0;
+    p00 = c0 * d0; p01 = c0 * d1; p10 = c1 * d0; p11 = c1 * d1;
+    mid = (p00 >>> 16) + (p01 & 0xffff) + (p10 & 0xffff);
+    mulHi = (p11 + (p01 >>> 16) + (p10 >>> 16) + (mid >>> 16)) >>> 0;
+    tmulLo = (mulLo << 1) >>> 0;
+    tmulHi = ((mulHi << 1) | (mulLo >>> 31)) >>> 0;
+    s1l = (cl + dl) >>> 0; s1c = s1l < cl ? 1 : 0;
+    s1h = (ch + dh + s1c) >>> 0;
+    cl = (s1l + tmulLo) >>> 0; s1c = cl < s1l ? 1 : 0;
+    ch = (s1h + tmulHi + s1c) >>> 0;
+    // b = rotr(b ^ c, 63)
+    tl = bl ^ cl; th = bh ^ ch;
+    bl = (tl << 1) | (th >>> 31); bh = (th << 1) | (tl >>> 31);
+
+    q[a] = al; q[a + 1] = ah; q[b] = bl; q[b + 1] = bh;
+    q[c] = cl; q[c + 1] = ch; q[d] = dl; q[d + 1] = dh;
+  }
+  function argP(q, i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15) {
+    argGB(q, i0, i4, i8, i12); argGB(q, i1, i5, i9, i13);
+    argGB(q, i2, i6, i10, i14); argGB(q, i3, i7, i11, i15);
+    argGB(q, i0, i5, i10, i15); argGB(q, i1, i6, i11, i12);
+    argGB(q, i2, i7, i8, i13); argGB(q, i3, i4, i9, i14);
+  }
+  function argFillBlock(x, xOff, y, yOff, out, outOff, xorOut) {
+    var i, R = ARG_R, Q = ARG_Q;
+    for (i = 0; i < 256; i++) { var r = x[xOff + i] ^ y[yOff + i]; R[i] = r; Q[i] = r; }
+    for (i = 0; i < 8; i++) {
+      var b = i * 32;
+      argP(Q, b, b+2, b+4, b+6, b+8, b+10, b+12, b+14, b+16, b+18, b+20, b+22, b+24, b+26, b+28, b+30);
+    }
+    for (i = 0; i < 8; i++) {
+      var c = i * 4;
+      argP(Q, c, c+2, c+32, c+34, c+64, c+66, c+96, c+98, c+128, c+130, c+160, c+162, c+192, c+194, c+224, c+226);
+    }
+    if (xorOut) {
+      for (i = 0; i < 256; i++) out[outOff + i] ^= R[i] ^ Q[i];
+    } else {
+      for (i = 0; i < 256; i++) out[outOff + i] = R[i] ^ Q[i];
+    }
+  }
+  function argHPrime(outLen, input) {
+    var buf = new Uint8Array(4 + input.length);
+    putU32le(buf, 0, outLen);
+    buf.set(input, 4);
+    if (outLen <= 64) return blake2b(buf, outLen);
+    var out = new Uint8Array(outLen);
+    var r = Math.ceil(outLen / 32) - 2;
+    var v = blake2b(buf, 64);
+    out.set(v.subarray(0, 32), 0);
+    for (var i = 1; i < r; i++) {
+      v = blake2b(v, 64);
+      out.set(v.subarray(0, 32), i * 32);
+    }
+    var tail = blake2b(v, outLen - 32 * r);
+    out.set(tail, r * 32);
+    return out;
+  }
+  function mulHigh32(a, b) {
+    var a0 = a & 0xffff, a1 = a >>> 16, b0 = b & 0xffff, b1 = b >>> 16;
+    var p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    var mid = (p00 >>> 16) + (p01 & 0xffff) + (p10 & 0xffff);
+    return (p11 + (p01 >>> 16) + (p10 >>> 16) + (mid >>> 16)) >>> 0;
+  }
+  function argRefIndex(pass, slice, index, segLen, laneLen, sameLane, j1) {
+    var refArea;
+    if (pass === 0) {
+      if (slice === 0) refArea = index - 1;
+      else if (sameLane) refArea = slice * segLen + index - 1;
+      else refArea = slice * segLen - (index === 0 ? 1 : 0);
+    } else {
+      if (sameLane) refArea = laneLen - segLen + index - 1;
+      else refArea = laneLen - segLen - (index === 0 ? 1 : 0);
+    }
+    var rel = mulHigh32(j1, j1);
+    rel = refArea - 1 - mulHigh32(refArea, rel);
+    var startPos = pass === 0 ? 0 : (((slice + 1) & 3) * segLen);
+    return (startPos + rel) % laneLen;
+  }
+  function bytesToU32Into(src, dst, dstOff) {
+    for (var i = 0; i < 256; i++) dst[dstOff + i] = u32le(src, i * 4);
+  }
+  function yieldTick() {
+    return new Promise(function (resolve) { setTimeout(resolve, 0); });
+  }
+  async function argon2id(passBytes, saltBytes, mCost, tCost, pCost, outLen, onProgress) {
+    outLen = outLen || 32;
+    if (mCost < 8 * pCost) mCost = 8 * pCost;
+    var segLen = Math.floor(mCost / (4 * pCost));
+    var laneLen = segLen * 4;
+    var memBlocks = laneLen * pCost;
+    var h0In = new Uint8Array(40 + passBytes.length + saltBytes.length);
+    var o = 0;
+    putU32le(h0In, o, pCost); o += 4;
+    putU32le(h0In, o, outLen); o += 4;
+    putU32le(h0In, o, mCost); o += 4;
+    putU32le(h0In, o, tCost); o += 4;
+    putU32le(h0In, o, 0x13); o += 4;
+    putU32le(h0In, o, 2); o += 4; // Argon2id
+    putU32le(h0In, o, passBytes.length); o += 4;
+    h0In.set(passBytes, o); o += passBytes.length;
+    putU32le(h0In, o, saltBytes.length); o += 4;
+    h0In.set(saltBytes, o); o += saltBytes.length;
+    putU32le(h0In, o, 0); o += 4;
+    putU32le(h0In, o, 0);
+    var h0 = blake2b(h0In, 64);
+    zeroize(h0In);
+
+    var mem = new Uint32Array(memBlocks * 256);
+    var seed = new Uint8Array(72);
+    seed.set(h0, 0);
+    for (var l = 0; l < pCost; l++) {
+      putU32le(seed, 64, 0); putU32le(seed, 68, l);
+      bytesToU32Into(argHPrime(1024, seed), mem, l * laneLen * 256);
+      putU32le(seed, 64, 1); putU32le(seed, 68, l);
+      bytesToU32Into(argHPrime(1024, seed), mem, (l * laneLen + 1) * 256);
+    }
+    zeroize(h0); zeroize(seed);
+
+    var totalWork = tCost * 4 * pCost;
+    var doneWork = 0;
+    for (var pass = 0; pass < tCost; pass++) {
+      for (var slice = 0; slice < 4; slice++) {
+        for (var lane = 0; lane < pCost; lane++) {
+          var dataInd = (pass === 0 && slice < 2);
+          var laneBase = lane * laneLen;
+          if (dataInd) {
+            ARG_ADDR_IN.fill(0);
+            ARG_ADDR_IN[0] = pass; ARG_ADDR_IN[2] = lane; ARG_ADDR_IN[4] = slice;
+            ARG_ADDR_IN[6] = memBlocks; ARG_ADDR_IN[8] = tCost; ARG_ADDR_IN[10] = 2;
+            ARG_ADDR_IN[12] = 0;
+            if (pass === 0 && slice === 0) {
+              ARG_ADDR_IN[12] = 1;
+              argFillBlock(ARG_ZERO, 0, ARG_ADDR_IN, 0, ARG_ADDR, 0, false);
+              argFillBlock(ARG_ZERO, 0, ARG_ADDR, 0, ARG_ADDR, 0, false);
+            }
+          }
+          var startIdx = (pass === 0 && slice === 0) ? 2 : 0;
+          for (var idx = startIdx; idx < segLen; idx++) {
+            var curIdx = slice * segLen + idx;
+            var prevIdx = curIdx === 0 ? laneLen - 1 : curIdx - 1;
+            var j1, j2;
+            if (dataInd) {
+              if ((idx & 127) === 0) {
+                ARG_ADDR_IN[12] = (ARG_ADDR_IN[12] + 1) >>> 0;
+                argFillBlock(ARG_ZERO, 0, ARG_ADDR_IN, 0, ARG_ADDR, 0, false);
+                argFillBlock(ARG_ZERO, 0, ARG_ADDR, 0, ARG_ADDR, 0, false);
+              }
+              var aOff = (idx & 127) * 2;
+              j1 = ARG_ADDR[aOff];
+              j2 = ARG_ADDR[aOff + 1];
+            } else {
+              var pOff = (laneBase + prevIdx) * 256;
+              j1 = mem[pOff];
+              j2 = mem[pOff + 1];
+            }
+            var refLane = (pass === 0 && slice === 0) ? lane : (j2 % pCost);
+            var refIdx = argRefIndex(pass, slice, idx, segLen, laneLen, refLane === lane, j1);
+            argFillBlock(
+              mem, (laneBase + prevIdx) * 256,
+              mem, (refLane * laneLen + refIdx) * 256,
+              mem, (laneBase + curIdx) * 256,
+              pass > 0
+            );
+          }
+          doneWork++;
+          if (onProgress) onProgress(doneWork / totalWork);
+          if (typeof window !== 'undefined') await yieldTick();
+        }
+      }
+    }
+    var finalBlock = new Uint32Array(256);
+    for (var fl = 0; fl < pCost; fl++) {
+      var off = (fl * laneLen + laneLen - 1) * 256;
+      for (var k = 0; k < 256; k++) finalBlock[k] ^= mem[off + k];
+    }
+    var finalBytes = new Uint8Array(1024);
+    for (var fi = 0; fi < 256; fi++) putU32le(finalBytes, fi * 4, finalBlock[fi]);
+    var key = argHPrime(outLen, finalBytes);
+    mem.fill(0); finalBlock.fill(0); zeroize(finalBytes);
+    return key;
+  }
+
+  // =========================================================================
+  // HChaCha20 + ChaCha20 + Poly1305 -> XChaCha20-Poly1305 AEAD
+  // =========================================================================
+  var CC_CONST = new Uint32Array([0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);
+  function ccQR(s, a, b, c, d) {
+    s[a] = (s[a] + s[b]) >>> 0; s[d] = rotl32(s[d] ^ s[a], 16);
+    s[c] = (s[c] + s[d]) >>> 0; s[b] = rotl32(s[b] ^ s[c], 12);
+    s[a] = (s[a] + s[b]) >>> 0; s[d] = rotl32(s[d] ^ s[a], 8);
+    s[c] = (s[c] + s[d]) >>> 0; s[b] = rotl32(s[b] ^ s[c], 7);
+  }
+  function ccRounds(s) {
+    for (var i = 0; i < 10; i++) {
+      ccQR(s, 0, 4, 8, 12); ccQR(s, 1, 5, 9, 13); ccQR(s, 2, 6, 10, 14); ccQR(s, 3, 7, 11, 15);
+      ccQR(s, 0, 5, 10, 15); ccQR(s, 1, 6, 11, 12); ccQR(s, 2, 7, 8, 13); ccQR(s, 3, 4, 9, 14);
+    }
+  }
+  function hchacha20(key, nonce16) {
+    var s = new Uint32Array(16), i;
+    for (i = 0; i < 4; i++) s[i] = CC_CONST[i];
+    for (i = 0; i < 8; i++) s[4 + i] = u32le(key, i * 4);
+    for (i = 0; i < 4; i++) s[12 + i] = u32le(nonce16, i * 4);
+    ccRounds(s);
+    var out = new Uint8Array(32);
+    for (i = 0; i < 4; i++) putU32le(out, i * 4, s[i]);
+    for (i = 0; i < 4; i++) putU32le(out, 16 + i * 4, s[12 + i]);
+    return out;
+  }
+  function ccBlock(key, counter, nonce12, out) {
+    var s = new Uint32Array(16), init = new Uint32Array(16), i;
+    for (i = 0; i < 4; i++) init[i] = CC_CONST[i];
+    for (i = 0; i < 8; i++) init[4 + i] = u32le(key, i * 4);
+    init[12] = counter >>> 0;
+    for (i = 0; i < 3; i++) init[13 + i] = u32le(nonce12, i * 4);
+    s.set(init);
+    ccRounds(s);
+    for (i = 0; i < 16; i++) putU32le(out, i * 4, (s[i] + init[i]) >>> 0);
+  }
+  function ccXor(key, counter, nonce12, data) {
+    var out = new Uint8Array(data.length);
+    var ks = new Uint8Array(64);
+    for (var pos = 0, c = counter; pos < data.length; pos += 64, c++) {
+      ccBlock(key, c, nonce12, ks);
+      var end = Math.min(64, data.length - pos);
+      for (var i = 0; i < end; i++) out[pos + i] = data[pos + i] ^ ks[i];
+    }
+    zeroize(ks);
+    return out;
+  }
+  function leBytesToBigInt(bytes) {
+    var v = 0n;
+    for (var i = bytes.length - 1; i >= 0; i--) v = (v << 8n) | BigInt(bytes[i]);
+    return v;
+  }
+  var P1305_PRIME = (1n << 130n) - 5n;
+  var P1305_CLAMP = 0x0ffffffc0ffffffc0ffffffc0fffffffn;
+  function poly1305Tag(key32, msg) {
+    var r = leBytesToBigInt(key32.subarray(0, 16)) & P1305_CLAMP;
+    var s = leBytesToBigInt(key32.subarray(16, 32));
+    var a = 0n;
+    for (var pos = 0; pos < msg.length; pos += 16) {
+      var chunk = msg.subarray(pos, Math.min(pos + 16, msg.length));
+      var n = leBytesToBigInt(chunk) | (1n << BigInt(chunk.length * 8));
+      a = ((a + n) * r) % P1305_PRIME;
+    }
+    a = (a + s) & ((1n << 128n) - 1n);
+    var tag = new Uint8Array(16);
+    for (var i = 0; i < 16; i++) { tag[i] = Number((a >> BigInt(i * 8)) & 255n); }
+    return tag;
+  }
+  function aeadMac(polyKey, aad, ct) {
+    var padAad = (16 - (aad.length & 15)) & 15;
+    var padCt = (16 - (ct.length & 15)) & 15;
+    var macIn = new Uint8Array(aad.length + padAad + ct.length + padCt + 16);
+    var o = 0;
+    macIn.set(aad, o); o += aad.length + padAad;
+    macIn.set(ct, o); o += ct.length + padCt;
+    putU32le(macIn, o, aad.length >>> 0);
+    putU32le(macIn, o + 4, Math.floor(aad.length / 0x100000000) >>> 0);
+    putU32le(macIn, o + 8, ct.length >>> 0);
+    putU32le(macIn, o + 12, Math.floor(ct.length / 0x100000000) >>> 0);
+    return poly1305Tag(polyKey, macIn);
+  }
+  function xchacha20Poly1305Decrypt(key, nonce24, ctWithTag, aad) {
+    if (key.length !== 32 || nonce24.length !== 24 || ctWithTag.length < 16) {
+      throw new Error('CRYPTO_AUTH_FAILED');
+    }
+    var subkey = hchacha20(key, nonce24.subarray(0, 16));
+    var n12 = new Uint8Array(12);
+    n12.set(nonce24.subarray(16, 24), 4);
+    var otBlock = new Uint8Array(64);
+    ccBlock(subkey, 0, n12, otBlock);
+    var polyKey = otBlock.subarray(0, 32);
+    var ctLen = ctWithTag.length - 16;
+    var ct = ctWithTag.subarray(0, ctLen);
+    var tag = ctWithTag.subarray(ctLen);
+    var calc = aeadMac(polyKey, aad || new Uint8Array(0), ct);
+    if (!eqBytes(calc, tag)) {
+      zeroize(subkey); zeroize(otBlock);
+      throw new Error('CRYPTO_AUTH_FAILED');
+    }
+    var pt = ccXor(subkey, 1, n12, ct);
+    zeroize(subkey); zeroize(otBlock);
+    return pt;
+  }
+
+  // =========================================================================
+  // POTAGSENC4 Framing, Recovery Key & TAR Parser
+  // =========================================================================
+  function parseRecoveryKey(input) {
+    if (typeof input !== 'string') return { isRec: false, valid: false };
+    var cleaned = input.replace(/[\s-]+/g, '').toUpperCase();
+    if (!cleaned.startsWith('POTAGSREC')) return { isRec: false, valid: false };
+    var hexPart = cleaned.slice(9);
+    if (hexPart.length !== 68 || !/^[0-9A-F]+$/.test(hexPart)) {
+      return { isRec: true, valid: false, reason: '恢复密钥长度或字符格式无效' };
+    }
+    var decoded = hexToBytes(hexPart);
+    var raw = decoded.subarray(0, 32);
+    var chk = blake3(concatBytes([REC_CHK_DOMAIN, raw]));
+    if (decoded[32] !== chk[0] || decoded[33] !== chk[1]) {
+      return { isRec: true, valid: false, reason: '恢复密钥校验和不匹配，请检查是否有误输字符' };
+    }
+    return { isRec: true, valid: true, rawKey: new Uint8Array(raw) };
+  }
+  function deriveRecoveryKek(rawKey, salt) {
+    return blake3(concatBytes([REC_KDF_DOMAIN, rawKey, salt]));
+  }
+  function wrapAad(slotType, saltHex, baseNonceHex) {
+    return utf8Enc.encode('potags-enc4-wrap:' + slotType + ':' + saltHex + ':' + baseNonceHex);
+  }
+  function chunkNonce(baseNonce, index) {
+    var n = new Uint8Array(baseNonce);
+    var lo = index >>> 0;
+    var hi = Math.floor(index / 0x100000000) >>> 0;
+    n[16] ^= lo & 255; n[17] ^= (lo >>> 8) & 255; n[18] ^= (lo >>> 16) & 255; n[19] ^= (lo >>> 24) & 255;
+    n[20] ^= hi & 255; n[21] ^= (hi >>> 8) & 255; n[22] ^= (hi >>> 16) & 255; n[23] ^= (hi >>> 24) & 255;
+    return n;
+  }
+  function chunkAad(headerBytes, index, isFinal) {
+    var aad = new Uint8Array(headerBytes.length + 9);
+    aad.set(headerBytes, 0);
+    putU32le(aad, headerBytes.length, index >>> 0);
+    putU32le(aad, headerBytes.length + 4, Math.floor(index / 0x100000000) >>> 0);
+    aad[headerBytes.length + 8] = isFinal ? 1 : 0;
+    return aad;
+  }
+  function parseHeader(bytes) {
+    if (bytes.length < MAGIC_V4.length + DELIM_V4.length || !eqBytes(bytes.subarray(0, MAGIC_V4.length), MAGIC_V4)) {
+      throw new Error('不是有效的 POTAGSENC4 加密归档（魔数不匹配）');
+    }
+    var maxEnd = Math.min(bytes.length - 5, MAGIC_V4.length + 8192);
+    var nl = -1;
+    for (var i = MAGIC_V4.length; i <= maxEnd; i++) {
+      if (bytes[i] === 10) { nl = i; break; }
+    }
+    if (nl < 0 || !eqBytes(bytes.subarray(nl, nl + 5), DELIM_V4)) {
+      throw new Error('归档头分隔符缺失或超出 8192 字节限制');
+    }
+    var headerBytes = bytes.subarray(MAGIC_V4.length, nl);
+    var header = JSON.parse(utf8Dec.decode(headerBytes));
+    var bn = hexToBytes(header.base_nonce_hex);
+    if (header.version !== 4 || header.format !== 'potags-age-pq4' || header.compression !== 'none' ||
+        header.cipher !== 'xchacha20-poly1305' || !(header.chunk_size >= 1024 && header.chunk_size <= 4194304) ||
+        bn.length !== 24 || !Array.isArray(header.slots) || header.slots.length === 0 || header.slots.length > 8) {
+      throw new Error('归档头元数据无效或不受支持');
+    }
+    return { header: header, headerBytes: headerBytes, baseNonce: bn, bodyOffset: nl + 5 };
+  }
+  function parseTarOctal(bytes, off, len) {
+    var s = utf8Dec.decode(bytes.subarray(off, off + len)).replace(/\0.*$/, '').trim();
+    if (!s) return 0;
+    var v = parseInt(s, 8);
+    return isFinite(v) && v >= 0 ? v : 0;
+  }
+  function tarString(bytes, off, len) {
+    var end = off;
+    while (end < off + len && bytes[end] !== 0) end++;
+    return utf8Dec.decode(bytes.subarray(off, end));
+  }
+  function parseTar(tarBytes) {
+    var files = [];
+    var pos = 0;
+    var gnuLongName = null;
+    var paxPath = null;
+    while (pos + 512 <= tarBytes.length) {
+      var zero = true;
+      for (var z = 0; z < 512; z++) { if (tarBytes[pos + z] !== 0) { zero = false; break; } }
+      if (zero) break;
+      var name = tarString(tarBytes, pos, 100);
+      var size = parseTarOctal(tarBytes, pos + 124, 12);
+      var typeFlag = tarBytes[pos + 156];
+      var prefix = tarString(tarBytes, pos + 345, 155);
+      pos += 512;
+      if (pos + size > tarBytes.length) break;
+      var content = tarBytes.subarray(pos, pos + size);
+      var advance = Math.ceil(size / 512) * 512;
+      pos += advance;
+      if (typeFlag === 76) { // GNU 'L' longname
+        gnuLongName = tarString(content, 0, content.length);
+        continue;
+      }
+      if (typeFlag === 120) { // PAX 'x' extended header
+        var paxText = utf8Dec.decode(content);
+        var m = paxText.match(/\d+ path=([^\n]+)\n/);
+        if (m) paxPath = m[1];
+        continue;
+      }
+      var fullPath = paxPath || gnuLongName || (prefix ? prefix + '/' + name : name);
+      gnuLongName = null; paxPath = null;
+      if (typeFlag === 0 || typeFlag === 48) { // regular file
+        files.push({ path: fullPath, bytes: new Uint8Array(content) });
+      }
+    }
+    return files;
+  }
+  function guessMime(path) {
+    var ext = (path.split('.').pop() || '').toLowerCase();
+    var map = {
+      jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png', webp:'image/webp', gif:'image/gif',
+      heic:'image/heic', avif:'image/avif', tif:'image/tiff', tiff:'image/tiff',
+      mp4:'video/mp4', mov:'video/quicktime', webm:'video/webm',
+      json:'application/json', txt:'text/plain', xmp:'application/xml'
+    };
+    return map[ext] || 'application/octet-stream';
+  }
+  async function decryptArchive(bytes, secret, onProgress) {
+    var parsed = parseHeader(bytes);
+    var header = parsed.header, headerBytes = parsed.headerBytes, baseNonce = parsed.baseNonce;
+    var rec = parseRecoveryKey(secret);
+    var mfk = null;
+    if (rec.isRec) {
+      if (!rec.valid) throw new Error(rec.reason);
+      if (onProgress) onProgress('正在通过恢复密钥校验槽位…', 0.15);
+      for (var ri = 0; ri < header.slots.length; ri++) {
+        var rs = header.slots[ri];
+        if (rs.type !== 'recovery_key' || rs.kdf !== 'blake3-kdf-v1') continue;
+        var rSalt = hexToBytes(rs.salt_hex);
+        if (rSalt.length !== 32) continue;
+        var rKek = deriveRecoveryKek(rec.rawKey, rSalt);
+        try {
+          mfk = xchacha20Poly1305Decrypt(
+            rKek, hexToBytes(rs.wrap_nonce_hex), hexToBytes(rs.wrapped_key_hex),
+            wrapAad(rs.type, rs.salt_hex, header.base_nonce_hex)
+          );
+        } catch (e) { mfk = null; }
+        zeroize(rKek);
+        if (mfk) break;
+      }
+      zeroize(rec.rawKey);
+      if (!mfk) throw new Error('恢复密钥与当前归档不匹配');
+    } else {
+      var passBytes = utf8Enc.encode(secret);
+      for (var pi = 0; pi < header.slots.length; pi++) {
+        var ps = header.slots[pi];
+        if (ps.type !== 'passphrase' || ps.kdf !== 'argon2id') continue;
+        if (!(ps.m_cost >= 8 && ps.m_cost <= 262144 && ps.t_cost >= 1 && ps.t_cost <= 16 && ps.p_cost >= 1 && ps.p_cost <= 8)) {
+          throw new Error('Argon2id 参数超出安全边界');
+        }
+        var pSalt = hexToBytes(ps.salt_hex);
+        if (pSalt.length !== 32) continue;
+        if (onProgress) onProgress('正在派生密钥（Argon2id ' + Math.round(ps.m_cost / 1024) + ' MiB · t=' + ps.t_cost + '）…', 0.05);
+        var pKek = await argon2id(passBytes, pSalt, ps.m_cost, ps.t_cost, ps.p_cost, 32, function (f) {
+          if (onProgress) onProgress('正在派生密钥（Argon2id ' + Math.round(ps.m_cost / 1024) + ' MiB · t=' + ps.t_cost + '）…', 0.05 + f * 0.55);
+        });
+        try {
+          mfk = xchacha20Poly1305Decrypt(
+            pKek, hexToBytes(ps.wrap_nonce_hex), hexToBytes(ps.wrapped_key_hex),
+            wrapAad(ps.type, ps.salt_hex, header.base_nonce_hex)
+          );
+        } catch (e) { mfk = null; }
+        zeroize(pKek);
+        if (mfk) break;
+      }
+      zeroize(passBytes);
+      if (!mfk) throw new Error('口令错误或归档密钥槽位已被篡改');
+    }
+
+    var pos = parsed.bodyOffset;
+    var chunkIdx = 0;
+    var plainChunks = [];
+    var isFinal = false;
+    var maxCtLen = header.chunk_size + 16;
+    var bodyTotal = Math.max(1, bytes.length - pos);
+    while (!isFinal) {
+      if (pos + 5 > bytes.length) { zeroize(mfk); throw new Error('归档被截断（分块头不完整）'); }
+      var flag = bytes[pos];
+      if (flag !== 0 && flag !== 1) { zeroize(mfk); throw new Error('分块标志无效'); }
+      isFinal = flag === 1;
+      var ctLen = u32le(bytes, pos + 1);
+      pos += 5;
+      if (ctLen < 16 || ctLen > maxCtLen || pos + ctLen > bytes.length) {
+        zeroize(mfk); throw new Error('分块长度异常或归档被截断');
+      }
+      var ct = bytes.subarray(pos, pos + ctLen);
+      pos += ctLen;
+      var pt;
+      try {
+        pt = xchacha20Poly1305Decrypt(mfk, chunkNonce(baseNonce, chunkIdx), ct, chunkAad(headerBytes, chunkIdx, isFinal));
+      } catch (e) {
+        zeroize(mfk);
+        throw new Error('第 ' + chunkIdx + ' 个分块校验失败（数据已篡改）');
+      }
+      plainChunks.push(pt);
+      chunkIdx++;
+      if (onProgress) onProgress('正在校验并解密分块（#' + chunkIdx + '）…', 0.62 + 0.32 * ((pos - parsed.bodyOffset) / bodyTotal));
+    }
+    zeroize(mfk);
+    if (pos !== bytes.length) throw new Error('检测到末尾多余字节，已拒绝解包');
+    if (onProgress) onProgress('正在解析 TAR 归档…', 0.96);
+    var tarBytes = concatBytes(plainChunks);
+    var entries = parseTar(tarBytes);
+    var manifest = null;
+    var manifestRaw = null;
+    var files = [];
+    for (var ei = 0; ei < entries.length; ei++) {
+      var ent = entries[ei];
+      if (ent.path === 'potags-manifest.json' || ent.path === 'manifest.json') {
+        manifestRaw = utf8Dec.decode(ent.bytes);
+        try { manifest = JSON.parse(manifestRaw); } catch (e) {}
+      } else {
+        files.push({
+          path: ent.path,
+          name: ent.path.split('/').pop() || ent.path,
+          bytes: ent.bytes,
+          mime: guessMime(ent.path)
+        });
+      }
+    }
+    if (onProgress) onProgress('解密完成', 1);
+    return { header: header, manifest: manifest, manifestRaw: manifestRaw, files: files };
+  }
+
+  var api = {
+    blake3: blake3,
+    blake2b: blake2b,
+    argon2id: argon2id,
+    xchacha20Poly1305Decrypt: xchacha20Poly1305Decrypt,
+    parseRecoveryKey: parseRecoveryKey,
+    parseHeader: parseHeader,
+    parseTar: parseTar,
+    decryptArchive: decryptArchive,
+    hexToBytes: hexToBytes,
+    bytesToHex: bytesToHex
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  root.POTagsDecryptor = api;
+
+  // =========================================================================
+  // Browser UI Wiring
+  // =========================================================================
+  if (typeof document === 'undefined') return;
+  var $ = function (id) { return document.getElementById(id); };
+  var currentBytes = null;
+  var currentResult = null;
+  var objectUrls = [];
+
+  function fmtSize(n) {
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    return (n / 1048576).toFixed(2) + ' MB';
+  }
+  function clearUrls() {
+    for (var i = 0; i < objectUrls.length; i++) URL.revokeObjectURL(objectUrls[i]);
+    objectUrls = [];
+  }
+  function updateThemeLabel() {
+    $('themeLabel').textContent = document.documentElement.dataset.theme === 'dark' ? '浅色' : '深色';
+  }
+  updateThemeLabel();
+  $('themeBtn').addEventListener('click', function () {
+    var next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem('potags_dec_theme', next); } catch (e) {}
+    updateThemeLabel();
+  });
+
+  function showError(msg) {
+    var box = $('errorBox');
+    if (!msg) { box.classList.add('hidden'); box.textContent = ''; return; }
+    box.textContent = msg;
+    box.classList.remove('hidden');
+  }
+  function addMeta(grid, k, v, isMono) {
+    var div = document.createElement('div');
+    var dk = document.createElement('div'); dk.className = 'meta-k'; dk.textContent = k;
+    var dv = document.createElement('div'); dv.className = 'meta-v' + (isMono ? ' mono' : ''); dv.textContent = v;
+    div.appendChild(dk); div.appendChild(dv); grid.appendChild(div);
+  }
+  function handleFile(file) {
+    if (!file) return;
+    clearUrls();
+    currentResult = null;
+    $('resultSection').classList.add('hidden');
+    $('progressWrap').classList.add('hidden');
+    showError('');
+    var reader = new FileReader();
+    reader.onload = function () {
+      currentBytes = new Uint8Array(reader.result);
+      $('dropTitle').textContent = file.name;
+      $('dropHint').textContent = fmtSize(currentBytes.length) + ' · 点击可更换文件';
+      try {
+        var parsed = parseHeader(currentBytes);
+        var h = parsed.header;
+        var grid = $('metaGrid');
+        grid.innerHTML = '';
+        addMeta(grid, '格式版本', h.format + ' (v' + h.version + ')', true);
+        addMeta(grid, '加密算法', h.cipher, true);
+        addMeta(grid, '分块大小', fmtSize(h.chunk_size) + ' · 零压缩', false);
+        var slotNames = h.slots.map(function (s) {
+          return s.type === 'passphrase' ? '口令 (Argon2id)' : (s.type === 'recovery_key' ? '恢复密钥 (BLAKE3)' : s.type);
+        });
+        addMeta(grid, '可用解锁槽位', slotNames.join(' / '), false);
+        $('headerSection').classList.remove('hidden');
+        $('unlockSection').classList.remove('hidden');
+        $('secretInput').focus();
+      } catch (e) {
+        currentBytes = null;
+        $('headerSection').classList.add('hidden');
+        $('unlockSection').classList.remove('hidden');
+        showError(e.message || '无法解析归档头');
+      }
+    };
+    reader.readAsArrayBuffer(file);
+  }
+
+  var dz = $('dropzone');
+  dz.addEventListener('click', function () { $('fileInput').click(); });
+  dz.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('fileInput').click(); } });
+  $('fileInput').addEventListener('change', function (e) { handleFile(e.target.files[0]); });
+  ['dragenter', 'dragover'].forEach(function (ev) {
+    dz.addEventListener(ev, function (e) { e.preventDefault(); dz.classList.add('drag'); });
+  });
+  ['dragleave', 'drop'].forEach(function (ev) {
+    dz.addEventListener(ev, function (e) { e.preventDefault(); dz.classList.remove('drag'); });
+  });
+  dz.addEventListener('drop', function (e) { handleFile(e.dataTransfer.files[0]); });
+
+  $('secretInput').addEventListener('input', function () {
+    var val = $('secretInput').value;
+    var badge = $('detectBadge');
+    badge.className = 'badge';
+    if (!val.trim()) { badge.textContent = '等待输入'; return; }
+    var rec = parseRecoveryKey(val);
+    if (rec.isRec) {
+      if (rec.valid) { badge.textContent = '已识别：256 位恢复密钥'; badge.classList.add('ok'); }
+      else { badge.textContent = '恢复密钥校验失败'; badge.classList.add('err'); }
+    } else {
+      badge.textContent = '已识别：加密口令 (Argon2id)';
+    }
+  });
+  $('toggleVisBtn').addEventListener('click', function () {
+    var inp = $('secretInput');
+    var show = inp.type === 'password';
+    inp.type = show ? 'text' : 'password';
+    $('toggleVisBtn').textContent = show ? '隐藏' : '显示';
+  });
+
+  function downloadBlob(bytes, mime, name) {
+    var url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+    var a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
+  }
+  function renderResult(res) {
+    clearUrls();
+    currentResult = res;
+    var assetMap = {};
+    var assets = (res.manifest && Array.isArray(res.manifest.assets)) ? res.manifest.assets : [];
+    for (var ai = 0; ai < assets.length; ai++) {
+      var a = assets[ai];
+      var af = Array.isArray(a.files) ? a.files : [];
+      for (var fi = 0; fi < af.length; fi++) {
+        assetMap['files/' + af[fi].rel_path] = a;
+        assetMap[af[fi].rel_path] = a;
+      }
+    }
+    var libName = (res.manifest && res.manifest.library_name) ? res.manifest.library_name : '已解密归档';
+    $('resultTitle').textContent = libName;
+    $('resultStats').textContent = assets.length + ' 项资产 · ' + res.files.length + ' 个文件';
+    if (res.manifestRaw) $('downloadManifestBtn').classList.remove('hidden');
+    else $('downloadManifestBtn').classList.add('hidden');
+
+    var list = $('fileList');
+    list.innerHTML = '';
+    for (var i = 0; i < res.files.length; i++) {
+      (function (f) {
+        var row = document.createElement('div'); row.className = 'file-row';
+        if (f.mime.indexOf('image/') === 0 && f.mime !== 'image/heic') {
+          var img = document.createElement('img'); img.className = 'thumb'; img.alt = f.name;
+          var url = URL.createObjectURL(new Blob([f.bytes], { type: f.mime }));
+          objectUrls.push(url); img.src = url;
+          row.appendChild(img);
+        } else {
+          var ph = document.createElement('div'); ph.className = 'thumb';
+          ph.textContent = (f.name.split('.').pop() || 'FILE').slice(0, 4).toUpperCase();
+          row.appendChild(ph);
+        }
+        var info = document.createElement('div'); info.className = 'file-info';
+        var fn = document.createElement('div'); fn.className = 'file-name'; fn.textContent = f.name;
+        var fm = document.createElement('div'); fm.className = 'file-meta';
+        var metaAsset = assetMap[f.path] || assetMap[f.name];
+        var parts = [fmtSize(f.bytes.length), f.path];
+        if (metaAsset && metaAsset.captured_at) parts.push(metaAsset.captured_at.slice(0, 10));
+        if (metaAsset && metaAsset.location_label) parts.push(metaAsset.location_label);
+        fm.textContent = parts.join(' · ');
+        info.appendChild(fn); info.appendChild(fm);
+        if (metaAsset && Array.isArray(metaAsset.signals) && metaAsset.signals.length > 0) {
+          var chips = document.createElement('div'); chips.className = 'chips';
+          var seen = {};
+          for (var si = 0; si < metaAsset.signals.length; si++) {
+            var s = metaAsset.signals[si];
+            if (!s.text_summary) continue;
+            var txt = s.text_summary.trim();
+            if (!txt || seen[txt]) continue;
+            seen[txt] = true;
+            var ch = document.createElement('span'); ch.className = 'chip';
+            ch.textContent = txt.length > 28 ? txt.slice(0, 28) + '…' : txt;
+            chips.appendChild(ch);
+            if (chips.children.length >= 6) break;
+          }
+          if (chips.children.length > 0) info.appendChild(chips);
+        }
+        var actions = document.createElement('div'); actions.className = 'row-actions';
+        var dl = document.createElement('button'); dl.className = 'pill'; dl.type = 'button'; dl.textContent = '下载';
+        dl.addEventListener('click', function () { downloadBlob(f.bytes, f.mime, f.name); });
+        actions.appendChild(dl);
+        row.appendChild(info); row.appendChild(actions);
+        list.appendChild(row);
+      })(res.files[i]);
+    }
+    $('resultSection').classList.remove('hidden');
+  }
+
+  async function runDecrypt() {
+    if (!currentBytes) return;
+    var secret = $('secretInput').value;
+    if (!secret) { showError('请输入加密口令或恢复密钥'); return; }
+    showError('');
+    $('decryptBtn').disabled = true;
+    $('progressWrap').classList.remove('hidden');
+    $('resultSection').classList.add('hidden');
+    try {
+      var res = await decryptArchive(currentBytes, secret, function (stage, frac) {
+        $('progressStage').textContent = stage;
+        var pct = Math.max(0, Math.min(100, Math.round(frac * 100)));
+        $('progressPct').textContent = pct + '%';
+        $('progressBar').style.width = pct + '%';
+      });
+      renderResult(res);
+    } catch (e) {
+      showError(e.message || '解密失败');
+    } finally {
+      $('decryptBtn').disabled = false;
+    }
+  }
+  $('decryptBtn').addEventListener('click', runDecrypt);
+  $('secretInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') runDecrypt(); });
+  $('downloadManifestBtn').addEventListener('click', function () {
+    if (currentResult && currentResult.manifestRaw) {
+      downloadBlob(utf8Enc.encode(currentResult.manifestRaw), 'application/json', 'potags-manifest.json');
+    }
+  });
+  $('downloadAllBtn').addEventListener('click', function () {
+    if (!currentResult) return;
+    var i = 0;
+    (function next() {
+      if (i >= currentResult.files.length) return;
+      var f = currentResult.files[i++];
+      downloadBlob(f.bytes, f.mime, f.name);
+      setTimeout(next, 220);
+    })();
+  });
+})(typeof window !== 'undefined' ? window : globalThis);
+</script>
+</body>
+</html>

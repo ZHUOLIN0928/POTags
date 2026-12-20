@@ -131,31 +131,33 @@ impl Engine {
             assets,
         };
         let target = Path::new(&p.target_path);
-        let (recorded_target, cipher, kdf, blake3) = match mode {
+        let (recorded_target, cipher, kdf, blake3, recovery_key) = match mode {
             "files_only" | "embed_metadata" => {
                 fs::create_dir_all(target)?;
                 export_to_dir(&manifest.assets, target, mode == "embed_metadata")?;
                 let hash = blake3::hash(&serde_json::to_vec(&manifest)?)
                     .to_hex()
                     .to_string();
-                (p.target_path.clone(), None, None, hash)
+                (p.target_path.clone(), None, None, hash, None)
             }
             "bundle_with_index" => {
                 fs::create_dir_all(target)?;
                 let tar_path = target.join("potags-bundle.tar");
                 write_tar(File::create(&tar_path)?, &manifest)?;
                 let hash = crate::scanner::full_blake3(&tar_path)?;
-                (p.target_path.clone(), None, None, hash)
+                (p.target_path.clone(), None, None, hash, None)
             }
             _ => {
                 let archive_path = resolve_encrypted_target(target)?;
-                let kdf_params = encrypt_manifest_to_file(&manifest, &archive_path, secret.unwrap())?;
+                let (kdf_params, recovery_key) =
+                    encrypt_manifest_to_file(&manifest, &archive_path, secret.unwrap())?;
                 let hash = crate::scanner::full_blake3(&archive_path)?;
                 (
                     archive_path.to_string_lossy().into_owned(),
-                    Some("xchacha20-poly1305".to_string()),
+                    Some("xchacha20-poly1305-pq4".to_string()),
                     Some(kdf_params.to_string()),
                     hash,
+                    Some(recovery_key),
                 )
             }
         };
@@ -187,7 +189,17 @@ impl Engine {
             count,
             "completed",
         )?;
-        Ok(json!({ "job_id": job_id, "export_id": export_id }))
+        let resp = if let Some(recovery_key) = recovery_key {
+            json!({
+                "job_id": job_id,
+                "export_id": export_id,
+                "recovery_key": recovery_key,
+                "archive_path": recorded_target,
+            })
+        } else {
+            json!({ "job_id": job_id, "export_id": export_id })
+        };
+        Ok(resp)
     }
 }
 
@@ -258,6 +270,12 @@ fn export_to_dir(assets: &[ExportAsset], target_dir: &Path, write_xmp: bool) -> 
                 .or_else(|| asset.files.first());
             if let Some(primary) = primary {
                 let primary_rel = safe_rel_path(&primary.rel_path);
+                let primary_dest = target_dir.join(&primary_rel);
+                if let Some(note) = extract_asset_user_note(asset) {
+                    if primary_dest.is_file() {
+                        let _ = crate::payload_hash::embed_note_into_image(&primary_dest, &note);
+                    }
+                }
                 let xmp_rel = choose_xmp_path(&primary_rel, &asset.asset_id, &mut occupied);
                 let xmp_dest = target_dir.join(xmp_rel);
                 fs::create_dir_all(xmp_dest.parent().unwrap_or(target_dir))?;
@@ -266,6 +284,16 @@ fn export_to_dir(assets: &[ExportAsset], target_dir: &Path, write_xmp: bool) -> 
         }
     }
     Ok(())
+}
+
+fn extract_asset_user_note(asset: &ExportAsset) -> Option<String> {
+    asset
+        .signals
+        .iter()
+        .find(|s| s.extractor_name == "user_tags")
+        .and_then(|s| serde_json::from_str::<Value>(&s.payload_json).ok())
+        .and_then(|v| v.get("note").and_then(Value::as_str).map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
 }
 
 fn choose_xmp_path(

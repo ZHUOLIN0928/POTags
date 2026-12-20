@@ -9,6 +9,7 @@ pub mod engine;
 pub mod eval;
 pub mod export_crypto;
 pub mod export_ops;
+pub mod export_pq_crypto;
 pub mod export_restore;
 mod export_stream_crypto;
 mod resumable_export;
@@ -27,6 +28,7 @@ pub mod metadata;
 pub mod model_lifecycle;
 pub mod model_runtime;
 pub mod models;
+pub mod payload_hash;
 #[cfg(target_os = "macos")]
 pub mod onnx_analysis;
 #[cfg(target_os = "macos")]
