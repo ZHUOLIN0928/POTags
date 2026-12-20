@@ -376,21 +376,38 @@ private final class ArchiveDownloadRunner: NSObject, URLSessionDownloadDelegate,
     private let lock = NSLock()
     private var continuation: CheckedContinuation<URL, Error>?
     private var lastReportedProgress: Double = -1
+    private var sourceURL: URL?
+    private var activeSession: URLSession?
+    private var attempt: Int = 0
+    private let maxRetries: Int = 4
 
     init(onProgress: @escaping @Sendable (Double) -> Void) {
         self.onProgress = onProgress
     }
 
     func download(from url: URL) async throws -> URL {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = true
+        config.timeoutIntervalForRequest = 45
         config.timeoutIntervalForResource = 600
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        defer {
+            lock.withLock { activeSession = nil }
+            session.finishTasksAndInvalidate()
+        }
 
         return try await withCheckedThrowingContinuation { cont in
-            lock.withLock { continuation = cont }
-            session.downloadTask(with: url).resume()
+            lock.withLock {
+                continuation = cont
+                sourceURL = url
+                activeSession = session
+                attempt = 0
+            }
+            var request = URLRequest(url: url)
+            request.assumesHTTP3Capable = false
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            session.downloadTask(with: request).resume()
         }
     }
 
@@ -401,6 +418,22 @@ private final class ArchiveDownloadRunner: NSObject, URLSessionDownloadDelegate,
             return current
         }
         cont?.resume(with: result)
+    }
+
+    private static func isRetryableNetworkError(_ error: NSError) -> Bool {
+        guard error.domain == NSURLErrorDomain else { return false }
+        switch error.code {
+        case NSURLErrorNetworkConnectionLost,
+             NSURLErrorTimedOut,
+             NSURLErrorCannotConnectToHost,
+             NSURLErrorCannotFindHost,
+             NSURLErrorDNSLookupFailed,
+             NSURLErrorNotConnectedToInternet,
+             NSURLErrorResourceUnavailable:
+            return true
+        default:
+            return false
+        }
     }
 
     func urlSession(
@@ -442,6 +475,35 @@ private final class ArchiveDownloadRunner: NSObject, URLSessionDownloadDelegate,
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error { finish(with: .failure(error)) }
+        guard let error else { return }
+        let nsErr = error as NSError
+        if Self.isRetryableNetworkError(nsErr) {
+            let retryPlan: (URLSession, URL, Int)? = lock.withLock {
+                guard continuation != nil,
+                      attempt < maxRetries,
+                      let activeSession,
+                      let sourceURL else {
+                    return nil
+                }
+                attempt += 1
+                return (activeSession, sourceURL, attempt)
+            }
+            if let (retrySession, targetURL, currentAttempt) = retryPlan {
+                let resumeData = nsErr.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+                let delaySeconds = Double(currentAttempt) * 0.6
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delaySeconds) {
+                    if let resumeData, !resumeData.isEmpty {
+                        retrySession.downloadTask(withResumeData: resumeData).resume()
+                    } else {
+                        var request = URLRequest(url: targetURL)
+                        request.assumesHTTP3Capable = false
+                        request.cachePolicy = .reloadIgnoringLocalCacheData
+                        retrySession.downloadTask(with: request).resume()
+                    }
+                }
+                return
+            }
+        }
+        finish(with: .failure(error))
     }
 }
