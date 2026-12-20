@@ -11,6 +11,8 @@ public struct CloudNotificationOverlayHost: View {
         self.store = store
     }
 
+    @ViewState private var dismissedUpdatePillVersion: String = ""
+
     private var shouldShowDisclosure: Bool {
         store.launchPhase == .workspace
             && store.cloudState.currentAnnouncement == nil
@@ -20,12 +22,18 @@ public struct CloudNotificationOverlayHost: View {
     }
 
     private var shouldShowUpdatePill: Bool {
-        store.launchPhase == .workspace
-            && store.cloudState.availableUpdate != nil
+        guard let version = store.cloudState.availableUpdate?.version else { return false }
+        return store.launchPhase == .workspace
+            && dismissedUpdatePillVersion != version
             && store.cloudState.currentAnnouncement == nil
             && store.preferences.didAcknowledgeTelemetryNotice
             && !store.isImmersivePreview
             && !store.isLightboxOpen
+    }
+
+    private var bottomClearance: CGFloat {
+        let liftForBatchBar = store.selectionState.isMultiSelectMode && store.selectionState.selectionCount > 0
+        return liftForBatchBar ? 88 : 76
     }
 
     public var body: some View {
@@ -46,7 +54,7 @@ public struct CloudNotificationOverlayHost: View {
                     }
                 )
                 .padding(.trailing, store.showInspector ? 366 : 20)
-                .padding(.bottom, 20)
+                .padding(.bottom, bottomClearance)
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             } else if shouldShowDisclosure {
                 TelemetryDisclosureCard(
@@ -67,14 +75,20 @@ public struct CloudNotificationOverlayHost: View {
                     }
                 )
                 .padding(.trailing, store.showInspector ? 366 : 20)
-                .padding(.bottom, 20)
+                .padding(.bottom, bottomClearance)
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             } else if shouldShowUpdatePill, let release = store.cloudState.availableUpdate {
-                UpdateAvailablePill(version: release.version) {
-                    store.cloudState.showUpdateSheet = true
-                }
+                UpdateAvailablePill(
+                    version: release.version,
+                    onOpen: { store.cloudState.showUpdateSheet = true },
+                    onDismiss: {
+                        withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) {
+                            dismissedUpdatePillVersion = release.version
+                        }
+                    }
+                )
                 .padding(.trailing, store.showInspector ? 366 : 20)
-                .padding(.bottom, 20)
+                .padding(.bottom, bottomClearance)
                 .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -224,20 +238,34 @@ private struct TelemetryDisclosureCard: View {
 private struct UpdateAvailablePill: View {
     let version: String
     let onOpen: () -> Void
+    let onDismiss: () -> Void
 
     var body: some View {
-        Button(action: onOpen) {
-            HStack(spacing: 8) {
-                Image(systemName: "arrow.down.circle.fill")
-                    .font(POTagsTheme.iconRegular)
-                Text("发现新版本 v\(version)")
-                    .font(POTagsTheme.fontFootnoteMedium)
-                    .monospacedDigit()
+        HStack(spacing: 4) {
+            Button(action: onOpen) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(POTagsTheme.iconRegular)
+                    Text("发现新版本 v\(version)")
+                        .font(POTagsTheme.fontFootnoteMedium)
+                        .monospacedDigit()
+                }
+                .padding(.leading, 14)
+                .padding(.trailing, 6)
+                .padding(.vertical, 9)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
+            .buttonStyle(InlineTextButtonStyle(prominent: true))
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(POTagsTheme.iconMicro)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(GhostIconButtonStyle(size: 22))
+            .padding(.trailing, 8)
+            .help("暂时隐藏更新提示")
         }
-        .buttonStyle(InlineTextButtonStyle(prominent: true))
         .nativeLiquidGlassCapsule()
     }
 }

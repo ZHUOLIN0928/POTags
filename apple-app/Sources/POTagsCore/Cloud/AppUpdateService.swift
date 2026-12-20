@@ -90,6 +90,18 @@ public enum AppUpdateService {
             throw AppUpdateError.invalidServerResponse(http.statusCode)
         }
         let dto = try JSONDecoder().decode(GitHubReleaseDTO.self, from: data)
+        if let metaAsset = dto.assets.first(where: { $0.name == "POTags-release-meta.json" }),
+           let metaURL = URL(string: metaAsset.browserDownloadUrl),
+           metaURL.scheme?.lowercased() == "https" {
+            var metaReq = URLRequest(url: metaURL)
+            metaReq.timeoutInterval = 10
+            if let (metaData, metaResp) = try? await session.data(for: metaReq),
+               let metaHttp = metaResp as? HTTPURLResponse,
+               (200...299).contains(metaHttp.statusCode),
+               let parsed = try? JSONDecoder().decode(ReleaseUpdateInfo.self, from: metaData) {
+                return CloudManifestResponse(schemaVersion: 1, latestRelease: parsed, announcements: [])
+            }
+        }
         let normalizedVersion = dto.tagName.hasPrefix("v") || dto.tagName.hasPrefix("V")
             ? String(dto.tagName.dropFirst())
             : dto.tagName

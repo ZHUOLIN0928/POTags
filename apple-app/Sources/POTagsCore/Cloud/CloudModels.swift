@@ -304,7 +304,7 @@ public struct TelemetryReportPayload: Codable, Sendable, Equatable {
 public struct ReleaseUpdateInfo: Codable, Sendable, Equatable {
     public let version: String
     public let channel: String?
-    public let build: Int?
+    public let build: String?
     public let tag: String?
     public let publishedAt: String?
     public let notes: String?
@@ -331,7 +331,7 @@ public struct ReleaseUpdateInfo: Codable, Sendable, Equatable {
     public init(
         version: String,
         channel: String? = nil,
-        build: Int? = nil,
+        build: String? = nil,
         tag: String? = nil,
         publishedAt: String? = nil,
         notes: String? = nil,
@@ -352,6 +352,27 @@ public struct ReleaseUpdateInfo: Codable, Sendable, Equatable {
         self.byteSize = byteSize
         self.ed25519Sig = ed25519Sig
         self.minMacos = minMacos
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try c.decode(String.self, forKey: .version)
+        self.channel = try c.decodeIfPresent(String.self, forKey: .channel)
+        if let strBuild = try? c.decodeIfPresent(String.self, forKey: .build) {
+            self.build = strBuild
+        } else if let intBuild = try? c.decodeIfPresent(Int.self, forKey: .build) {
+            self.build = String(intBuild)
+        } else {
+            self.build = nil
+        }
+        self.tag = try c.decodeIfPresent(String.self, forKey: .tag)
+        self.publishedAt = try c.decodeIfPresent(String.self, forKey: .publishedAt)
+        self.notes = try c.decodeIfPresent(String.self, forKey: .notes)
+        self.downloadUrl = try c.decode(String.self, forKey: .downloadUrl)
+        self.sha256 = try c.decodeIfPresent(String.self, forKey: .sha256) ?? ""
+        self.byteSize = try c.decodeIfPresent(Int64.self, forKey: .byteSize) ?? 0
+        self.ed25519Sig = try c.decodeIfPresent(String.self, forKey: .ed25519Sig) ?? ""
+        self.minMacos = try c.decodeIfPresent(String.self, forKey: .minMacos)
     }
 }
 

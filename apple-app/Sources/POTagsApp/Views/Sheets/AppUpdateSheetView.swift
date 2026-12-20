@@ -91,18 +91,23 @@ public struct AppUpdateSheetView: View {
                         .font(POTagsTheme.fontCaptionSemibold)
                         .foregroundStyle(.secondary)
 
-                    Text(release?.notes?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                         ? (release?.notes ?? "")
-                         : "包含稳定性改进与性能优化。")
-                        .font(POTagsTheme.fontSubheadline)
-                        .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ReleaseNotesMarkdownView(
+                        rawNotes: release?.notes,
+                        colorScheme: colorScheme
+                    )
                 }
                 .padding(14)
             }
             .frame(maxWidth: .infinity, minHeight: 150, maxHeight: 240)
             .quietSurfaceCard(cornerRadius: 14)
+
+            if let release, !store.cloudState.isUpdateSigned {
+                InlineFeedbackBanner(
+                    message: "当前版本缺少 Ed25519 数字签名，暂不支持应用内自动安装，可前往 GitHub 手动下载。",
+                    isError: false
+                )
+                .accessibilityLabel("未签名版本 \(release.version)")
+            }
 
             if case .downloading(let progress) = phase {
                 VStack(alignment: .leading, spacing: 6) {
@@ -144,11 +149,18 @@ public struct AppUpdateSheetView: View {
                 .buttonStyle(QuietSecondaryButtonStyle())
                 .disabled(phase.isBusy)
 
-                Button(primaryActionTitle) {
-                    Task { await store.downloadAndInstallAvailableUpdate() }
+                if store.cloudState.isUpdateSigned {
+                    Button(primaryActionTitle) {
+                        Task { await store.downloadAndInstallAvailableUpdate() }
+                    }
+                    .buttonStyle(PrimaryActionButtonStyle())
+                    .disabled(phase.isBusy)
+                } else if let rawUrl = release?.downloadUrl, let url = URL(string: rawUrl), url.scheme?.lowercased() == "https" {
+                    Button("前往 GitHub 下载") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    .buttonStyle(PrimaryActionButtonStyle())
                 }
-                .buttonStyle(PrimaryActionButtonStyle())
-                .disabled(phase.isBusy || !store.cloudState.isUpdateSigned)
             }
         }
         .padding(24)
@@ -167,6 +179,63 @@ public struct AppUpdateSheetView: View {
         case .downloading, .verifying: return "正在准备..."
         case .installing: return "正在重启..."
         default: return "下载并安装更新"
+        }
+    }
+}
+
+private struct ReleaseNotesMarkdownView: View {
+    let rawNotes: String?
+    let colorScheme: ColorScheme
+
+    private var lines: [String] {
+        let trimmed = rawNotes?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty { return ["包含稳定性改进与性能优化。"] }
+        return trimmed.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("## ") {
+                    Text(String(trimmed.dropFirst(3)))
+                        .font(POTagsTheme.fontSubheadlineSemibold)
+                        .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
+                        .padding(.top, 2)
+                } else if trimmed.hasPrefix("### ") {
+                    Text(String(trimmed.dropFirst(4)))
+                        .font(POTagsTheme.fontFootnoteMedium)
+                        .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
+                        .padding(.top, 4)
+                } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("•")
+                            .font(POTagsTheme.fontFootnote)
+                            .foregroundStyle(.secondary)
+                        inlineMarkdownText(String(trimmed.dropFirst(2)))
+                    }
+                } else {
+                    inlineMarkdownText(trimmed)
+                }
+            }
+        }
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func inlineMarkdownText(_ source: String) -> Text {
+        do {
+            let attr = try AttributedString(
+                markdown: source,
+                options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+            )
+            return Text(attr)
+                .font(POTagsTheme.fontFootnote)
+                .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
+        } catch {
+            return Text(source)
+                .font(POTagsTheme.fontFootnote)
+                .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
         }
     }
 }
