@@ -11,16 +11,21 @@ final class VideoPlaybackClock {
     var duration: Double = 0
     var isPlaying: Bool = false
     var isScrubbing: Bool = false
+    var isItemReadyToPlay: Bool = false
 
     @ObservationIgnored private weak var observedPlayer: AVPlayer?
     @ObservationIgnored private var timeObserver: Any?
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var itemStatusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var isSeekInFlight: Bool = false
+    @ObservationIgnored private var pendingSeekTime: Double?
     @ObservationIgnored var onTick: ((Double, Double, Bool) -> Void)?
 
     func attach(to player: AVPlayer) {
         detach()
         observedPlayer = player
         isPlaying = player.timeControlStatus == .playing
+        isItemReadyToPlay = player.currentItem?.status == .readyToPlay
         let initialSec = CMTimeGetSeconds(player.currentTime())
         currentTime = (initialSec.isFinite && initialSec >= 0) ? initialSec : 0
         onTick?(currentTime, duration, isPlaying)
@@ -49,6 +54,36 @@ final class VideoPlaybackClock {
                 }
             }
         }
+
+        if let item = player.currentItem {
+            itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
+                let ready = observedItem.status == .readyToPlay
+                Task { @MainActor [weak self] in
+                    guard let self, self.isItemReadyToPlay != ready else { return }
+                    self.isItemReadyToPlay = ready
+                }
+            }
+        }
+    }
+
+    func scrubSeek(to seconds: Double, on player: AVPlayer) {
+        let clamped = duration > 0 ? min(duration, max(0, seconds)) : max(0, seconds)
+        if isSeekInFlight {
+            pendingSeekTime = clamped
+            return
+        }
+        isSeekInFlight = true
+        pendingSeekTime = nil
+        let cm = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] _ in
+            Task { @MainActor [weak self, weak player] in
+                guard let self else { return }
+                self.isSeekInFlight = false
+                if let next = self.pendingSeekTime, let player, self.observedPlayer === player {
+                    self.scrubSeek(to: next, on: player)
+                }
+            }
+        }
     }
 
     func detach() {
@@ -58,6 +93,11 @@ final class VideoPlaybackClock {
         timeObserver = nil
         statusObservation?.invalidate()
         statusObservation = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        isItemReadyToPlay = false
+        isSeekInFlight = false
+        pendingSeekTime = nil
         observedPlayer = nil
     }
 }

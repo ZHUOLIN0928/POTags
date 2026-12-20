@@ -130,6 +130,8 @@ pub(crate) fn load_coreml_session(path: &Path, model_name: &str) -> Result<(Sess
         Session::builder(runtime()?).map_err(|error| anyhow!(error.to_string()))?;
     builder = builder
         .with_intra_threads(2)
+        .map_err(|error| anyhow!(error.to_string()))?
+        .with_inter_threads(1)
         .map_err(|error| anyhow!(error.to_string()))?;
     let cache_dir = std::env::var_os("ORT_CACHE_DIR")
         .map(PathBuf::from)

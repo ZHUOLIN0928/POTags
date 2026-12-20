@@ -269,9 +269,18 @@ struct LightboxMediaStage: View {
             }
     }
 
+    private var fittedImageSize: CGSize {
+        guard let img = displayedImage, img.width > 0, img.height > 0, stageSize.width > 0, stageSize.height > 0 else {
+            return stageSize
+        }
+        let scale = min(stageSize.width / CGFloat(img.width), stageSize.height / CGFloat(img.height))
+        return CGSize(width: CGFloat(img.width) * scale, height: CGFloat(img.height) * scale)
+    }
+
     private func clampedOffset(_ proposed: CGSize, for zoom: CGFloat) -> CGSize {
-        let maxX = max(0, (zoom - 1.0) * stageSize.width * 0.5)
-        let maxY = max(0, (zoom - 1.0) * stageSize.height * 0.5)
+        let fitted = fittedImageSize
+        let maxX = max(0, (fitted.width * zoom - stageSize.width) * 0.5)
+        let maxY = max(0, (fitted.height * zoom - stageSize.height) * 0.5)
         return CGSize(
             width: max(-maxX, min(maxX, proposed.width)),
             height: max(-maxY, min(maxY, proposed.height))

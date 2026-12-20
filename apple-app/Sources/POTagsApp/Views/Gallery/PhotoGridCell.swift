@@ -248,35 +248,19 @@ struct PhotoGridCell: View, Equatable {
                 // 仅对当前悬停或正在拖拽的单格挂载 AppKit 原生拖拽源（滚动期 0 个 NSView 桥接开销！）
                 if isHovered || isDragSessionActive {
                     CellDragTriggerHost(
-                        selectionState: selectionState,
-                        token: selectionState.token(for: item.assetId),
+                        selectionState: selectionState, token: selectionState.token(for: item.assetId),
                         urlsProvider: dragFileURLsProvider,
-                        onDragInteractionActive: { active in
-                            isDragSessionActive = active
-                            onDragInteractionActive(active)
-                        },
-                        onDragWillBegin: onDragWillBegin,
-                        onPrimaryClick: onPrimaryTap
+                        onDragInteractionActive: { active in isDragSessionActive = active; onDragInteractionActive(active) },
+                        onDragWillBegin: onDragWillBegin, onPrimaryClick: onPrimaryTap
                     )
                 }
             }
             .overlay {
-                SelectionRingOverlay(
-                    selectionState: selectionState,
-                    token: selectionState.token(for: item.assetId),
-                    isHovered: isHovered
-                )
+                SelectionRingOverlay(selectionState: selectionState, token: selectionState.token(for: item.assetId), isHovered: isHovered)
             }
             .overlay {
-                // 仅在悬停单格上采集 Hero 起点坐标（滚动期 0 个 onGeometryChange，保 120Hz 零开销）
-                if isHovered, let heroState {
-                    Color.clear
-                        .allowsHitTesting(false)
-                        .onGeometryChange(for: CGRect.self) { geo in
-                            geo.frame(in: .named("potagsWindowRoot"))
-                        } action: { rect in
-                            heroState.recordCellFrame(rect, for: item.assetId)
-                        }
+                if let heroState {
+                    HeroCellFrameObserver(assetId: item.assetId, selectionState: selectionState, isHovered: isHovered, heroState: heroState)
                 }
             }
             .contentShape(Rectangle())
@@ -297,21 +281,12 @@ struct PhotoGridCell: View, Equatable {
             .onTapGesture(perform: onPrimaryTap)
             .contextMenu {
                 PhotoGridCellContextMenu(
-                    item: item,
-                    selectionState: selectionState,
-                    isViewingUserAlbum: isViewingUserAlbum,
-                    isViewingPerson: isViewingPerson,
-                    isViewingPrivacyReview: isViewingPrivacyReview,
-                    onOpenLightbox: onOpenLightbox,
-                    onToggleFavorite: onToggleFavorite,
-                    onToggleSelect: onToggleSelect,
-                    onRemoveFromAlbum: onRemoveFromAlbum,
-                    onRemoveFromPerson: onRemoveFromPerson,
-                    onMoveToVault: onMoveToVault,
-                    onMarkPrivacySafe: onMarkPrivacySafe,
-                    onRevealInFinder: onRevealInFinder,
-                    onExport: onExport,
-                    addToAlbumMenu: addToAlbumMenu
+                    item: item, selectionState: selectionState, isViewingUserAlbum: isViewingUserAlbum,
+                    isViewingPerson: isViewingPerson, isViewingPrivacyReview: isViewingPrivacyReview,
+                    onOpenLightbox: onOpenLightbox, onToggleFavorite: onToggleFavorite, onToggleSelect: onToggleSelect,
+                    onRemoveFromAlbum: onRemoveFromAlbum, onRemoveFromPerson: onRemoveFromPerson,
+                    onMoveToVault: onMoveToVault, onMarkPrivacySafe: onMarkPrivacySafe,
+                    onRevealInFinder: onRevealInFinder, onExport: onExport, addToAlbumMenu: addToAlbumMenu
                 )
             }
     }
@@ -388,11 +363,27 @@ private struct SelectionRingOverlay: View {
         let isSelected = selectionState.isMultiSelectMode && token.isSelected
         RoundedRectangle(cornerRadius: 5, style: .continuous)
             .strokeBorder(
-                isSelected
-                    ? Color.accentColor
-                    : (isHovered ? POTagsTheme.primaryText(for: colorScheme).opacity(0.20) : Color.clear),
+                isSelected ? Color.accentColor : (isHovered ? POTagsTheme.primaryText(for: colorScheme).opacity(0.20) : Color.clear),
                 lineWidth: isSelected ? 2.0 : 1.0
             )
             .allowsHitTesting(false)
+    }
+}
+
+/// 隔离的 Hero 坐标采集器：仅在悬停或主选中单格挂载 onGeometryChange，滚动期 0 开销且避免牵连其余单元格重绘
+private struct HeroCellFrameObserver: View {
+    let assetId: String
+    let selectionState: SelectionState
+    let isHovered: Bool
+    let heroState: HeroTransitionState
+
+    var body: some View {
+        if isHovered || selectionState.primarySelectedAssetId == assetId {
+            Color.clear
+                .allowsHitTesting(false)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("potagsWindowRoot")) } action: {
+                    heroState.recordCellFrame($0, for: assetId)
+                }
+        }
     }
 }

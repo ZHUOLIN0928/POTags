@@ -184,25 +184,23 @@ impl Snapshot {
     // cannot observe in-place edits to its children: consult historical events,
     // and also reconcile periodically, even on volumes without an event journal.
     pub fn unchanged(&self, engine: &Engine, root: &Path, rid: &str) -> Result<bool> {
-        let (stream, id, dirs) = {
-            let db = engine.db.lock().unwrap();
-            let checkpoint: Option<(String, i64, i64)> = db
-                .conn
+        let Some((stream, id, dirs)) = engine.with_read_conn(|conn| {
+            let checkpoint: Option<(String, i64, i64)> = conn
                 .query_row(
                     "SELECT stream_uuid, event_id, verified_at FROM scan_events
-                 WHERE root_id=?1 AND pending_flags=0",
+                     WHERE root_id=?1 AND pending_flags=0",
                     [rid],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
             let Some((stream, id, verified_at)) = checkpoint else {
-                return Ok(false);
+                return Ok(None);
             };
             let lifetime = if stream.is_empty() { 15 * 60 } else { 24 * 60 * 60 };
             if !(0..lifetime).contains(&chrono::Utc::now().timestamp().saturating_sub(verified_at)) {
-                return Ok(false);
+                return Ok(None);
             }
-            let mut stmt = db.conn.prepare_cached(
+            let mut stmt = conn.prepare_cached(
                 "SELECT rel_path,identity,mtime_ns FROM scan_directories WHERE root_id=?1 ORDER BY rel_path",
             )?;
             let dirs = stmt
@@ -214,7 +212,9 @@ impl Snapshot {
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            (stream, id, dirs)
+            Ok(Some((stream, id, dirs)))
+        })? else {
+            return Ok(false);
         };
         if !dirs.first().is_some_and(|d| d.rel.is_empty()) || !dirs.iter().all(|d| d.matches(root)) {
             return Ok(false);

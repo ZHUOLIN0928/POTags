@@ -14,7 +14,6 @@ use crate::{
     video_pipeline, vision_ocr, Engine,
 };
 use anyhow::Result;
-use rusqlite::params;
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -164,7 +163,10 @@ fn analyze_video_batch_phase2(batch: Vec<VideoPhase1>, workers: usize) -> Vec<An
     // 2. 跨视频单锁连跑 SigLIP2
     let mut flat_vecs: Vec<Option<Vec<f32>>> = if run_siglip && !flat_vit.is_empty() {
         let slices: Vec<&[f32]> = flat_vit.iter().map(Vec::as_slice).collect();
-        siglip2::embed_images_batch(&slices).unwrap_or_else(|_| vec![None; total_segs])
+        siglip2::embed_images_batch(&slices).unwrap_or_else(|e| {
+            eprintln!("[video_analysis] SigLIP2 批量推理失败: {e:#}");
+            vec![None; total_segs]
+        })
     } else {
         vec![None; total_segs]
     };
@@ -265,14 +267,17 @@ fn analyze_video_batch_phase2(batch: Vec<VideoPhase1>, workers: usize) -> Vec<An
             }
         }
         if !nsfw_slices.is_empty() {
-            if let Ok(probs) = crate::onnx_nsfw::classify_nsfw_batch(&nsfw_slices) {
-                for (vid_idx, p_opt) in nsfw_owners.into_iter().zip(probs) {
-                    if let Some(p) = p_opt {
-                        nsfw_max_by_video[vid_idx] = Some(
-                            nsfw_max_by_video[vid_idx].map_or(p, |cur| cur.max(p)),
-                        );
+            match crate::onnx_nsfw::classify_nsfw_batch(&nsfw_slices) {
+                Ok(probs) => {
+                    for (vid_idx, p_opt) in nsfw_owners.into_iter().zip(probs) {
+                        if let Some(p) = p_opt {
+                            nsfw_max_by_video[vid_idx] = Some(
+                                nsfw_max_by_video[vid_idx].map_or(p, |cur| cur.max(p)),
+                            );
+                        }
                     }
                 }
+                Err(e) => eprintln!("[video_analysis] NSFW 批量推理失败: {e:#}"),
             }
         }
     }
@@ -383,21 +388,15 @@ impl Engine {
             if !crate::scheduler::asset_is_active(&tx, &asset_id)? {
                 continue;
             }
-            tx.execute(
-                "INSERT OR REPLACE INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at)
-                 VALUES(?1, ?2, ?3, 'failed', ?4)",
-                params![asset_id, vcap, vver, now],
-            )?;
+            let timeline_failed =
+                crate::scheduler_writers::mark_cap_transient_or_failed(&tx, &asset_id, (vcap, vver), &now)?;
             if siglip2::vision_available() {
-                tx.execute(
-                    "INSERT OR REPLACE INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at)
-                     VALUES(?1, ?2, ?3, 'failed', ?4)",
-                    params![asset_id, scap, sver, now],
-                )?;
-                advance_job(&tx, library_id, "semantic_embed", true, &now)?;
+                let sem_failed =
+                    crate::scheduler_writers::mark_cap_transient_or_failed(&tx, &asset_id, (scap, sver), &now)?;
+                advance_job(&tx, library_id, "semantic_embed", sem_failed, &now)?;
             }
-            advance_job(&tx, library_id, "ocr_extract", true, &now)?;
-            advance_job(&tx, library_id, "ai_provenance", true, &now)?;
+            advance_job(&tx, library_id, "ocr_extract", timeline_failed, &now)?;
+            advance_job(&tx, library_id, "ai_provenance", timeline_failed, &now)?;
             processed += 1;
         }
         if any_new_faces {

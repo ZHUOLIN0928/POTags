@@ -107,6 +107,7 @@ pub fn transcribe_video_offline(path: &Path, duration_ms: u64, has_audio_activit
             match written {
                 -1 => empty_transcript("permission_required", loc),
                 -2 => empty_transcript("on_device_model_unavailable", loc),
+                -3 => empty_transcript("asr_error", loc),
                 -4 => empty_transcript("timeout", loc),
                 -5 => empty_transcript("buffer_overflow", loc),
                 w if w < 0 => empty_transcript("asr_error", loc),
@@ -408,6 +409,7 @@ mod tests {
         };
         assert!(should_try_fallback(&low, "zh-CN"));
         assert!(should_try_fallback(&mixed, "zh-CN"));
+        assert!(!should_try_fallback(&empty_transcript("asr_error", "zh-CN"), "zh-CN"));
         assert!(prefer_fallback_transcript(&low, &clean_en));
         assert!(prefer_fallback_transcript(&mixed, &clean_en));
     }

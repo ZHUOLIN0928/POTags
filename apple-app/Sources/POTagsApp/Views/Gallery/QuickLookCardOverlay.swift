@@ -10,12 +10,23 @@ struct QuickLookCardOverlay: View {
     let asset: AssetSummary
     let originFrame: CGRect?
     let isExpanded: Bool
+    let isPlaybackActive: Bool
     let onDismiss: () -> Void
     let onOpenDetail: (String) -> Void
 
     @ViewState private var previewImage: CGImage?
     @ViewState private var loadedAssetId: String = ""
     @ViewState private var resolvedVideoPath: String?
+    @ViewState private var zoomScale: CGFloat = 1.0
+    @ViewState private var pinchScale: CGFloat = 1.0
+    @ViewState private var panOffset: CGSize = .zero
+    @ViewState private var dragOffset: CGSize = .zero
+
+    private var effectiveZoom: CGFloat { max(1.0, min(6.0, zoomScale * pinchScale)) }
+    private var isZoomedIn: Bool { effectiveZoom > 1.01 }
+    private var effectivePan: CGSize {
+        isZoomedIn ? CGSize(width: panOffset.width + dragOffset.width, height: panOffset.height + dragOffset.height) : .zero
+    }
 
     private var activeDetail: AssetsDetailResult? { store.selectionState.validDetail(for: asset.assetId) }
     private var presentation: AssetDetailPresentation { AssetDetailPresentation(asset: asset, detail: activeDetail) }
@@ -42,8 +53,8 @@ struct QuickLookCardOverlay: View {
         return result
     }
 
-    private var resolvedAspectRatio: CGFloat {
-        if let img = (loadedAssetId == asset.assetId ? previewImage : nil) ?? cachedFastImage(), img.height > 0 {
+    private func resolvedAspectRatio(fastImg: CGImage?) -> CGFloat {
+        if let img = (loadedAssetId == asset.assetId ? previewImage : nil) ?? fastImg, img.height > 0 {
             return max(0.52, min(1.85, CGFloat(img.width) / CGFloat(img.height)))
         }
         if let w = asset.width, let h = asset.height, w > 0, h > 0 {
@@ -53,28 +64,30 @@ struct QuickLookCardOverlay: View {
     }
 
     var body: some View {
+        let fastImg = cachedFastImage()
         GeometryReader { geo in
             let infoWidth: CGFloat = 248
             let maxMediaWidth = max(280, min(geo.size.width * 0.78 - infoWidth, 720))
             let maxCardHeight = max(380, min(geo.size.height * 0.80, 680))
-            let aspect = resolvedAspectRatio
+            let aspect = resolvedAspectRatio(fastImg: fastImg)
             let rawMediaWidth = min(maxMediaWidth, maxCardHeight * aspect)
             let rawCardHeight = min(maxCardHeight, max(360, rawMediaWidth / aspect))
             let mediaWidth = floor(max(240, min(maxMediaWidth, rawCardHeight * aspect)))
             let cardHeight = floor(rawCardHeight)
             let cardWidth = mediaWidth + infoWidth + 0.5
-            let targetCenter = CGPoint(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
+            let rootFrame = geo.frame(in: .named("potagsWindowRoot"))
+            let targetCenter = CGPoint(x: rootFrame.midX, y: rootFrame.midY)
             let origin = originFrame.flatMap { $0.width > 12 && $0.height > 12 ? $0 : nil }
-            let mediaCenterWhenExpanded = CGPoint(x: targetCenter.x - infoWidth * 0.5, y: targetCenter.y)
-            let collapsedOffsetX: CGFloat = origin.map { $0.midX - mediaCenterWhenExpanded.x } ?? 0
-            let collapsedOffsetY: CGFloat = origin.map { $0.midY - mediaCenterWhenExpanded.y } ?? 0
             let collapsedScaleX: CGFloat = origin.map { max(0.12, min(0.85, $0.width / max(1, mediaWidth))) } ?? 0.90
             let collapsedScaleY: CGFloat = origin.map { max(0.12, min(0.85, $0.height / max(1, cardHeight))) } ?? 0.90
             let collapsedScale = min(collapsedScaleX, collapsedScaleY)
+            let mediaCenterX = targetCenter.x + (mediaWidth - cardWidth) * 0.5
+            let collapsedOffsetX: CGFloat = origin.map { $0.midX - (targetCenter.x + (mediaCenterX - targetCenter.x) * collapsedScale) } ?? 0
+            let collapsedOffsetY: CGFloat = origin.map { $0.midY - targetCenter.y } ?? 0
 
             ZStack {
                 HStack(spacing: 0) {
-                    mediaPane(width: mediaWidth, height: cardHeight)
+                    mediaPane(width: mediaWidth, height: cardHeight, fastImg: fastImg)
 
                     Rectangle()
                         .fill(POTagsTheme.hairline(for: colorScheme))
@@ -91,80 +104,127 @@ struct QuickLookCardOverlay: View {
                 .shadow(color: Color.black.opacity(isExpanded ? (colorScheme == .dark ? 0.42 : 0.18) : 0.04), radius: isExpanded ? 22 : 6, x: 0, y: isExpanded ? 10 : 2)
                 .compositingGroup()
                 .scaleEffect(isExpanded || reduceMotion ? 1.0 : collapsedScale)
-                .offset(
-                    x: (isExpanded || reduceMotion) ? 0 : collapsedOffsetX,
-                    y: (isExpanded || reduceMotion) ? 0 : collapsedOffsetY
-                )
+                .offset(x: (isExpanded || reduceMotion) ? 0 : collapsedOffsetX, y: (isExpanded || reduceMotion) ? 0 : collapsedOffsetY)
                 .opacity(origin != nil ? (isExpanded ? 1.0 : 0.96) : (isExpanded ? 1.0 : 0.0))
                 .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .onTapGesture {}
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .task(id: asset.assetId) {
-            await loadPreview()
-        }
+        .ignoresSafeArea()
+        .onChange(of: asset.assetId) { _, _ in resetZoom() }
+        .onChange(of: isExpanded) { _, expanded in if !expanded { resetZoom() } }
+        .task(id: asset.assetId) { await loadPreview() }
     }
 
-    private func mediaPane(width: CGFloat, height: CGFloat) -> some View {
-        ZStack {
+    private func mediaPane(width: CGFloat, height: CGFloat, fastImg: CGImage?) -> some View {
+        let bounds = CGSize(width: width, height: height)
+        let displayedImg = (loadedAssetId == asset.assetId ? previewImage : nil) ?? fastImg
+        let canZoom = isExpanded && !isSensitiveProtected
+        return ZStack {
             Color(hex: 0x0F0F11)
 
-            if asset.mediaKind == .video, let videoPath = resolvedVideoPath ?? store.fastPreviewPath(for: asset.assetId), asset.isOnline {
-                QuickLookInlineVideoPlayer(filePath: videoPath, isSensitiveProtected: isSensitiveProtected)
-                    .frame(width: width, height: height)
-            } else if let img = (loadedAssetId == asset.assetId ? previewImage : nil) ?? cachedFastImage() {
-                Image(decorative: img, scale: 1.0)
-                    .resizable()
-                    .scaledToFill()
-                    .blur(radius: isSensitiveProtected ? 28 : 0)
-                    .frame(width: width, height: height)
-                    .clipped()
-            } else {
-                VStack(spacing: 10) {
-                    Image(systemName: asset.isOnline ? asset.mediaKind.systemSymbol : "externaldrive.badge.minus")
-                        .font(POTagsTheme.iconEmpty)
-                        .foregroundStyle(Color.white.opacity(0.45))
-                    Text(asset.isOnline ? "正在加载预览..." : "存储卷离线")
-                        .font(POTagsTheme.fontFootnote)
-                        .foregroundStyle(Color.white.opacity(0.55))
+            Group {
+                if asset.mediaKind == .video, let videoPath = resolvedVideoPath ?? store.fastPreviewPath(for: asset.assetId), asset.isOnline {
+                    QuickLookInlineVideoPlayer(filePath: videoPath, isSensitiveProtected: isSensitiveProtected, isPlaybackActive: isPlaybackActive)
+                        .frame(width: width, height: height)
+                } else if let img = displayedImg {
+                    Image(decorative: img, scale: 1.0)
+                        .resizable()
+                        .scaledToFit()
+                        .blur(radius: isSensitiveProtected ? 28 : 0)
+                        .frame(width: width, height: height)
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: asset.isOnline ? asset.mediaKind.systemSymbol : "externaldrive.badge.minus")
+                            .font(POTagsTheme.iconEmpty).foregroundStyle(Color.white.opacity(0.45))
+                        Text(asset.isOnline ? "正在加载预览..." : "存储卷离线")
+                            .font(POTagsTheme.fontFootnote).foregroundStyle(Color.white.opacity(0.55))
+                    }
                 }
             }
+            .scaleEffect(effectiveZoom)
+            .offset(effectivePan)
 
             if isSensitiveProtected {
                 VStack(spacing: 6) {
-                    Image(systemName: "eye.slash.fill")
-                        .font(POTagsTheme.iconLarge)
-                    Text("已开启敏感内容模糊保护")
-                        .font(POTagsTheme.fontFootnoteMedium)
+                    Image(systemName: "eye.slash.fill").font(POTagsTheme.iconLarge)
+                    Text("已开启敏感内容模糊保护").font(POTagsTheme.fontFootnoteMedium)
                 }
                 .foregroundStyle(Color.white.opacity(0.92))
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 16).padding(.vertical, 10)
                 .background(Capsule(style: .continuous).fill(Color.black.opacity(0.52)))
             } else if asset.mediaKind == .livePhoto {
                 VStack {
                     HStack {
                         HStack(spacing: 4) {
-                            Image(systemName: "livephoto")
-                                .font(POTagsTheme.iconMicro)
-                            Text("实况")
-                                .font(POTagsTheme.fontMicro)
+                            Image(systemName: "livephoto").font(POTagsTheme.iconMicro)
+                            Text("实况").font(POTagsTheme.fontMicro)
                         }
                         .foregroundStyle(Color.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
                         .background(Capsule(style: .continuous).fill(Color.black.opacity(0.52)))
                         Spacer()
                     }
                     Spacer()
                 }
-                .padding(14)
-                .allowsHitTesting(false)
+                .padding(14).allowsHitTesting(false)
+            }
+
+            if canZoom && effectiveZoom > 1.02 {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) { resetZoom() }
+                        } label: {
+                            Text(String(format: "%.1f×", effectiveZoom))
+                                .font(POTagsTheme.fontMicro).monospacedDigit()
+                                .padding(.horizontal, 10)
+                        }
+                        .buttonStyle(FloatingGlassControlButtonStyle(isCircle: false, size: 28))
+                        .help("还原缩放 (1.0×)")
+                    }
+                }
+                .padding(12)
             }
         }
         .frame(width: width, height: height)
         .clipped()
+        .contentShape(Rectangle())
+        .gesture(canZoom ? MagnifyGesture()
+            .onChanged { pinchScale = $0.magnification }
+            .onEnded { value in
+                let finalZoom = max(1.0, min(6.0, zoomScale * value.magnification))
+                withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                    zoomScale = finalZoom < 1.06 ? 1.0 : finalZoom
+                    panOffset = finalZoom < 1.06 ? .zero : clampedPan(panOffset, zoom: finalZoom, bounds: bounds)
+                    pinchScale = 1.0; dragOffset = .zero
+                }
+            } : nil)
+        .simultaneousGesture(canZoom && isZoomedIn ? DragGesture(minimumDistance: 2)
+            .onChanged { dragOffset = $0.translation }
+            .onEnded { value in
+                let next = clampedPan(CGSize(width: panOffset.width + value.translation.width, height: panOffset.height + value.translation.height), zoom: effectiveZoom, bounds: bounds)
+                withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) { panOffset = next; dragOffset = .zero }
+            } : nil)
+        .onTapGesture(count: 2) {
+            guard canZoom else { return }
+            withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                if isZoomedIn { resetZoom() } else { zoomScale = 2.2; pinchScale = 1.0; panOffset = .zero; dragOffset = .zero }
+            }
+        }
+    }
+
+    private func resetZoom() {
+        zoomScale = 1.0; pinchScale = 1.0; panOffset = .zero; dragOffset = .zero
+    }
+
+    private func clampedPan(_ proposed: CGSize, zoom: CGFloat, bounds: CGSize) -> CGSize {
+        let maxX = max(0, (zoom - 1.0) * bounds.width * 0.5)
+        let maxY = max(0, (zoom - 1.0) * bounds.height * 0.5)
+        return CGSize(width: max(-maxX, min(maxX, proposed.width)), height: max(-maxY, min(maxY, proposed.height)))
     }
 
     private func infoStrip(width: CGFloat, height: CGFloat) -> some View {
@@ -172,24 +232,16 @@ struct QuickLookCardOverlay: View {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
-                        Image(systemName: asset.mediaKind.systemSymbol)
-                            .font(POTagsTheme.iconSmall)
-                            .foregroundStyle(.secondary)
-                        Text(mediaTypeLabel)
-                            .font(POTagsTheme.fontMicro)
-                            .foregroundStyle(.secondary)
+                        Image(systemName: asset.mediaKind.systemSymbol).font(POTagsTheme.iconSmall).foregroundStyle(.secondary)
+                        Text(mediaTypeLabel).font(POTagsTheme.fontMicro).foregroundStyle(.secondary)
                     }
                     Text(asset.primaryFilename)
-                        .font(POTagsTheme.fontBodyStrong)
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .truncationMode(.middle)
+                        .font(POTagsTheme.fontBodyStrong).foregroundStyle(.primary)
+                        .lineLimit(2).truncationMode(.middle)
                 }
                 Spacer(minLength: 4)
                 Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(POTagsTheme.iconSmall)
-                        .foregroundStyle(.secondary)
+                    Image(systemName: "xmark").font(POTagsTheme.iconSmall).foregroundStyle(.secondary)
                 }
                 .buttonStyle(GhostIconButtonStyle(size: 28, filledBackground: true))
                 .help("关闭速览 (Esc / Space)")
@@ -201,31 +253,20 @@ struct QuickLookCardOverlay: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     metaRow(symbol: "calendar", label: "拍摄时间", value: POTagsFormatters.displayDate(asset.capturedAt))
-
                     if let dims = dimensionsLabel {
                         let sizeStr = resolvedFileSizeBytes > 0 ? " · \(POTagsFormatters.fileSize(resolvedFileSizeBytes))" : ""
                         metaRow(symbol: "aspectratio", label: "尺寸与大小", value: "\(dims)\(sizeStr)")
                     } else if resolvedFileSizeBytes > 0 {
                         metaRow(symbol: "doc", label: "文件大小", value: POTagsFormatters.fileSize(resolvedFileSizeBytes))
                     }
-
                     if let dur = POTagsFormatters.videoDuration(asset.durationMs), asset.mediaKind == .video {
                         metaRow(symbol: "clock", label: "时长", value: dur)
                     }
-
-                    if let camera = cameraLabel {
-                        metaRow(symbol: "camera", label: "设备", value: camera)
-                    }
-
-                    if let location = asset.locationLabel, !location.isEmpty {
-                        metaRow(symbol: "mappin.and.ellipse", label: "地点", value: location)
-                    }
-
+                    if let camera = cameraLabel { metaRow(symbol: "camera", label: "设备", value: camera) }
+                    if let location = asset.locationLabel, !location.isEmpty { metaRow(symbol: "mappin.and.ellipse", label: "地点", value: location) }
                     if asset.rating > 0 {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("评分")
-                                .font(POTagsTheme.fontMicro)
-                                .foregroundStyle(.tertiary)
+                            Text("评分").font(POTagsTheme.fontMicro).foregroundStyle(.tertiary)
                             HStack(spacing: 3) {
                                 ForEach(1...5, id: \.self) { star in
                                     Image(systemName: star <= asset.rating ? "star.fill" : "star")
@@ -235,23 +276,15 @@ struct QuickLookCardOverlay: View {
                             }
                         }
                     }
-
                     if !combinedTags.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("标签")
-                                .font(POTagsTheme.fontMicro)
-                                .foregroundStyle(.tertiary)
+                            Text("标签").font(POTagsTheme.fontMicro).foregroundStyle(.tertiary)
                             FlowLayout(spacing: 5) {
                                 ForEach(combinedTags, id: \.self) { tag in
                                     Text(tag)
-                                        .font(POTagsTheme.fontMicro)
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(
-                                            Capsule(style: .continuous)
-                                                .fill(POTagsTheme.elevatedSurface(for: colorScheme))
-                                        )
+                                        .font(POTagsTheme.fontMicro).foregroundStyle(.secondary)
+                                        .padding(.horizontal, 8).padding(.vertical, 3)
+                                        .background(Capsule(style: .continuous).fill(POTagsTheme.elevatedSurface(for: colorScheme)))
                                 }
                             }
                         }
@@ -264,12 +297,9 @@ struct QuickLookCardOverlay: View {
             Spacer(minLength: 12)
 
             VStack(spacing: 8) {
-                Button {
-                    onOpenDetail(asset.assetId)
-                } label: {
+                Button { onOpenDetail(asset.assetId) } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(POTagsTheme.iconSmall)
+                        Image(systemName: "arrow.up.left.and.arrow.down.right").font(POTagsTheme.iconSmall)
                         Text("打开详情")
                     }
                     .frame(maxWidth: .infinity)
@@ -277,9 +307,7 @@ struct QuickLookCardOverlay: View {
                 .buttonStyle(PrimaryActionButtonStyle())
 
                 HStack(spacing: 8) {
-                    Button {
-                        Task { await store.toggleFavorite(assetId: asset.assetId) }
-                    } label: {
+                    Button { Task { await store.toggleFavorite(assetId: asset.assetId) } } label: {
                         HStack(spacing: 5) {
                             Image(systemName: asset.isFavorite ? "heart.fill" : "heart")
                                 .font(POTagsTheme.iconSmall)
@@ -291,11 +319,8 @@ struct QuickLookCardOverlay: View {
                     }
                     .buttonStyle(QuietSecondaryButtonStyle())
 
-                    Button {
-                        Task { await store.revealInFinder(assetId: asset.assetId) }
-                    } label: {
-                        Image(systemName: "folder")
-                            .font(POTagsTheme.iconRegular)
+                    Button { Task { await store.revealInFinder(assetId: asset.assetId) } } label: {
+                        Image(systemName: "folder").font(POTagsTheme.iconRegular)
                     }
                     .buttonStyle(GhostIconButtonStyle(size: 38, filledBackground: true))
                     .help("在访达中显示")

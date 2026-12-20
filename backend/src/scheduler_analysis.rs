@@ -143,7 +143,7 @@ impl Engine {
                AND f.hash_state = 'verified' AND a.media_kind != 'video'
                AND a.vault_state = 'none' AND a.is_deleted = 0
                AND {missing}
-             ORDER BY COALESCE(a.captured_at, f.created_at) DESC, f.created_at ASC LIMIT ?2"
+             ORDER BY COALESCE(a.captured_at, a.imported_at) DESC, a.asset_id DESC LIMIT ?2"
         );
         let pending = self.with_read_conn(|conn| {
             crate::scheduler::pending_asset_paths(conn, &sql, library_id, max)
@@ -340,11 +340,14 @@ impl Engine {
             .enumerate()
             .filter_map(|(i, p)| (p.work.need_siglip && p.vit_224.is_some()).then_some(i))
             .collect();
+        let mut siglip_batch_errored = false;
         if !sig_idx.is_empty() {
             let slices: Vec<&[f32]> = sig_idx.iter().map(|&i| phase1_items[i].vit_224.as_deref().unwrap()).collect();
-            if let Ok(outs) = siglip2::embed_images_batch(&slices) {
-                for (i, v) in sig_idx.into_iter().zip(outs) {
-                    batch_siglip[i] = v;
+            match siglip2::embed_images_batch(&slices) {
+                Ok(outs) => for (i, v) in sig_idx.into_iter().zip(outs) { batch_siglip[i] = v; },
+                Err(e) => {
+                    siglip_batch_errored = true;
+                    eprintln!("[scheduler_analysis] SigLIP2 批量推理失败（本批暂不标 failed）: {e:#}");
                 }
             }
         }
@@ -356,10 +359,9 @@ impl Engine {
             .collect();
         if !nsfw_idx.is_empty() {
             let slices: Vec<&[f32]> = nsfw_idx.iter().map(|&i| phase1_items[i].vit_224.as_deref().unwrap()).collect();
-            if let Ok(outs) = crate::onnx_nsfw::classify_nsfw_batch(&slices) {
-                for (i, v) in nsfw_idx.into_iter().zip(outs) {
-                    batch_nsfw[i] = v;
-                }
+            match crate::onnx_nsfw::classify_nsfw_batch(&slices) {
+                Ok(outs) => for (i, v) in nsfw_idx.into_iter().zip(outs) { batch_nsfw[i] = v; },
+                Err(e) => eprintln!("[scheduler_analysis] NSFW 批量推理失败: {e:#}"),
             }
         }
         let phase2_inputs: Vec<(Phase1Item, Option<Vec<f32>>, Option<f32>)> = phase1_items
@@ -477,7 +479,7 @@ impl Engine {
                         semantic_tags::write_bilingual_objects(&tx, &asset_id, objs, &now)?;
                         mark_cap_status(&tx, &asset_id, CAP_YOLOX, "done", &now)?;
                     } else {
-                        mark_cap_status(&tx, &asset_id, CAP_YOLOX, "failed", &now)?;
+                        let _ = mark_cap_transient_or_failed(&tx, &asset_id, CAP_YOLOX, &now)?;
                     }
                 }
                 if work.need_faces || work.need_core {
@@ -491,7 +493,11 @@ impl Engine {
                             && (item.embeddings.is_some()
                                 || (item.run_sface && item.preview_ok)
                                 || (!item.run_sface && item.vision.is_some()));
-                        mark_cap_status(&tx, &asset_id, CAP_FACES, if faces_ok { "done" } else { "failed" }, &now)?;
+                        if faces_ok {
+                            mark_cap_status(&tx, &asset_id, CAP_FACES, "done", &now)?;
+                        } else {
+                            let _ = mark_cap_transient_or_failed(&tx, &asset_id, CAP_FACES, &now)?;
+                        }
                     }
                 }
                 if work.need_siglip {
@@ -499,9 +505,9 @@ impl Engine {
                         siglip2::persist_semantic_vector(&tx, library_id, &asset_id, vec, &now)?;
                         mark_cap_status(&tx, &asset_id, CAP_SIGLIP2, "done", &now)?;
                         advance_job(&tx, library_id, "semantic_embed", false, &now)?;
-                    } else {
-                        mark_cap_status(&tx, &asset_id, CAP_SIGLIP2, "failed", &now)?;
-                        advance_job(&tx, library_id, "semantic_embed", true, &now)?;
+                    } else if !siglip_batch_errored {
+                        let failed = mark_cap_transient_or_failed(&tx, &asset_id, CAP_SIGLIP2, &now)?;
+                        advance_job(&tx, library_id, "semantic_embed", failed, &now)?;
                     }
                 }
                 if work.need_auto_tags {

@@ -5,14 +5,18 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
-    time::Instant,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
+
+static VIDEO_LRU_TICK: AtomicU64 = AtomicU64::new(1);
 
 struct CachedVideoSegments {
     fingerprint: (i64, String, i64),
     dim: usize,
-    last_used: Instant,
+    last_used: AtomicU64,
     /// 与 `matrix` 按行一一对应：`(asset_id, start_ms, end_ms)`
     meta: Vec<(String, u64, u64)>,
     /// 按 `asset_id` 索引到 `meta`/`matrix` 行下标，供秒级跳转零 SQL 直查
@@ -27,6 +31,10 @@ pub fn clear_cache() {
     if let Some(cache) = VIDEO_SEG_CACHE.get() {
         cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+}
+
+pub fn clear_video_segment_cache() {
+    clear_cache();
 }
 
 fn db_cache_key(conn: &Connection, library_id: &str) -> Option<String> {
@@ -135,7 +143,7 @@ fn get_or_load_segments(
         return Ok(Some(Arc::new(CachedVideoSegments {
             fingerprint: fp,
             dim,
-            last_used: Instant::now(),
+            last_used: AtomicU64::new(VIDEO_LRU_TICK.fetch_add(1, Ordering::Relaxed)),
             meta,
             by_asset,
             matrix,
@@ -148,6 +156,7 @@ fn get_or_load_segments(
             .get(&cache_key)
             .filter(|c| c.fingerprint == fp && c.dim == dim)
         {
+            hit.last_used.store(VIDEO_LRU_TICK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
             return Ok(Some(Arc::clone(hit)));
         }
     }
@@ -156,7 +165,7 @@ fn get_or_load_segments(
     let entry = Arc::new(CachedVideoSegments {
         fingerprint: fp,
         dim,
-        last_used: Instant::now(),
+        last_used: AtomicU64::new(VIDEO_LRU_TICK.fetch_add(1, Ordering::Relaxed)),
         meta,
         by_asset,
         matrix,
@@ -165,7 +174,7 @@ fn get_or_load_segments(
     if guard.len() >= 4 && !guard.contains_key(&cache_key) {
         if let Some(oldest) = guard
             .iter()
-            .min_by_key(|(_, v)| v.last_used)
+            .min_by_key(|(_, v)| v.last_used.load(Ordering::Relaxed))
             .map(|(k, _)| k.clone())
         {
             guard.remove(&oldest);

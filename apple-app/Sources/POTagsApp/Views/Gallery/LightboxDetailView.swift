@@ -42,6 +42,7 @@ public struct LightboxDetailView: View {
     @ViewState var hasManualLUTOverride: Bool = false
     @ViewState var lutRestoredImage: CGImage?
     @ViewState var activeVideoLUTComposition: AVVideoComposition?
+    @ViewState var lutTask: Task<Void, Never>?
 
     public init(
         store: AppStore,
@@ -79,11 +80,8 @@ public struct LightboxDetailView: View {
             }
         }
         if let path = store.fastPreviewPath(for: asset.assetId) {
-            return ThumbnailCache.shared.cachedMemoryImage(
-                for: path,
-                maxPixelSize: targetDetailPixels,
-                fallbackPixelSize: 360
-            )
+            return ThumbnailCache.shared.cachedMemoryImage(for: path, maxPixelSize: targetDetailPixels, fallbackPixelSize: 512)
+                ?? ThumbnailCache.shared.cachedMemoryImage(for: path, maxPixelSize: 360)
         }
         return nil
     }
@@ -109,11 +107,8 @@ public struct LightboxDetailView: View {
         }
         if let path = store.fastPreviewPath(for: item.assetId) {
             let primarySize = item.mediaKind == .video ? 512 : targetDetailPixels
-            return ThumbnailCache.shared.cachedMemoryImage(
-                for: path,
-                maxPixelSize: primarySize,
-                fallbackPixelSize: 360
-            )
+            return ThumbnailCache.shared.cachedMemoryImage(for: path, maxPixelSize: primarySize, fallbackPixelSize: 512)
+                ?? ThumbnailCache.shared.cachedMemoryImage(for: path, maxPixelSize: 360)
         }
         return nil
     }

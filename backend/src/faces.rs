@@ -3,7 +3,7 @@ use crate::db::Database;
 use crate::engine::uuid;
 use crate::face_model::{dot_normalized, encode_vec_blob};
 #[cfg(target_os = "macos")]
-use crate::face_model::{load_candidate_models, select_best_identity, MIN_QUALITY_FOR_SEED};
+use crate::face_model::{load_candidate_models, score_face_against_identity, MARGIN_MIN_GAP, MIN_QUALITY_FOR_SEED};
 use anyhow::Result;
 use rusqlite::{Connection, Transaction};
 use serde_json::{json, Value};
@@ -49,6 +49,47 @@ pub fn assign_face_identities_for_asset(
 }
 
 #[cfg(target_os = "macos")]
+fn select_best_identity_excluding<'a>(
+    face_emb: &[f32],
+    face_quality: f32,
+    candidates: &'a [crate::face_model::IdentityModel],
+    excluded: &HashSet<&str>,
+    base_threshold: f32,
+) -> Option<&'a crate::face_model::IdentityModel> {
+    let mut best: Option<(&'a crate::face_model::IdentityModel, crate::face_model::MatchDecision)> = None;
+    let mut second_score = f32::NEG_INFINITY;
+    for model in candidates {
+        if !excluded.is_empty() && excluded.contains(model.identity_id.as_str()) {
+            continue;
+        }
+        let Some(dec) = score_face_against_identity(face_emb, face_quality, model, base_threshold) else {
+            continue;
+        };
+        if let Some((_, cur)) = best {
+            if dec.score > cur.score {
+                second_score = cur.score;
+                best = Some((model, dec));
+            } else if dec.score > second_score {
+                second_score = dec.score;
+            }
+        } else {
+            best = Some((model, dec));
+        }
+    }
+    let (winner, dec) = best?;
+    if dec.score < dec.eff_threshold {
+        return None;
+    }
+    if second_score.is_finite()
+        && second_score >= base_threshold - 0.06
+        && (dec.score - second_score) < MARGIN_MIN_GAP
+    {
+        return None;
+    }
+    Some(winner)
+}
+
+#[cfg(target_os = "macos")]
 pub fn assign_face_identities_with_cache(
     tx: &Transaction<'_>,
     library_id: &str,
@@ -88,6 +129,7 @@ pub fn assign_face_identities_with_cache(
     let now = Database::now();
     let mut assigned_ids = Vec::with_capacity(faces.len());
     let mut same_asset_identities: HashSet<String> = HashSet::new();
+    let mut dirty_identities: HashSet<String> = HashSet::new();
 
     for (offset, face) in faces.iter().enumerate() {
         let ordinal = start_ordinal + offset;
@@ -111,18 +153,9 @@ pub fn assign_face_identities_with_cache(
                 excluded.insert(id.as_str());
             }
         }
-        let matched: Option<(String, i64)> = if excluded.is_empty() {
-            select_best_identity(&face.embedding, quality, candidates, threshold)
-                .map(|w| (w.identity_id.clone(), w.sample_count))
-        } else {
-            let filtered: Vec<_> = candidates
-                .iter()
-                .filter(|m| !excluded.contains(m.identity_id.as_str()))
-                .cloned()
-                .collect();
-            select_best_identity(&face.embedding, quality, &filtered, threshold)
-                .map(|w| (w.identity_id.clone(), w.sample_count))
-        };
+        let matched: Option<(String, i64)> =
+            select_best_identity_excluding(&face.embedding, quality, candidates, &excluded, threshold)
+                .map(|w| (w.identity_id.clone(), w.sample_count));
 
         let identity_id = if let Some((ref win_id, _)) = matched {
             win_id.clone()
@@ -171,24 +204,28 @@ pub fn assign_face_identities_with_cache(
 
         if let Some((_, win_samples)) = matched {
             if quality >= MIN_QUALITY_FOR_SEED || win_samples < 3 {
-                crate::faces_ops::recompute_identity_prototype(tx, &identity_id, &now)?;
-                if let Some(refreshed) = crate::face_model::load_single_identity_model(tx, &identity_id)? {
-                    if let Some(slot) = candidates.iter_mut().find(|c| c.identity_id == identity_id) {
-                        *slot = refreshed;
-                    }
-                }
+                dirty_identities.insert(identity_id.clone());
             } else {
                 tx.execute(
                     "UPDATE analysis_face_identities SET sample_count = sample_count + 1, updated_at = ?1 WHERE identity_id = ?2",
                     params![now, identity_id],
                 )?;
-                if let Some(slot) = candidates.iter_mut().find(|c| c.identity_id == identity_id) {
-                    slot.sample_count += 1;
-                }
+            }
+            if let Some(slot) = candidates.iter_mut().find(|c| c.identity_id == identity_id) {
+                slot.sample_count += 1;
             }
         }
         same_asset_identities.insert(identity_id.clone());
         assigned_ids.push(identity_id);
+    }
+
+    for identity_id in dirty_identities {
+        crate::faces_ops::recompute_identity_prototype(tx, &identity_id, &now)?;
+        if let Some(refreshed) = crate::face_model::load_single_identity_model(tx, &identity_id)? {
+            if let Some(slot) = candidates.iter_mut().find(|c| c.identity_id == identity_id) {
+                *slot = refreshed;
+            }
+        }
     }
 
     Ok(assigned_ids)

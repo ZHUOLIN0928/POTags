@@ -432,11 +432,15 @@ public struct LightboxKeyboardMonitor: NSViewRepresentable {
                     guard let self, let win = self.window, event.window === win else { return event }
                     // 弹窗打开或文本输入框聚焦时不拦截键盘
                     if win.attachedSheet != nil { return event }
-                    if win.firstResponder is NSTextView { return event }
+                    if let responder = win.firstResponder {
+                        if responder is NSTextView || responder is NSTextField { return event }
+                        if let view = responder as? NSView, view.superview is NSTextField { return event }
+                    }
                     let mods = event.modifierFlags.intersection([.command, .option, .control])
                     guard mods.isEmpty else { return event }
                     switch event.keyCode {
                     case 49: // Space
+                        if event.isARepeat { return nil }
                         self.onSpace?()
                         return nil
                     case 123: // Left Arrow

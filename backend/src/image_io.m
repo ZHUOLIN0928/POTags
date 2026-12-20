@@ -23,9 +23,11 @@ size_t potags_xmp(const char *path, void *buffer, size_t capacity) {
 // The two detectors share one oriented preview. Face alignment samples the original.
 bool potags_preview(const char *path, void *buffer, size_t edge, uint32_t *size) {
     @autoreleasepool {
-        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL(path), NULL);
+        NSDictionary *srcOpts = @{(id)kCGImageSourceShouldCache:@NO};
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL(path), (__bridge CFDictionaryRef)srcOpts);
         if (!src) return false;
-        NSDictionary *options = @{(id)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
+        NSDictionary *options = @{(id)kCGImageSourceShouldCache:@NO,
+            (id)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
             (id)kCGImageSourceThumbnailMaxPixelSize:@(edge),
             (id)kCGImageSourceCreateThumbnailWithTransform:@YES};
         CGImageRef image = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)options);
@@ -72,15 +74,30 @@ bool potags_image_dimensions(const char *path, uint32_t *size) {
     }
 }
 
+static CGRect clampCropRect(CGRect extent, uint32_t imgHeight, const uint32_t *rect, CGRect *outRaw) {
+    CGRect raw = CGRectMake(
+        extent.origin.x + (CGFloat)rect[0],
+        extent.origin.y + (CGFloat)imgHeight - (CGFloat)rect[1] - (CGFloat)rect[3],
+        (CGFloat)rect[2],
+        (CGFloat)rect[3]
+    );
+    if (outRaw) *outRaw = raw;
+    return CGRectIntersection(raw, extent);
+}
+
 bool potags_crop(const char *path, void *buffer, uint32_t *size, const uint32_t *rect) {
     @autoreleasepool {
         CIImage *image = [CIImage imageWithContentsOfURL:fileURL(path)
             options:@{kCIImageApplyOrientationProperty:@YES}];
         if (!image) return false;
-        size[0] = image.extent.size.width;
-        size[1] = image.extent.size.height;
+        CGRect extent = image.extent;
+        size[0] = extent.size.width;
+        size[1] = extent.size.height;
         if (!rect) return true;
-        CGRect bounds = CGRectMake(rect[0], size[1]-rect[1]-rect[3], rect[2], rect[3]);
+        if (rect[2] == 0 || rect[3] == 0) return false;
+        CGRect rawBounds = CGRectZero;
+        CGRect bounds = clampCropRect(extent, size[1], rect, &rawBounds);
+        if (CGRectIsEmpty(bounds) || CGRectIsNull(bounds)) return false;
         static CIContext *context;
         static dispatch_once_t once;
         dispatch_once(&once, ^{ context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}]; });
@@ -90,7 +107,12 @@ bool potags_crop(const char *path, void *buffer, uint32_t *size, const uint32_t 
         CGContextRef ctx = CGBitmapContextCreate(buffer,rect[2],rect[3],8,rect[2]*4,rgb,(CGBitmapInfo)kCGImageAlphaNoneSkipLast);
         CGColorSpaceRelease(rgb);
         if (ctx) {
-            CGContextDrawImage(ctx,CGRectMake(0,0,rect[2],rect[3]),crop);
+            CGRect dst = CGRectMake(0, 0, rect[2], rect[3]);
+            if (!CGRectEqualToRect(bounds, rawBounds)) {
+                CGContextClearRect(ctx, dst);
+                dst = CGRectMake(bounds.origin.x - rawBounds.origin.x, bounds.origin.y - rawBounds.origin.y, bounds.size.width, bounds.size.height);
+            }
+            CGContextDrawImage(ctx, dst, crop);
             CGContextRelease(ctx);
         }
         CGImageRelease(crop);
@@ -103,8 +125,9 @@ bool potags_crop_multi(const char *path, uint32_t *size, size_t count, const uin
         CIImage *image = [CIImage imageWithContentsOfURL:fileURL(path)
             options:@{kCIImageApplyOrientationProperty:@YES}];
         if (!image) return false;
-        size[0] = image.extent.size.width;
-        size[1] = image.extent.size.height;
+        CGRect extent = image.extent;
+        size[0] = extent.size.width;
+        size[1] = extent.size.height;
         if (count == 0) return true;
         // 复用单一静态 CIContext（遵循 Apple CoreImage 最佳实践，避免每张合照新建 Metal 上下文导致进程 RSS 膨胀）
         static CIContext *context;
@@ -116,12 +139,19 @@ bool potags_crop_multi(const char *path, uint32_t *size, size_t count, const uin
             const uint32_t *r = rects + i * 4;
             uint8_t *buf = buffers[i];
             if (!buf || r[2] == 0 || r[3] == 0) { all_ok = false; continue; }
-            CGRect bounds = CGRectMake(r[0], size[1]-r[1]-r[3], r[2], r[3]);
+            CGRect rawBounds = CGRectZero;
+            CGRect bounds = clampCropRect(extent, size[1], r, &rawBounds);
+            if (CGRectIsEmpty(bounds) || CGRectIsNull(bounds)) { all_ok = false; continue; }
             CGImageRef crop = [context createCGImage:image fromRect:bounds];
             if (!crop) { all_ok = false; continue; }
             CGContextRef ctx = CGBitmapContextCreate(buf, r[2], r[3], 8, r[2]*4, rgb, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
             if (ctx) {
-                CGContextDrawImage(ctx, CGRectMake(0, 0, r[2], r[3]), crop);
+                CGRect dst = CGRectMake(0, 0, r[2], r[3]);
+                if (!CGRectEqualToRect(bounds, rawBounds)) {
+                    CGContextClearRect(ctx, dst);
+                    dst = CGRectMake(bounds.origin.x - rawBounds.origin.x, bounds.origin.y - rawBounds.origin.y, bounds.size.width, bounds.size.height);
+                }
+                CGContextDrawImage(ctx, dst, crop);
                 CGContextRelease(ctx);
             } else {
                 all_ok = false;

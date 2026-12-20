@@ -35,7 +35,12 @@ public final class ThumbnailCache: @unchecked Sendable {
     private let diskBudgetLock = OSAllocatedUnfairLock(initialState: defaultDiskBudgetBytes)
     private let pendingWritesLock = OSAllocatedUnfairLock(initialState: 0)
     private let prefetchTasksLock = OSAllocatedUnfairLock(initialState: [Task<Void, Never>]())
-    private let fileStatCacheLock = OSAllocatedUnfairLock(initialState: [String: (size: Int, mtime: Int)]())
+    private struct FileStatCache: Sendable {
+        var map: [String: (size: Int, mtime: Int)] = [:]
+        var order: [String] = []
+    }
+
+    private let fileStatCacheLock = OSAllocatedUnfairLock(initialState: FileStatCache())
 
     public init(diskCachePath: String? = nil) {
         gridMemoryCache.countLimit = 2500
@@ -140,7 +145,10 @@ public final class ThumbnailCache: @unchecked Sendable {
         gridMemoryCache.removeAllObjects()
         detailMemoryCache.removeAllObjects()
         faceMemoryCache.removeAllObjects()
-        fileStatCacheLock.withLock { $0.removeAll() }
+        fileStatCacheLock.withLock {
+            $0.map.removeAll()
+            $0.order.removeAll()
+        }
         diskBytesLock.withLock { $0 = 0 }
         if let dir = diskCacheDir {
             diskWriteQueue.async {
@@ -368,10 +376,10 @@ public final class ThumbnailCache: @unchecked Sendable {
         for url: URL,
         fallback: String,
         maxPixelSize: Int,
-        statLock: OSAllocatedUnfairLock<[String: (size: Int, mtime: Int)]>
+        statLock: OSAllocatedUnfairLock<FileStatCache>
     ) -> String {
         let path = url.path
-        if let hit = statLock.withLock({ $0[path] }) {
+        if let hit = statLock.withLock({ $0.map[path] }) {
             return "\(path)#\(hit.size)#\(hit.mtime)#\(maxPixelSize)"
         }
         guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else {
@@ -379,9 +387,14 @@ public final class ThumbnailCache: @unchecked Sendable {
         }
         let size = values.fileSize ?? 0
         let mtime = Int(values.contentModificationDate?.timeIntervalSince1970 ?? 0)
-        statLock.withLock { map in
-            if map.count > 20_000 { map.removeAll(keepingCapacity: true) }
-            map[path] = (size, mtime)
+        statLock.withLock { state in
+            if state.map.count >= 20_000 {
+                let dropCount = min(4_000, state.order.count)
+                for key in state.order.prefix(dropCount) { state.map.removeValue(forKey: key) }
+                state.order.removeFirst(dropCount)
+            }
+            if state.map[path] == nil { state.order.append(path) }
+            state.map[path] = (size, mtime)
         }
         return "\(path)#\(size)#\(mtime)#\(maxPixelSize)"
     }
@@ -392,7 +405,7 @@ public final class ThumbnailCache: @unchecked Sendable {
         }
         let opts: [CFString: Any] = [
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceShouldCache: true
+            kCGImageSourceShouldCache: false
         ]
         return CGImageSourceCreateImageAtIndex(source, 0, opts as CFDictionary)
     }

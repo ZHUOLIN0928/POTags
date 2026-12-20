@@ -36,15 +36,22 @@ public final class GridStickyHeaderState {
         recomputeActiveTitle()
     }
 
-    public func updateHeaderMinY(_ minY: CGFloat, for bucketId: String, threshold: CGFloat = 54) {
+    public static let defaultThreshold: CGFloat = 56
+
+    public func updateHeaderMinY(_ minY: CGFloat, for bucketId: String, threshold: CGFloat = GridStickyHeaderState.defaultThreshold) {
         if let prev = bucketMinYs[bucketId], abs(prev - minY) < 0.5 { return }
         bucketMinYs[bucketId] = minY
         recomputeActiveTitle(threshold: threshold)
     }
 
-    public func removeHeaderMinY(for bucketId: String) {
-        guard bucketMinYs.removeValue(forKey: bucketId) != nil else { return }
-        recomputeActiveTitle()
+    public func removeHeaderMinY(for bucketId: String, threshold: CGFloat = GridStickyHeaderState.defaultThreshold) {
+        guard let lastMinY = bucketMinYs[bucketId] else { return }
+        // Retain scrolled-above buckets so fast scrolling or long months never drop the sticky title.
+        if lastMinY <= threshold {
+            return
+        }
+        bucketMinYs.removeValue(forKey: bucketId)
+        recomputeActiveTitle(threshold: threshold)
     }
 
     public func reset() {
@@ -54,7 +61,7 @@ public final class GridStickyHeaderState {
         if pushProgress != 0 { pushProgress = 0 }
     }
 
-    private func recomputeActiveTitle(threshold: CGFloat = 54) {
+    private func recomputeActiveTitle(threshold: CGFloat = GridStickyHeaderState.defaultThreshold) {
         let pushBand: CGFloat = 28
         var activeIdx: Int?
         for (idx, id) in bucketOrder.enumerated() {

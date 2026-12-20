@@ -69,18 +69,35 @@ struct PhotoGridMonthGroupedView: View {
             }
         }
         .onAppear {
+            expandVisibleBuckets(for: store.selectionState.primarySelectedAssetId)
             stickyHeaderState?.syncBuckets(allBuckets.map { ($0.id, $0.title) })
         }
         .onChange(of: bucketSignature) { _, _ in
+            expandVisibleBuckets(for: store.selectionState.primarySelectedAssetId)
             stickyHeaderState?.syncBuckets(allBuckets.map { ($0.id, $0.title) })
+        }
+        .onChange(of: store.selectionState.primarySelectedAssetId) { _, newId in
+            expandVisibleBuckets(for: newId)
         }
         .onChange(of: store.gridRefreshNonce) { _, _ in
             visibleBucketLimit = 8
+            expandVisibleBuckets(for: store.selectionState.primarySelectedAssetId)
             stickyHeaderState?.reset()
         }
         .padding(.horizontal, 10)
         .padding(.top, hasTopBanner ? 4 : 76)
         .padding(.bottom, 84)
+    }
+
+    private func expandVisibleBuckets(for assetId: String?) {
+        guard let assetId else { return }
+        let allBuckets = store.cachedMonthBuckets
+        guard visibleBucketLimit < allBuckets.count,
+              let bucketIdx = allBuckets.firstIndex(where: { bucket in
+                  bucket.items.contains(where: { $0.assetId == assetId })
+              }),
+              bucketIdx >= visibleBucketLimit else { return }
+        visibleBucketLimit = min(allBuckets.count, bucketIdx + 3)
     }
 
     @ViewBuilder
@@ -190,7 +207,7 @@ private struct MonthBucketHeaderRow: View {
             }
         }
         .onDisappear {
-            stickyHeaderState?.removeHeaderMinY(for: bucketId)
+            stickyHeaderState?.removeHeaderMinY(for: bucketId, threshold: 56)
         }
     }
 }

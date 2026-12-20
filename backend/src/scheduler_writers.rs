@@ -45,12 +45,20 @@ pub(crate) fn mark_cap_transient_or_failed(
 
 /// 确保资产在 `fts_asset_search` 中拥有正确分词的文件名与地点基线记录（避免中文文件名直接落原串导致无法子串命中）。
 pub(crate) fn ensure_fts_row(tx: &Transaction<'_>, asset_id: &str) -> Result<()> {
+    if crate::db::fts_rowid_for(tx, asset_id)?.is_some() {
+        return Ok(());
+    }
+    if let Some(existing_rid) = tx
+        .query_row("SELECT rowid FROM fts_asset_search WHERE asset_id = ?1 LIMIT 1", [asset_id], |r| r.get::<_, i64>(0))
+        .optional()?
+    {
+        crate::db::fts_upsert_rowid(tx, asset_id, existing_rid)?;
+        return Ok(());
+    }
     let row: Option<(String, String)> = tx
         .query_row(
             "SELECT primary_filename, coalesce(location_label, '')
-             FROM logical_assets
-             WHERE asset_id = ?1 AND vault_state = 'none' AND is_deleted = 0
-               AND NOT EXISTS (SELECT 1 FROM fts_asset_search f WHERE f.asset_id = logical_assets.asset_id)",
+             FROM logical_assets WHERE asset_id = ?1 AND vault_state = 'none' AND is_deleted = 0",
             [asset_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -61,6 +69,7 @@ pub(crate) fn ensure_fts_row(tx: &Transaction<'_>, asset_id: &str) -> Result<()>
              VALUES(?1, ?2, ?3, '', '', '')",
             params![asset_id, crate::text_index::tokenize(&fname), crate::text_index::tokenize(&loc)],
         )?;
+        crate::db::fts_upsert_rowid(tx, asset_id, tx.last_insert_rowid())?;
     }
     Ok(())
 }
@@ -84,9 +93,9 @@ pub(crate) fn write_ocr(
             .collect();
         let payload = json!({"extractor": "apple_vision", "revision": "system", "lines": lines});
         upsert_signal(tx, &format!("signal-{asset_id}-ocr"), asset_id, "ocr_text", "apple_vision", "1", Some(conf), Some(&summary), &payload.to_string(), now)?;
-        tx.execute("UPDATE fts_asset_search SET ocr_text = ?1 WHERE asset_id = ?2", params![crate::text_index::tokenize(&summary), asset_id])?;
+        crate::db::fts_update_column(tx, asset_id, "ocr_text", &crate::text_index::tokenize(&summary))?;
     } else {
-        tx.execute("UPDATE fts_asset_search SET ocr_text = '' WHERE asset_id = ?1", [asset_id])?;
+        crate::db::fts_update_column(tx, asset_id, "ocr_text", "")?;
     }
     Ok(())
 }
@@ -173,7 +182,7 @@ pub(crate) fn write_provenance(
         if c2pa.has_manifest {
             let state = c2pa.validation_state.as_deref().unwrap_or("invalid");
             upsert_signal(tx, &format!("signal-{asset_id}-c2pa"), asset_id, "c2pa_manifest", "c2pa-rs", "0.92", Some(1.0), Some(&format!("C2PA 验签状态: {state}")), &serde_json::to_string(c2pa)?, now)?;
-            tx.execute("UPDATE fts_asset_search SET ai_provenance_text = trim(coalesce(ai_provenance_text, '') || ' ' || ?1) WHERE asset_id = ?2", params![format!("C2PA {state}"), asset_id])?;
+            crate::db::fts_append_provenance(tx, asset_id, &format!("C2PA {state}"))?;
             if matches!(state, "valid" | "trusted") {
                 tx.execute("UPDATE logical_assets SET ai_provenance_kind = 'c2pa_verified', updated_at = ?1 WHERE asset_id = ?2 AND ai_provenance_kind != 'ai_generated'", params![now, asset_id])?;
             }
@@ -183,7 +192,7 @@ pub(crate) fn write_provenance(
     let label = generator.or(signed_ai);
     if let Some(label) = label {
         tx.execute("UPDATE logical_assets SET ai_provenance_kind = 'ai_generated', updated_at = ?1 WHERE asset_id = ?2", params![now, asset_id])?;
-        tx.execute("UPDATE fts_asset_search SET ai_provenance_text = trim(coalesce(ai_provenance_text, '') || ' ' || ?1) WHERE asset_id = ?2", params![crate::text_index::tokenize(label), asset_id])?;
+        crate::db::fts_append_provenance(tx, asset_id, &crate::text_index::tokenize(label))?;
     }
     upsert_signal(tx, &format!("analysis-{asset_id}"), asset_id, "ai_provenance", "potags-analysis-v2", "2", None, label, &json!({"generator": label, "errors": errors}).to_string(), now)
 }

@@ -6,9 +6,11 @@ import AppKit
 struct QuickLookInlineVideoPlayer: View {
     let filePath: String
     let isSensitiveProtected: Bool
+    let isPlaybackActive: Bool
 
     @ViewState private var player: AVPlayer?
-    @ViewState private var isPlaying: Bool = true
+    @ViewState private var endObserver: NSObjectProtocol?
+    @ViewState private var isPlaying: Bool = false
     @ViewState private var isMuted: Bool = false
 
     var body: some View {
@@ -56,16 +58,23 @@ struct QuickLookInlineVideoPlayer: View {
             teardownPlayer()
             setupPlayer()
         }
+        .onChange(of: isPlaybackActive) { _, active in
+            syncPlaybackForState(active: active, protected: isSensitiveProtected)
+        }
+        .onChange(of: isSensitiveProtected) { _, protected in
+            syncPlaybackForState(active: isPlaybackActive, protected: protected)
+        }
         .onDisappear { teardownPlayer() }
     }
 
     private func setupPlayer() {
+        removeEndObserver()
         let url = URL(fileURLWithPath: filePath)
         let item = AVPlayerItem(url: url)
         let av = AVPlayer(playerItem: item)
         av.isMuted = isMuted
         av.actionAtItemEnd = .none
-        NotificationCenter.default.addObserver(
+        endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
             queue: .main
@@ -74,11 +83,22 @@ struct QuickLookInlineVideoPlayer: View {
             av?.play()
         }
         player = av
-        if !isSensitiveProtected {
+        if isPlaybackActive && !isSensitiveProtected {
             av.play()
             isPlaying = true
         } else {
             isPlaying = false
+        }
+    }
+
+    private func syncPlaybackForState(active: Bool, protected: Bool) {
+        guard let player else { return }
+        if !active || protected {
+            player.pause()
+            isPlaying = false
+        } else if !isPlaying {
+            player.play()
+            isPlaying = true
         }
     }
 
@@ -87,13 +107,21 @@ struct QuickLookInlineVideoPlayer: View {
         if isPlaying {
             player.pause()
             isPlaying = false
-        } else {
+        } else if isPlaybackActive && !isSensitiveProtected {
             player.play()
             isPlaying = true
         }
     }
 
+    private func removeEndObserver() {
+        if let observer = endObserver {
+            NotificationCenter.default.removeObserver(observer)
+            endObserver = nil
+        }
+    }
+
     private func teardownPlayer() {
+        removeEndObserver()
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
@@ -123,7 +151,7 @@ private struct QuickLookAVLayerView: NSViewRepresentable {
             super.init(frame: frameRect)
             wantsLayer = true
             layer?.backgroundColor = NSColor.black.cgColor
-            playerLayer.videoGravity = .resizeAspectFill
+            playerLayer.videoGravity = .resizeAspect
             layer?.addSublayer(playerLayer)
         }
 

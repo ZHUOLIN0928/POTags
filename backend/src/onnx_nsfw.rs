@@ -54,7 +54,7 @@ fn load_nsfw() -> Result<NsfwEngine> {
     let mut builder = Session::builder(crate::onnx_analysis::runtime()?)
         .map_err(|e| anyhow!(e.to_string()))?;
     builder = builder
-        .with_intra_threads(4)
+        .with_intra_threads(2)
         .map_err(|e| anyhow!(e.to_string()))?
         .with_inter_threads(1)
         .map_err(|e| anyhow!(e.to_string()))?
@@ -89,8 +89,18 @@ pub fn classify_nsfw_batch(tensors: &[&[f32]]) -> Result<Vec<Option<f32>>> {
     }
     NSFW_SLOT.with_model(load_nsfw, |engine| {
         let mut results = Vec::with_capacity(tensors.len());
+        let mut logged_err = false;
         for t in tensors {
-            results.push(run_nsfw_single(engine, t.to_vec()).ok());
+            match run_nsfw_single(engine, t.to_vec()) {
+                Ok(prob) => results.push(Some(prob)),
+                Err(err) => {
+                    if !logged_err {
+                        eprintln!("[onnx_nsfw] 批量推理单张失败: {err:#}");
+                        logged_err = true;
+                    }
+                    results.push(None);
+                }
+            }
         }
         Ok(results)
     })

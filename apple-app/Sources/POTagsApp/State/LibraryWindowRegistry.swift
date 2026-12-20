@@ -40,14 +40,19 @@ final class LibraryWindowRegistry {
         let key = normalizedKey(dbDir)
         if let store = storesByDbDir.removeValue(forKey: key) {
             store.cancelBackgroundWorkersForShutdown()
-            store.daemonProcess.terminateManagedDaemon()
+            Task { @MainActor in
+                await store.daemonProcess.terminateManagedDaemonAsync()
+            }
         }
     }
 
     func terminateSecondaryDaemons() {
-        for store in storesByDbDir.values {
+        let stores = Array(storesByDbDir.values)
+        for store in stores {
             store.cancelBackgroundWorkersForShutdown()
-            store.daemonProcess.terminateManagedDaemon()
+            Task { @MainActor in
+                await store.daemonProcess.terminateManagedDaemonAsync()
+            }
         }
     }
 }

@@ -3,6 +3,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <dispatch/dispatch.h>
+#import <os/lock.h>
 #import <math.h>
 #include "video_audio.h"
 
@@ -22,15 +23,35 @@ static NSArray<AVAssetTrack *> *loadTracksSync(AVAsset *asset, AVMediaType media
     return result;
 }
 
-static CGImageRef copyFrameSync(AVAssetImageGenerator *gen, CMTime requested) {
+static CGImageRef copyFrameSync(AVAssetImageGenerator *gen, CMTime requested, bool *outTimedOut) {
+    if (outTimedOut) *outTimedOut = false;
+    __block os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    __block bool timedOut = false;
     __block CGImageRef out = NULL;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     [gen generateCGImageAsynchronouslyForTime:requested completionHandler:^(CGImageRef image, CMTime actualTime, NSError *error) {
         (void)actualTime;
-        if (!error && image) out = CGImageRetain(image);
-        dispatch_semaphore_signal(sem);
+        bool shouldSignal = false;
+        os_unfair_lock_lock(&lock);
+        if (!timedOut) {
+            if (!error && image) out = CGImageRetain(image);
+            shouldSignal = true;
+        }
+        os_unfair_lock_unlock(&lock);
+        if (shouldSignal) dispatch_semaphore_signal(sem);
     }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+    long waitRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+    if (waitRes != 0) {
+        os_unfair_lock_lock(&lock);
+        timedOut = true;
+        CGImageRef stray = out;
+        out = NULL;
+        os_unfair_lock_unlock(&lock);
+        if (stray) CGImageRelease(stray);
+        [gen cancelAllCGImageGeneration];
+        if (outTimedOut) *outTimedOut = true;
+        return NULL;
+    }
     return out;
 }
 
@@ -91,7 +112,7 @@ bool potags_video_frame_rgbx(
         gen.requestedTimeToleranceAfter = tolerance;
 
         CMTime requested = CMTimeMake((int64_t)time_ms, 1000);
-        CGImageRef image = copyFrameSync(gen, requested);
+        CGImageRef image = copyFrameSync(gen, requested, NULL);
         if (!image) return false;
 
         size_t width = CGImageGetWidth(image);
@@ -150,11 +171,21 @@ size_t potags_video_frames_batch(
         if (!buffer) return 0;
         CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
         size_t extracted = 0;
+        size_t consecutiveTimeouts = 0;
 
         for (size_t i = 0; i < count; i++) {
             @autoreleasepool {
                 CMTime requested = CMTimeMake((int64_t)times_ms[i], 1000);
-                CGImageRef image = copyFrameSync(gen, requested);
+                bool timedOut = false;
+                CGImageRef image = copyFrameSync(gen, requested, &timedOut);
+                if (timedOut) {
+                    consecutiveTimeouts++;
+                    if (consecutiveTimeouts >= 3) {
+                        break;
+                    }
+                    continue;
+                }
+                consecutiveTimeouts = 0;
                 if (!image) continue;
                 size_t width = CGImageGetWidth(image);
                 size_t height = CGImageGetHeight(image);
@@ -245,14 +276,21 @@ size_t potags_video_audio_activity(
         if (![reader startReading]) return SIZE_MAX;
 
         POTagsAudioWindows windows = { .pairs = out_pairs_ms, .capacity = max_segments };
+        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 15.0;
         while (reader.status == AVAssetReaderStatusReading && windows.count < max_segments) {
-            CMSampleBufferRef sbuf = [output copyNextSampleBuffer];
-            if (!sbuf) break;
-            bool ok = pushAudioBuffer(&windows, sbuf);
-            CFRelease(sbuf);
-            if (!ok) {
+            if (CFAbsoluteTimeGetCurrent() >= deadline) {
                 [reader cancelReading];
                 return SIZE_MAX;
+            }
+            @autoreleasepool {
+                CMSampleBufferRef sbuf = [output copyNextSampleBuffer];
+                if (!sbuf) break;
+                bool ok = pushAudioBuffer(&windows, sbuf);
+                CFRelease(sbuf);
+                if (!ok) {
+                    [reader cancelReading];
+                    return SIZE_MAX;
+                }
             }
         }
         if (windows.count == max_segments) {

@@ -4,6 +4,7 @@
 #import <mach/mach.h>
 #import <mach/host_info.h>
 #import <mach/vm_statistics.h>
+#import <os/lock.h>
 #import <stdint.h>
 
 typedef struct {
@@ -14,6 +15,7 @@ typedef struct {
     int32_t on_ac_power;
 } PotagsSystemMetrics;
 
+static os_unfair_lock g_cpu_lock = OS_UNFAIR_LOCK_INIT;
 static uint64_t g_prev_total = 0;
 static uint64_t g_prev_idle = 0;
 
@@ -37,9 +39,15 @@ void potags_sample_system_metrics(PotagsSystemMetrics *out) {
             uint64_t nice = cpuinfo.cpu_ticks[CPU_STATE_NICE];
             uint64_t idle = cpuinfo.cpu_ticks[CPU_STATE_IDLE];
             uint64_t total = user + sys + nice + idle;
-            if (g_prev_total > 0 && total > g_prev_total) {
-                uint64_t dt = total - g_prev_total;
-                uint64_t di = (idle >= g_prev_idle) ? (idle - g_prev_idle) : 0;
+            os_unfair_lock_lock(&g_cpu_lock);
+            uint64_t prev_total = g_prev_total;
+            uint64_t prev_idle = g_prev_idle;
+            g_prev_total = total;
+            g_prev_idle = idle;
+            os_unfair_lock_unlock(&g_cpu_lock);
+            if (prev_total > 0 && total > prev_total) {
+                uint64_t dt = total - prev_total;
+                uint64_t di = (idle >= prev_idle) ? (idle - prev_idle) : 0;
                 double busy = (dt > di) ? (double)(dt - di) / (double)dt * 100.0 : 0.0;
                 out->cpu_usage_pct = busy < 0.0 ? 0.0 : (busy > 100.0 ? 100.0 : busy);
             } else if (total > 0) {
@@ -50,11 +58,10 @@ void potags_sample_system_metrics(PotagsSystemMetrics *out) {
                     out->cpu_usage_pct = est < 0.0 ? 0.0 : (est > 100.0 ? 100.0 : est);
                 }
             }
-            g_prev_total = total;
-            g_prev_idle = idle;
         }
 
-        // 2. Available memory ratio (free + inactive + speculative + purgeable) / total physical RAM
+        // 2. Available memory ratio (free + inactive + purgeable) / total physical RAM
+        // On XNU, speculative_count is already accounted inside free_count.
         vm_statistics64_data_t vmstat;
         mach_msg_type_number_t vm_count = HOST_VM_INFO64_COUNT;
         uint64_t total_mem = NSProcessInfo.processInfo.physicalMemory;
@@ -64,12 +71,12 @@ void potags_sample_system_metrics(PotagsSystemMetrics *out) {
             host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vmstat, &vm_count) == KERN_SUCCESS) {
             uint64_t avail_pages = (uint64_t)vmstat.free_count
                                  + (uint64_t)vmstat.inactive_count
-                                 + (uint64_t)vmstat.speculative_count
                                  + (uint64_t)vmstat.purgeable_count;
             double avail_bytes = (double)avail_pages * (double)page_size;
             double pct = (avail_bytes / (double)total_mem) * 100.0;
             out->available_mem_pct = pct < 0.0 ? 0.0 : (pct > 100.0 ? 100.0 : pct);
         }
+        mach_port_deallocate(mach_task_self(), host);
 
         // 3. Current process physical footprint (MB)
         task_vm_info_data_t task_vm;

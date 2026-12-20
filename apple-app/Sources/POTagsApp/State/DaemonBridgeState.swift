@@ -25,6 +25,8 @@ public final class DaemonBridgeState {
     public var suggestedMatchesByAssetId: [String: [SuggestedConceptMatch]] = [:]
     public var matchedVideoSegmentsByAssetId: [String: VideoSearchMatchedSegment] = [:]
 
+    public static let maxDetailCacheCount = 256
+
     /// 主对齐映射：标准化绝对路径 -> 后端 `asset_id`
     @ObservationIgnored public var daemonAssetIdByAbsPath: [String: String] = [:]
     /// 反向对齐映射：后端 `asset_id` -> 标准化绝对路径
@@ -32,6 +34,11 @@ public final class DaemonBridgeState {
     /// 辅助索引：小写文件名 -> 后端 `asset_id` 列表（仅当文件名全库唯一时直接命中，撞名时强制按 `abs_path` 消歧）
     @ObservationIgnored public var daemonAssetIdsByFilename: [String: [String]] = [:]
     @ObservationIgnored public var daemonDetailCache: [String: AssetsDetailResult] = [:]
+    @ObservationIgnored private var daemonDetailCacheOrder: [String] = []
+    @ObservationIgnored public var localFilenameCounts: [String: Int] = [:]
+    @ObservationIgnored private var localFilenameCountsSignature: (count: Int, firstId: String?, midId: String?, lastId: String?) = (-1, nil, nil, nil)
+    @ObservationIgnored public var lastResourceMetricsAt: Date = .distantPast
+    @ObservationIgnored public var lastResourceMetricsSnapshot: SystemResourceMetrics.Snapshot?
     @ObservationIgnored public var announcedCompletedDaemonJobKeys: Set<String> = []
     @ObservationIgnored public var lastIndexedAssetMapRefreshAt: Date = .distantPast
 
@@ -39,6 +46,61 @@ public final class DaemonBridgeState {
 
     public var hasRunningOrQueuedDaemonJobs: Bool {
         daemonJobs.contains { $0.status == .running || $0.status == .queued }
+    }
+
+    public func cacheDaemonDetail(_ detail: AssetsDetailResult, for assetId: String) {
+        if daemonDetailCache.isEmpty && !daemonDetailCacheOrder.isEmpty {
+            daemonDetailCacheOrder.removeAll(keepingCapacity: true)
+        }
+        if daemonDetailCache[assetId] != nil, let idx = daemonDetailCacheOrder.firstIndex(of: assetId) {
+            daemonDetailCacheOrder.remove(at: idx)
+        }
+        daemonDetailCache[assetId] = detail
+        daemonDetailCacheOrder.append(assetId)
+        while daemonDetailCacheOrder.count > Self.maxDetailCacheCount {
+            let evicted = daemonDetailCacheOrder.removeFirst()
+            daemonDetailCache.removeValue(forKey: evicted)
+        }
+    }
+
+    public func clearDaemonDetailCache() {
+        daemonDetailCache.removeAll()
+        daemonDetailCacheOrder.removeAll()
+    }
+
+    public func cachedLocalFilenameCounts(for assets: [AssetSummary]) -> [String: Int] {
+        let count = assets.count
+        let sig = (
+            count: count,
+            firstId: assets.first?.assetId,
+            midId: count > 2 ? assets[count / 2].assetId : nil,
+            lastId: assets.last?.assetId
+        )
+        if sig.count == localFilenameCountsSignature.count
+            && sig.firstId == localFilenameCountsSignature.firstId
+            && sig.midId == localFilenameCountsSignature.midId
+            && sig.lastId == localFilenameCountsSignature.lastId
+            && localFilenameCounts.isEmpty == assets.isEmpty {
+            return localFilenameCounts
+        }
+        var counts: [String: Int] = Dictionary(minimumCapacity: count)
+        for asset in assets {
+            counts[asset.primaryFilename.lowercased(), default: 0] += 1
+        }
+        localFilenameCounts = counts
+        localFilenameCountsSignature = sig
+        return counts
+    }
+
+    public func storeLocalFilenameCounts(_ counts: [String: Int], for assets: [AssetSummary]) {
+        let count = assets.count
+        localFilenameCounts = counts
+        localFilenameCountsSignature = (
+            count: count,
+            firstId: assets.first?.assetId,
+            midId: count > 2 ? assets[count / 2].assetId : nil,
+            lastId: assets.last?.assetId
+        )
     }
 
     public func resetForNewLibrary() {
@@ -59,7 +121,11 @@ public final class DaemonBridgeState {
         daemonAssetIdByAbsPath.removeAll()
         daemonAbsPathByAssetId.removeAll()
         daemonAssetIdsByFilename.removeAll()
-        daemonDetailCache.removeAll()
+        clearDaemonDetailCache()
+        localFilenameCounts.removeAll()
+        localFilenameCountsSignature = (-1, nil, nil, nil)
+        lastResourceMetricsAt = .distantPast
+        lastResourceMetricsSnapshot = nil
         announcedCompletedDaemonJobKeys.removeAll()
         lastIndexedAssetMapRefreshAt = .distantPast
     }

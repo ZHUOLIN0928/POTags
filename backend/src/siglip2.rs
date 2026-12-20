@@ -61,8 +61,9 @@ pub fn is_loaded() -> bool {
 }
 
 pub fn unload_if_idle(ttl: Duration) -> usize {
+    let cpu_ttl = ttl.min(Duration::from_secs(15));
     usize::from(VISION_SLOT.unload_if_idle(ttl))
-        + usize::from(VISION_CPU_SLOT.unload_if_idle(ttl))
+        + usize::from(VISION_CPU_SLOT.unload_if_idle(cpu_ttl))
         + usize::from(TEXT_SLOT.unload_if_idle(ttl))
 }
 
@@ -224,7 +225,7 @@ fn load_cpu_int8_session(path: &std::path::Path, model_name: &str) -> Result<Ses
     let mut builder = Session::builder(crate::onnx_analysis::runtime()?)
         .map_err(|e| anyhow!(e.to_string()))?;
     builder = builder
-        .with_intra_threads(4)
+        .with_intra_threads(2)
         .map_err(|e| anyhow!(e.to_string()))?
         .with_inter_threads(1)
         .map_err(|e| anyhow!(e.to_string()))?

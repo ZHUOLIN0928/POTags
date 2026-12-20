@@ -143,13 +143,15 @@ public final class HeroTransitionState {
 
         store.openLightbox(assetId: assetId)
 
-        withAnimation(POTagsTheme.springEmerge) {
-            progress = 1
-        }
-
+        // Yield one frame so SwiftUI commits progress = 0 before starting the spring expansion.
         transitionTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(360))
+            await Task.yield()
             guard let self, !Task.isCancelled, self.transitionToken == token else { return }
+            withAnimation(POTagsTheme.springEmerge) {
+                self.progress = 1
+            }
+            try? await Task.sleep(for: .milliseconds(360))
+            guard !Task.isCancelled, self.transitionToken == token else { return }
             var finishInstant = Transaction()
             finishInstant.disablesAnimations = true
             withTransaction(finishInstant) {
@@ -201,13 +203,15 @@ public final class HeroTransitionState {
 
         store.closeLightbox()
 
-        withAnimation(POTagsTheme.springRecede) {
-            progress = 0
-        }
-
+        // Yield one frame so SwiftUI commits progress = 1 before starting the spring collapse.
         transitionTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
+            await Task.yield()
             guard let self, !Task.isCancelled, self.transitionToken == token else { return }
+            withAnimation(POTagsTheme.springRecede) {
+                self.progress = 0
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, self.transitionToken == token else { return }
             var finishInstant = Transaction()
             finishInstant.disablesAnimations = true
             withTransaction(finishInstant) {
@@ -240,7 +244,10 @@ public final class HeroTransitionState {
         return ThumbnailCache.shared.cachedMemoryImage(
             for: path,
             maxPixelSize: store.preferences.lightboxQuality.maxPixelSize,
-            fallbackPixelSize: 360
+            fallbackPixelSize: 512
+        ) ?? ThumbnailCache.shared.cachedMemoryImage(
+            for: path,
+            maxPixelSize: 360
         )
     }
 }

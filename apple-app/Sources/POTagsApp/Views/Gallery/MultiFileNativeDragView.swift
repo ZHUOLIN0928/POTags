@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import ImageIO
 import POTagsCore
 
 /// macOS 原生多文件拖拽源（AppKit `NSDraggingSource`）：
@@ -29,6 +28,10 @@ struct MultiFileDragTriggerOverlay: NSViewRepresentable {
         nsView.onPrimaryClick = onPrimaryClick
     }
 
+    static func dismantleNSView(_ nsView: DragSourceNSView, coordinator: ()) {
+        nsView.releaseDragInteractionIfNeeded()
+    }
+
     final class DragSourceNSView: NSView, NSDraggingSource {
         var urlsProvider: (() -> [URL])?
         var onDragInteractionActive: ((Bool) -> Void)?
@@ -38,6 +41,23 @@ struct MultiFileDragTriggerOverlay: NSViewRepresentable {
         private var mouseDownEvent: NSEvent?
         private var mouseDownPoint: NSPoint = .zero
         private var didStartDrag: Bool = false
+        private var isDragInteractionActive: Bool = false
+
+        override func viewWillMove(toSuperview newSuperview: NSView?) {
+            if newSuperview == nil {
+                releaseDragInteractionIfNeeded()
+            }
+            super.viewWillMove(toSuperview: newSuperview)
+        }
+
+        func releaseDragInteractionIfNeeded() {
+            mouseDownEvent = nil
+            didStartDrag = false
+            if isDragInteractionActive {
+                isDragInteractionActive = false
+                onDragInteractionActive?(false)
+            }
+        }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
             bounds.contains(point) ? self : nil
@@ -47,6 +67,7 @@ struct MultiFileDragTriggerOverlay: NSViewRepresentable {
             mouseDownEvent = event
             mouseDownPoint = convert(event.locationInWindow, from: nil)
             didStartDrag = false
+            isDragInteractionActive = true
             onDragInteractionActive?(true)
         }
 
@@ -96,16 +117,10 @@ struct MultiFileDragTriggerOverlay: NSViewRepresentable {
         }
 
         override func mouseUp(with event: NSEvent) {
-            defer {
-                mouseDownEvent = nil
-                didStartDrag = false
-                onDragInteractionActive?(false)
-            }
-            if !didStartDrag {
-                let pt = convert(event.locationInWindow, from: nil)
-                if bounds.contains(pt) {
-                    onPrimaryClick?()
-                }
+            let shouldClick = !didStartDrag && bounds.contains(convert(event.locationInWindow, from: nil))
+            releaseDragInteractionIfNeeded()
+            if shouldClick {
+                onPrimaryClick?()
             }
         }
 
@@ -114,26 +129,12 @@ struct MultiFileDragTriggerOverlay: NSViewRepresentable {
         }
 
         func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-            mouseDownEvent = nil
-            didStartDrag = false
-            onDragInteractionActive?(false)
+            releaseDragInteractionIfNeeded()
         }
 
         private static func makeRoundedPhotoPreview(for url: URL, size: CGSize, badgeCount: Int?) -> NSImage {
-            let cgImg: CGImage? = {
-                if let cached = ThumbnailCache.shared.cachedMemoryImage(for: url.path, maxPixelSize: 512, fallbackPixelSize: 360) {
-                    return cached
-                }
-                guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
-                    return nil
-                }
-                let opts: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 240
-                ]
-                return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
-            }()
+            // Memory-only lookup during mouseDragged avoids blocking the main thread on disk I/O.
+            let cgImg = ThumbnailCache.shared.cachedMemoryImage(for: url.path, maxPixelSize: 512, fallbackPixelSize: 360)
 
             let img = NSImage(size: size)
             img.lockFocus()
@@ -160,6 +161,19 @@ struct MultiFileDragTriggerOverlay: NSViewRepresentable {
             } else {
                 NSColor.controlBackgroundColor.setFill()
                 rect.fill()
+                if let symbol = NSImage(systemSymbolName: "photo", accessibilityDescription: nil) {
+                    let config = NSImage.SymbolConfiguration(pointSize: 28, weight: .regular)
+                        .applying(NSImage.SymbolConfiguration(hierarchicalColor: .secondaryLabelColor))
+                    let configured = symbol.withSymbolConfiguration(config) ?? symbol
+                    let iconSize = configured.size
+                    let iconRect = NSRect(
+                        x: rect.midX - iconSize.width * 0.5,
+                        y: rect.midY - iconSize.height * 0.5,
+                        width: iconSize.width,
+                        height: iconSize.height
+                    )
+                    configured.draw(in: iconRect)
+                }
             }
 
             NSColor.white.withAlphaComponent(0.45).setStroke()
@@ -277,7 +291,7 @@ struct GridCtrlScrollZoomMonitor: NSViewRepresentable {
         private func startSmoothScrollTimer() {
             guard smoothTimer == nil else { return }
             let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.stepSmoothScroll()
                 }
             }

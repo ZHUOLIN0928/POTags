@@ -23,7 +23,6 @@ struct LightboxVideoPlayerView: View {
     let onTapCanvas: () -> Void
 
     @ViewState private var clock = VideoPlaybackClock()
-    @ViewState private var isVideoReady: Bool = false
     @ViewState private var isMuted: Bool = false
     @ViewState private var volume: Double = 1.0
     @ViewState private var playbackRate: Double = 1.0
@@ -71,6 +70,7 @@ struct LightboxVideoPlayerView: View {
     }
 
     var body: some View {
+        let isVideoReady = clock.isItemReadyToPlay
         ZStack(alignment: .bottom) {
             ZStack {
                 if let posterImage {
@@ -216,8 +216,7 @@ struct LightboxVideoPlayerView: View {
                 clock.isScrubbing = scrubbing
                 clock.currentTime = newVal
                 playbackSync.update(assetId: assetId, currentSeconds: newVal, durationSeconds: clock.duration, isPlaying: clock.isPlaying)
-                let cm = CMTime(seconds: newVal, preferredTimescale: 600)
-                player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+                clock.scrubSeek(to: newVal, on: player)
             }
 
             Button { skip(by: 10) } label: {
@@ -380,7 +379,6 @@ struct LightboxVideoPlayerView: View {
     }
 
     private func observePlayerState() async {
-        isVideoReady = false
         volume = Double(player.volume)
         isMuted = player.isMuted
         clock.onTick = { [playbackSync, assetId] cur, dur, playing in
@@ -391,7 +389,6 @@ struct LightboxVideoPlayerView: View {
             clock.duration = max(0, CMTimeGetSeconds(loaded))
         }
         guard !Task.isCancelled else { clock.detach(); return }
-        isVideoReady = true
         if let cmd = pendingSeekCommand, cmd.assetId == assetId {
             pendingSeekCommand = nil; applySeekCommand(cmd)
         }

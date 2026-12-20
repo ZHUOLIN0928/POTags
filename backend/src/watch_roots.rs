@@ -121,8 +121,8 @@ impl Engine {
         )?;
         let removed_assets: usize = tx.query_row("SELECT COUNT(*) FROM _detach_assets", [], |r| r.get(0))?;
         if removed_assets > 0 {
+            crate::db::fts_delete_in_temp(&tx, "_detach_assets")?;
             for table in [
-                "fts_asset_search",
                 "asset_signals",
                 "analysis_semantic_vectors",
                 "analysis_capability_state",
@@ -143,6 +143,9 @@ impl Engine {
         let now = Database::now();
         crate::job_checkpoints::reconcile_jobs_after_root_detach(&tx, lib_id, &now, "暂无监听目录")?;
         tx.commit()?;
+        if removed_assets > 0 {
+            crate::siglip2_vectors::clear_vector_cache();
+        }
         Ok(json!({ "removed_root_id": root_id, "removed_assets": removed_assets }))
     }
 
@@ -182,8 +185,8 @@ impl Engine {
             tx.execute("DELETE FROM scan_roots WHERE library_id = ?1", [lib_id])?;
             tx.execute("DELETE FROM file_instances WHERE watch_root_id IN (SELECT root_id FROM watch_roots WHERE library_id = ?1)", [lib_id])?;
             if removed_assets > 0 {
+                crate::db::fts_delete_in_temp(&tx, "_clear_assets")?;
                 for table in [
-                    "fts_asset_search",
                     "asset_signals",
                     "analysis_semantic_vectors",
                     "analysis_capability_state",
@@ -212,6 +215,7 @@ impl Engine {
             let _ = db.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             (removed_roots, removed_assets, cleared_jobs, thumb_rels, has_vaulted)
         };
+        crate::siglip2_vectors::clear_vector_cache();
         if db_path.as_os_str() != ":memory:" {
             if let Some(base_dir) = db_path.parent().filter(|d| !d.as_os_str().is_empty()) {
                 for rel in thumb_rels {
@@ -238,22 +242,21 @@ impl Engine {
         let target_root = p.get("root_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let _ = self.sync_watch_roots_online_state(Some(lib_id));
 
-        let roots: Vec<(String, String, bool)> = {
-            let db = self.db.lock().unwrap();
-            ensure_library(&db, lib_id)?;
+        let roots: Vec<(String, String, bool)> = self.with_read_conn(|conn| {
+            ensure_library_conn(conn, lib_id)?;
             let sql = if target_root.is_some() {
                 "SELECT root_id, abs_path, is_online FROM watch_roots WHERE library_id = ?1 AND root_id = ?2"
             } else {
                 "SELECT root_id, abs_path, is_online FROM watch_roots WHERE library_id = ?1"
             };
-            let mut stmt = db.conn.prepare(sql)?;
+            let mut stmt = conn.prepare(sql)?;
             let map_row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? != 0));
             if let Some(rid) = target_root {
-                stmt.query_map(params![lib_id, rid], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?
+                Ok(stmt.query_map(params![lib_id, rid], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
             } else {
-                stmt.query_map([lib_id], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?
+                Ok(stmt.query_map([lib_id], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
             }
-        };
+        })?;
         if target_root.is_some() && roots.is_empty() {
             return Err(anyhow!("ASSET_NOT_FOUND"));
         }

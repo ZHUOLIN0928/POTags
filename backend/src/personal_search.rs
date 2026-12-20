@@ -165,43 +165,32 @@ pub fn suggest_untagged_matches(
     exclude: &HashSet<String>,
     limit: usize,
 ) -> Result<Vec<Value>> {
-    let mut stmt = tx.prepare(
-        "SELECT v.asset_id, a.primary_filename, v.vector_blob
-         FROM analysis_semantic_vectors v
-         JOIN logical_assets a ON a.asset_id = v.asset_id
-         WHERE v.model_name = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none'
-           AND (a.origin_library_id = ?2 OR EXISTS (
-                SELECT 1 FROM libraries l
-                WHERE l.library_id = a.origin_library_id AND l.merge_state = 'merged_attached'
-                  AND EXISTS (SELECT 1 FROM libraries p WHERE p.library_id = ?2 AND p.is_primary = 1)
-           ))",
-    )?;
-    let mut scored: Vec<(String, String, f32)> = Vec::new();
-    let mut rows = stmt.query(params![PROTOTYPE_MODEL, library_id])?;
-    while let Some(row) = rows.next()? {
-        let aid: String = row.get(0)?;
-        if exclude.contains(&aid) {
-            continue;
-        }
-        let fname: String = row.get(1)?;
-        let vec = decode_vec(&row.get::<_, Vec<u8>>(2)?);
-        let s = prototype_score(&vec, pos_centroid, neg_centroid);
-        if s >= threshold {
-            scored.push((aid, fname, s));
-        }
+    if pos_centroid.is_empty() || limit == 0 {
+        return Ok(Vec::new());
     }
-    scored.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let mut scored: Vec<(String, f32)> = Vec::new();
+    crate::siglip2_vectors::scan_library_vectors(tx, library_id, pos_centroid.len(), |aid, vec| {
+        if exclude.contains(aid) {
+            return;
+        }
+        let s = prototype_score(vec, pos_centroid, neg_centroid);
+        if s >= threshold {
+            scored.push((aid.to_string(), s));
+        }
+    })?;
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
     scored.truncate(limit);
-    Ok(scored
-        .into_iter()
-        .map(|(aid, fname, s)| {
-            json!({
-                "asset_id": aid,
-                "primary_filename": fname,
-                "similarity": (s * 1000.0).round() / 1000.0
-            })
-        })
-        .collect())
+    let mut stmt = tx.prepare_cached("SELECT primary_filename FROM logical_assets WHERE asset_id = ?1")?;
+    let mut out = Vec::with_capacity(scored.len());
+    for (aid, s) in scored {
+        let fname: String = stmt.query_row([&aid], |r| r.get(0)).unwrap_or_default();
+        out.push(json!({
+            "asset_id": aid,
+            "primary_filename": fname,
+            "similarity": (s * 1000.0).round() / 1000.0
+        }));
+    }
+    Ok(out)
 }
 
 pub fn prototype_score(vec: &[f32], pos: &[f32], neg: Option<&[f32]>) -> f32 {

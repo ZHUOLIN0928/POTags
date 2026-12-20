@@ -72,9 +72,7 @@ public extension AppStore {
             // No suspension between validation and publishing the entire snapshot.
             let status = mergeDaemonJobsIntoLocalStatus(base, daemonStatus: daemonStatus)
             let summary = JobQueuePresentation.summary(for: status)
-            jobsState.statusUnavailable = daemonUnavailable
-            jobsState.logs = logs
-            jobsState.status = JobsStatusResult(
+            let nextStatus = JobsStatusResult(
                 globalPolicy: status.globalPolicy,
                 overallProgress: summary.progress,
                 activeSummary: summary.label,
@@ -82,7 +80,20 @@ public extension AppStore {
                 modelsStatus: status.modelsStatus,
                 jobs: status.jobs
             )
-            BackgroundResidencyController.shared.updateStatusItemDisplay()
+            let unavailableChanged = jobsState.statusUnavailable != daemonUnavailable
+            let statusChanged = jobsState.status != nextStatus
+            if unavailableChanged {
+                jobsState.statusUnavailable = daemonUnavailable
+            }
+            if jobsState.logs != logs {
+                jobsState.logs = logs
+            }
+            if statusChanged {
+                jobsState.status = nextStatus
+            }
+            if statusChanged || unavailableChanged {
+                BackgroundResidencyController.shared.updateStatusItemDisplay()
+            }
             if dataSourceMode == .unixSocketRPC { ensureJobTickerRunning() }
         } catch {
             // Keep the last successful snapshot and make stale data explicit.

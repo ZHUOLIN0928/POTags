@@ -4,17 +4,19 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Mutex, OnceLock},
+    sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, OnceLock},
 };
 
 pub(crate) const PHASH_NEAR_MAX_DIST: u32 = 10;
 const DHASH_NEAR_MAX_DIST: u32 = 12;
 const SEMANTIC_NEAR_MIN_COSINE: f32 = 0.85;
+static HASH_LRU_TICK: AtomicU64 = AtomicU64::new(1);
 
 struct CachedHashIndex {
     visible_count: i64,
     max_updated_at: String,
-    entries: Vec<HashIndexEntry>,
+    last_used: u64,
+    entries: Arc<Vec<HashIndexEntry>>,
     by_asset: HashMap<String, usize>,
 }
 
@@ -54,7 +56,7 @@ pub(crate) fn recompute_duplicate_groups(
         is_exact_b3: bool,
     }
     let mut cands = Vec::new();
-    for entry in &hash_index {
+    for entry in hash_index.iter() {
         if entry.asset_id == asset_id {
             continue;
         }
@@ -129,7 +131,7 @@ pub(crate) fn recompute_duplicate_groups(
 
     // 传递合并：若当前图同时桥接了多个既存重复组，把全部涉及组的所有成员一并收拢到主组并统一择优
     let mut missing_group_ids = HashSet::new();
-    for entry in &hash_index {
+    for entry in hash_index.iter() {
         if entry
             .dup_group_id
             .as_deref()
@@ -343,15 +345,14 @@ fn choose_keeper(members: &HashMap<String, PeerRow>) -> Option<(&PeerRow, &'stat
     Some((winner, reason))
 }
 
-fn load_hash_index(tx: &Transaction<'_>, library_id: &str) -> Result<Vec<HashIndexEntry>> {
+fn load_hash_index(tx: &Transaction<'_>, library_id: &str) -> Result<Arc<Vec<HashIndexEntry>>> {
     let db_file = tx.path().unwrap_or("");
     if db_file.is_empty() || db_file == ":memory:" {
-        return load_hash_index_full(tx, library_id);
+        return Ok(Arc::new(load_hash_index_full(tx, library_id)?));
     }
     let cache_key = format!("{db_file}::{library_id}");
     let (visible_count, max_updated_at): (i64, String) = tx.query_row(
-        "SELECT COUNT(*), COALESCE(MAX(fp.updated_at), '')
-         FROM analysis_media_fingerprints fp
+        "SELECT COUNT(*), COALESCE(MAX(fp.updated_at), '') FROM analysis_media_fingerprints fp
          JOIN logical_assets a ON a.asset_id = fp.asset_id
          WHERE fp.library_id = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none'",
         [library_id],
@@ -359,25 +360,24 @@ fn load_hash_index(tx: &Transaction<'_>, library_id: &str) -> Result<Vec<HashInd
     )?;
     let cache = HASH_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let tick = HASH_LRU_TICK.fetch_add(1, Ordering::Relaxed);
     if let Some(existing) = guard.get_mut(&cache_key) {
         if existing.visible_count == visible_count && existing.max_updated_at == max_updated_at {
-            return Ok(existing.entries.clone());
+            existing.last_used = tick;
+            return Ok(Arc::clone(&existing.entries));
         }
-        // 增量同步：仅拉取 updated_at >= 上次水位的极少数变更行，避免每张图全表扫描 50K 行
         let delta_rows = visible_count - existing.visible_count;
-        if delta_rows >= 0
-            && delta_rows <= 128
+        if (0..=128).contains(&delta_rows)
             && !existing.max_updated_at.is_empty()
             && max_updated_at >= existing.max_updated_at
         {
             let mut stmt = tx.prepare_cached(
                 "SELECT fp.asset_id, fp.phash_u64, fp.dhash_u64, fp.dup_group_id
-                 FROM analysis_media_fingerprints fp
-                 JOIN logical_assets a ON a.asset_id = fp.asset_id
-                 WHERE fp.library_id = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none'
-                   AND fp.updated_at >= ?2",
+                 FROM analysis_media_fingerprints fp JOIN logical_assets a ON a.asset_id = fp.asset_id
+                 WHERE fp.library_id = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none' AND fp.updated_at >= ?2",
             )?;
             let mut rows = stmt.query(params![library_id, existing.max_updated_at])?;
+            let entries_mut = Arc::make_mut(&mut existing.entries);
             while let Some(r) = rows.next()? {
                 let entry = HashIndexEntry {
                     asset_id: r.get(0)?,
@@ -386,39 +386,31 @@ fn load_hash_index(tx: &Transaction<'_>, library_id: &str) -> Result<Vec<HashInd
                     dup_group_id: r.get(3)?,
                 };
                 if let Some(&idx) = existing.by_asset.get(&entry.asset_id) {
-                    existing.entries[idx] = entry;
+                    entries_mut[idx] = entry;
                 } else {
-                    let idx = existing.entries.len();
+                    let idx = entries_mut.len();
                     existing.by_asset.insert(entry.asset_id.clone(), idx);
-                    existing.entries.push(entry);
+                    entries_mut.push(entry);
                 }
             }
             if existing.entries.len() as i64 == visible_count {
                 existing.visible_count = visible_count;
                 existing.max_updated_at = max_updated_at;
-                return Ok(existing.entries.clone());
+                existing.last_used = tick;
+                return Ok(Arc::clone(&existing.entries));
             }
         }
     }
-    let entries = load_hash_index_full(tx, library_id)?;
-    let by_asset = entries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.asset_id.clone(), i))
-        .collect();
+    let entries = Arc::new(load_hash_index_full(tx, library_id)?);
+    let by_asset = entries.iter().enumerate().map(|(i, e)| (e.asset_id.clone(), i)).collect();
     if guard.len() >= 4 && !guard.contains_key(&cache_key) {
-        if let Some(first_key) = guard.keys().next().cloned() {
-            guard.remove(&first_key);
+        if let Some(oldest_key) = guard.iter().min_by_key(|(_, v)| v.last_used).map(|(k, _)| k.clone()) {
+            guard.remove(&oldest_key);
         }
     }
     guard.insert(
         cache_key,
-        CachedHashIndex {
-            visible_count,
-            max_updated_at,
-            entries: entries.clone(),
-            by_asset,
-        },
+        CachedHashIndex { visible_count, max_updated_at, last_used: tick, entries: Arc::clone(&entries), by_asset },
     );
     Ok(entries)
 }

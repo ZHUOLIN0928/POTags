@@ -232,6 +232,32 @@ CREATE INDEX IF NOT EXISTS idx_face_rejections_identity
 CREATE INDEX IF NOT EXISTS idx_signals_privacy_asset
     ON asset_signals(asset_id)
     WHERE extractor_name = 'potags_privacy_guard';
+CREATE INDEX IF NOT EXISTS idx_semantic_vectors_lib_model_updated
+    ON analysis_semantic_vectors(library_id, model_name, updated_at);
+CREATE INDEX IF NOT EXISTS idx_media_fp_lib_updated
+    ON analysis_media_fingerprints(library_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_files_pending_size
+    ON file_instances(byte_size ASC, created_at ASC, watch_root_id)
+    WHERE hash_state = 'pending';
+CREATE INDEX IF NOT EXISTS idx_assets_thumb_pending
+    ON logical_assets(origin_library_id, COALESCE(captured_at, imported_at) DESC, asset_id DESC)
+    WHERE is_deleted = 0 AND vault_state = 'none' AND thumb_rel_path IS NULL;
+CREATE INDEX IF NOT EXISTS idx_assets_lib_vault_kind
+    ON logical_assets(origin_library_id, is_deleted, vault_state, media_kind);
+CREATE INDEX IF NOT EXISTS idx_cap_state_asset_cap_status
+    ON analysis_capability_state(asset_id, capability, status);
+CREATE INDEX IF NOT EXISTS idx_jobs_lib_type_created
+    ON background_jobs(library_id, job_type, created_at DESC, job_id DESC);
+CREATE INDEX IF NOT EXISTS idx_face_obs_identity_asset
+    ON analysis_face_observations(identity_id, asset_id);
+CREATE INDEX IF NOT EXISTS idx_face_identities_lib_sort
+    ON analysis_face_identities(library_id, user_labeled DESC, sample_count DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_files_root_role_lower_rel
+    ON file_instances(watch_root_id, role, lower(rel_path));
+CREATE TABLE IF NOT EXISTS analysis_fts_rowid (
+    asset_id TEXT PRIMARY KEY,
+    fts_rowid INTEGER NOT NULL
+);
 ";
 
 pub struct Database {
@@ -258,10 +284,10 @@ impl Database {
         let conn = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_URI
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("打开只读数据库连接失败: {}", path.display()))?;
+        conn.pragma_update(None, "query_only", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.pragma_update(None, "cache_size", -16000)?;
@@ -324,7 +350,7 @@ impl Database {
     }
 
     pub fn tx(&mut self) -> Result<Transaction<'_>> {
-        Ok(self.conn.transaction()?)
+        Ok(self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?)
     }
 
     pub fn optimize(&self) -> Result<()> {
@@ -340,6 +366,7 @@ pub fn init_connection(conn: &Connection, on_disk: bool) -> Result<()> {
     conn.pragma_update(None, "cache_size", -32000)?;
     if on_disk {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "journal_size_limit", 67_108_864i64)?;
         conn.pragma_update(None, "mmap_size", 268_435_456i64)?;
     }
     conn.execute_batch(SCHEMA_V1)
@@ -351,5 +378,98 @@ pub fn init_connection(conn: &Connection, on_disk: bool) -> Result<()> {
     conn.execute_batch(include_str!("batch_edit.sql"))
         .context("创建批量编辑记录失败")?;
     crate::db_migrations::apply_migrations(conn)?;
+    backfill_fts_rowid(conn)?;
+    Ok(())
+}
+
+fn backfill_fts_rowid(conn: &Connection) -> Result<()> {
+    let empty: bool = conn
+        .query_row("SELECT NOT EXISTS(SELECT 1 FROM analysis_fts_rowid LIMIT 1)", [], |r| r.get(0))
+        .unwrap_or(false);
+    if empty && conn.query_row("SELECT EXISTS(SELECT 1 FROM fts_asset_search LIMIT 1)", [], |r| r.get(0)).unwrap_or(false) {
+        conn.execute(
+            "INSERT OR REPLACE INTO analysis_fts_rowid(asset_id, fts_rowid) SELECT asset_id, rowid FROM fts_asset_search WHERE asset_id IS NOT NULL",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn fts_rowid_for(conn: &Connection, asset_id: &str) -> Result<Option<i64>> {
+    Ok(conn.prepare_cached("SELECT fts_rowid FROM analysis_fts_rowid WHERE asset_id = ?1")?.query_row([asset_id], |r| r.get(0)).optional()?)
+}
+
+pub fn fts_upsert_rowid(conn: &Connection, asset_id: &str, rowid: i64) -> Result<()> {
+    conn.prepare_cached("INSERT OR REPLACE INTO analysis_fts_rowid(asset_id, fts_rowid) VALUES(?1, ?2)")?.execute(params![asset_id, rowid])?;
+    Ok(())
+}
+
+fn fts_fallback_rowid(conn: &Connection, asset_id: &str, had_stale: bool) -> Result<Option<i64>> {
+    let found: Option<i64> = conn.prepare_cached("SELECT rowid FROM fts_asset_search WHERE asset_id = ?1 LIMIT 1")?.query_row([asset_id], |r| r.get(0)).optional()?;
+    if let Some(rid) = found {
+        fts_upsert_rowid(conn, asset_id, rid)?;
+    } else if had_stale {
+        let _ = conn.prepare_cached("DELETE FROM analysis_fts_rowid WHERE asset_id = ?1")?.execute([asset_id]);
+    }
+    Ok(found)
+}
+
+fn fts_apply_by_rowid(conn: &Connection, asset_id: &str, checked_sql: &str, rowid_sql: &str, val: &str) -> Result<(usize, Option<i64>)> {
+    let cached = fts_rowid_for(conn, asset_id)?;
+    if let Some(rid) = cached {
+        let n = conn.prepare_cached(checked_sql)?.execute(params![val, rid, asset_id])?;
+        if n > 0 { return Ok((n, Some(rid))); }
+    }
+    let Some(rid) = fts_fallback_rowid(conn, asset_id, cached.is_some())? else { return Ok((0, None)); };
+    Ok((conn.prepare_cached(rowid_sql)?.execute(params![val, rid])?, Some(rid)))
+}
+
+pub fn fts_update_column(conn: &Connection, asset_id: &str, col: &str, value: &str) -> Result<usize> {
+    anyhow::ensure!(matches!(col, "primary_filename" | "location_label" | "ocr_text" | "ai_provenance_text" | "tags_text"), "invalid fts column: {col}");
+    let checked = format!("UPDATE fts_asset_search SET {col} = ?1 WHERE rowid = ?2 AND asset_id = ?3");
+    let by_rid = format!("UPDATE fts_asset_search SET {col} = ?1 WHERE rowid = ?2");
+    Ok(fts_apply_by_rowid(conn, asset_id, &checked, &by_rid, value)?.0)
+}
+
+pub fn fts_append_provenance(conn: &Connection, asset_id: &str, token: &str) -> Result<usize> {
+    let checked = "UPDATE fts_asset_search SET ai_provenance_text = trim(coalesce(ai_provenance_text, '') || ' ' || ?1) WHERE rowid = ?2 AND asset_id = ?3";
+    let by_rid = "UPDATE fts_asset_search SET ai_provenance_text = trim(coalesce(ai_provenance_text, '') || ' ' || ?1) WHERE rowid = ?2";
+    Ok(fts_apply_by_rowid(conn, asset_id, checked, by_rid, token)?.0)
+}
+
+pub fn fts_delete_asset(conn: &Connection, asset_id: &str) -> Result<usize> {
+    let cached = fts_rowid_for(conn, asset_id)?;
+    let n = match cached {
+        Some(rid) => conn.prepare_cached("DELETE FROM fts_asset_search WHERE rowid = ?1 AND asset_id = ?2")?.execute(params![rid, asset_id])?,
+        None => 0,
+    };
+    let deleted = if n > 0 { n } else if let Some(rr) = fts_fallback_rowid(conn, asset_id, cached.is_some())? {
+        conn.prepare_cached("DELETE FROM fts_asset_search WHERE rowid = ?1")?.execute([rr])?
+    } else { 0 };
+    let _ = conn.prepare_cached("DELETE FROM analysis_fts_rowid WHERE asset_id = ?1")?.execute([asset_id]);
+    Ok(deleted)
+}
+
+pub fn fts_promote_asset_id(conn: &Connection, old: &str, canonical: &str, fresh: bool) -> Result<()> {
+    if !fresh { fts_delete_asset(conn, old)?; return Ok(()); }
+    let (_, rid) = fts_apply_by_rowid(
+        conn, old,
+        "UPDATE fts_asset_search SET asset_id = ?1 WHERE rowid = ?2 AND asset_id = ?3",
+        "UPDATE fts_asset_search SET asset_id = ?1 WHERE rowid = ?2",
+        canonical,
+    )?;
+    let _ = conn.prepare_cached("DELETE FROM analysis_fts_rowid WHERE asset_id = ?1")?.execute([old]);
+    if let Some(r) = rid { fts_upsert_rowid(conn, canonical, r)?; }
+    Ok(())
+}
+
+pub fn fts_delete_in_temp(conn: &Connection, temp_table: &str) -> Result<()> {
+    anyhow::ensure!(matches!(temp_table, "_detach_assets" | "_clear_assets"), "invalid temp table");
+    conn.execute(&format!("DELETE FROM fts_asset_search WHERE rowid IN (SELECT r.fts_rowid FROM analysis_fts_rowid r JOIN {temp_table} d ON d.asset_id = r.asset_id) AND asset_id IN (SELECT asset_id FROM {temp_table})"), [])?;
+    let has_unmapped: bool = conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {temp_table} d WHERE NOT EXISTS (SELECT 1 FROM analysis_fts_rowid r WHERE r.asset_id = d.asset_id))"), [], |r| r.get(0))?;
+    if has_unmapped {
+        conn.execute(&format!("DELETE FROM fts_asset_search WHERE asset_id IN (SELECT asset_id FROM {temp_table})"), [])?;
+    }
+    conn.execute(&format!("DELETE FROM analysis_fts_rowid WHERE asset_id IN (SELECT asset_id FROM {temp_table})"), [])?;
     Ok(())
 }

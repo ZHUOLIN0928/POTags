@@ -21,7 +21,7 @@ const THUMB_PENDING_SQL: &str = "SELECT a.asset_id, r.abs_path, f.rel_path FROM 
     JOIN watch_roots r ON r.root_id = f.watch_root_id
     WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
       AND a.vault_state = 'none' AND a.is_deleted = 0 AND a.thumb_rel_path IS NULL
-    ORDER BY COALESCE(a.captured_at, f.created_at) DESC, f.created_at ASC LIMIT ?2";
+    ORDER BY COALESCE(a.captured_at, a.imported_at) DESC, a.asset_id DESC LIMIT ?2";
 
 impl Engine {
     pub fn run_hash_batch(&self, library_id: &str, max: usize) -> Result<usize> {
@@ -331,10 +331,7 @@ impl Engine {
                 _ => "tags_text",
             };
             let indexed = crate::text_index::tokenize(region.text_summary.as_deref().unwrap_or(""));
-            tx.execute(
-                &format!("UPDATE fts_asset_search SET {col} = ?1 WHERE asset_id = ?2"),
-                params![indexed, asset_id],
-            )?;
+            crate::db::fts_update_column(&tx, asset_id, col, &indexed)?;
         }
         tx.commit()?;
         Ok(result.regions.len())
@@ -385,16 +382,15 @@ fn promote_asset_id(tx: &Transaction<'_>, old: &str, canonical: &str, now: &str)
         tx.execute("UPDATE asset_id_aliases SET canonical_asset_id = ?1 WHERE canonical_asset_id = ?2", params![canonical, old])?;
         tx.execute("UPDATE albums SET cover_asset_id = ?1 WHERE cover_asset_id = ?2", params![canonical, old])?;
         tx.execute("UPDATE analysis_face_prefs SET cover_asset_id = ?1 WHERE cover_asset_id = ?2", params![canonical, old])?;
-        if fresh == 1 {
-            tx.execute("UPDATE fts_asset_search SET asset_id = ?1 WHERE asset_id = ?2", params![canonical, old])?;
-        } else {
+        crate::db::fts_promote_asset_id(&tx, old, canonical, fresh == 1)?;
+        if fresh != 1 {
             tx.execute(
                 "UPDATE logical_assets SET vault_state = 'encrypted_vault' WHERE asset_id = ?1
                  AND EXISTS (SELECT 1 FROM logical_assets WHERE asset_id = ?2 AND vault_state = 'encrypted_vault')",
                 params![canonical, old],
             )?;
             for table in [
-                "fts_asset_search", "analysis_face_observations", "analysis_face_rejections", "analysis_semantic_vectors",
+                "analysis_face_observations", "analysis_face_rejections", "analysis_semantic_vectors",
                 "analysis_media_fingerprints", "analysis_capability_state",
                 "analysis_video_segments", "analysis_video_transcripts", "analysis_user_tags", "logical_assets",
             ] {

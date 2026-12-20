@@ -60,11 +60,14 @@ impl Engine {
                 params![now, aid],
             )?;
             if changed > 0 {
-                tx.execute("DELETE FROM fts_asset_search WHERE asset_id = ?1", [&aid])?;
+                crate::db::fts_delete_asset(&tx, &aid)?;
                 count += 1;
             }
         }
         tx.commit()?;
+        if count > 0 {
+            crate::siglip2_vectors::clear_vector_cache();
+        }
         Ok(json!({ "trashed": count }))
     }
 
@@ -94,10 +97,7 @@ impl Engine {
                         [&aid],
                         |r| r.get::<_, String>(0),
                     ) {
-                        tx.execute(
-                            "UPDATE fts_asset_search SET ocr_text = ?1 WHERE asset_id = ?2",
-                            params![crate::text_index::tokenize(&ocr), aid],
-                        )?;
+                        crate::db::fts_update_column(&tx, &aid, "ocr_text", &crate::text_index::tokenize(&ocr))?;
                     }
                 }
                 count += 1;

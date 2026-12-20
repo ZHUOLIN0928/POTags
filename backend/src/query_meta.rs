@@ -514,23 +514,19 @@ impl Engine {
                 let _ = crate::semantic_tags::rebuild_asset_tags_fts(&db.conn, &asset_id);
             } else {
                 let indexed = crate::text_index::tokenize(text_summary);
-                let update_sql = format!("UPDATE fts_asset_search SET {fts_col} = ?1 WHERE asset_id = ?2");
-                if db.conn.execute(&update_sql, params![indexed, asset_id])? == 0 {
+                if crate::db::fts_update_column(&db.conn, &asset_id, fts_col, &indexed)? == 0 {
                     let (fname, loc): (String, String) = db.conn.query_row(
                         "SELECT primary_filename, coalesce(location_label, '') FROM logical_assets WHERE asset_id = ?1",
                         [&asset_id],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )?;
+                    let (ocr, prov) = if fts_col == "ocr_text" { (indexed.as_str(), "") } else { ("", indexed.as_str()) };
                     db.conn.execute(
                         "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
-                         VALUES(?1, ?2, ?3, '', '', '')",
-                        params![
-                            asset_id,
-                            crate::text_index::tokenize(&fname),
-                            crate::text_index::tokenize(&loc)
-                        ],
+                         VALUES(?1, ?2, ?3, ?4, ?5, '')",
+                        params![asset_id, crate::text_index::tokenize(&fname), crate::text_index::tokenize(&loc), ocr, prov],
                     )?;
-                    db.conn.execute(&update_sql, params![indexed, asset_id])?;
+                    crate::db::fts_upsert_rowid(&db.conn, &asset_id, db.conn.last_insert_rowid())?;
                 }
             }
         }

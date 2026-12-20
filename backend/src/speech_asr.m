@@ -82,7 +82,10 @@ int64_t potags_speech_transcribe_file_json(
             [task cancel];
             return -4;
         }
-        if (finalError || !finalResult) {
+        if (finalError) {
+            return -3;
+        }
+        if (!finalResult) {
             return 0;
         }
 

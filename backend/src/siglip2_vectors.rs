@@ -4,16 +4,19 @@ use rusqlite::{params, Connection};
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashMap},
-    sync::{Arc, Mutex, OnceLock},
-    time::Instant,
+    sync::{
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+        Arc, Mutex, OnceLock,
+    },
 };
 
 pub const SIGLIP2_MODEL_NAME: &str = "siglip2_base_p16_224_int8";
+static LRU_TICK: AtomicU64 = AtomicU64::new(1);
 
 struct CachedLibraryVectors {
     fingerprint: (i64, String, i64),
     dim: usize,
-    last_used: Instant,
+    last_used: AtomicU64,
     asset_ids: Vec<String>,
     id_to_idx: HashMap<String, usize>,
     matrix: Vec<f32>,
@@ -25,7 +28,7 @@ pub fn clear_vector_cache() {
     if let Some(cache) = VECTOR_CACHE.get() {
         cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
-    crate::video_segment_vectors::clear_cache();
+    crate::video_segment_vectors::clear_video_segment_cache();
 }
 
 pub fn encode_f32_blob(vec: &[f32]) -> Vec<u8> {
@@ -114,10 +117,7 @@ impl PartialEq for Candidate {
 impl Eq for Candidate {}
 
 pub fn invalidate_vector_cache() {
-    if let Some(cache) = VECTOR_CACHE.get() {
-        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
-    crate::video_segment_vectors::clear_cache();
+    clear_vector_cache();
 }
 
 fn db_cache_key(conn: &Connection, library_id: &str) -> Option<String> {
@@ -213,12 +213,13 @@ fn get_or_load_cached(
             .get(&cache_key)
             .filter(|c| c.fingerprint == fp && c.dim == dim)
         {
+            hit.last_used.store(LRU_TICK.fetch_add(1, AtomicOrdering::Relaxed), AtomicOrdering::Relaxed);
             return Ok(Some(Arc::clone(hit)));
         }
         guard.get(&cache_key).cloned()
     };
 
-    // 增量追加路径：入库期间仅有新增/更新向量且无删除或移入保险箱时，只拉取 updated_at >= 上次水位的增量行，避免重扫整库 150MB BLOB
+    // 增量追加路径：仅当可见资产与向量增量一致且无删除/移入保险箱时增量拉取；否则全量重载避免隐私陈旧。
     let mut incremental_entry: Option<CachedLibraryVectors> = None;
     if let Some(ref old) = prev {
         let delta_vec = fp.0 - old.fingerprint.0;
@@ -226,6 +227,7 @@ fn get_or_load_cached(
         if old.dim == dim
             && delta_vec >= 0
             && delta_vis >= 0
+            && delta_vis == delta_vec
             && !old.fingerprint.1.is_empty()
             && fp.1 >= old.fingerprint.1
             && (delta_vec as usize) <= (old.asset_ids.len() / 4).max(64)
@@ -275,7 +277,7 @@ fn get_or_load_cached(
                 incremental_entry = Some(CachedLibraryVectors {
                     fingerprint: fp.clone(),
                     dim,
-                    last_used: Instant::now(),
+                    last_used: AtomicU64::new(LRU_TICK.fetch_add(1, AtomicOrdering::Relaxed)),
                     asset_ids,
                     id_to_idx,
                     matrix,
@@ -296,7 +298,7 @@ fn get_or_load_cached(
             CachedLibraryVectors {
                 fingerprint: fp,
                 dim,
-                last_used: Instant::now(),
+                last_used: AtomicU64::new(LRU_TICK.fetch_add(1, AtomicOrdering::Relaxed)),
                 asset_ids,
                 id_to_idx,
                 matrix,
@@ -307,7 +309,7 @@ fn get_or_load_cached(
     if guard.len() >= 4 && !guard.contains_key(&cache_key) {
         if let Some(oldest_key) = guard
             .iter()
-            .min_by_key(|(_, v)| v.last_used)
+            .min_by_key(|(_, v)| v.last_used.load(AtomicOrdering::Relaxed))
             .map(|(k, _)| k.clone())
         {
             guard.remove(&oldest_key);

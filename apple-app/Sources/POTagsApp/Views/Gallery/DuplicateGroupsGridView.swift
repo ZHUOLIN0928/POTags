@@ -6,6 +6,8 @@ import POTagsCore
 /// - 仅在最佳保留项下方标出克制单色勾选标记与像素/体积，复用 `PhotoGridCell` 保持 120Hz 原生交互。
 struct DuplicateGroupsGridView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(HeroTransitionState.self) private var heroState: HeroTransitionState?
     @Bindable var store: AppStore
     let columns: [GridItem]
     let dragURLsProvider: (AssetGridItem) -> [URL]
@@ -100,7 +102,13 @@ struct DuplicateGroupsGridView: View {
                             onPrimaryTap: { onPrimaryTap(member.id) },
                             onToggleSelect: { onToggleSelect(member.id) },
                             onToggleFavorite: { Task { await store.toggleFavorite(assetId: member.id) } },
-                            onOpenLightbox: { store.openLightbox(assetId: member.id) },
+                            onOpenLightbox: {
+                                if let heroState {
+                                    heroState.openLightboxWithHero(assetId: member.id, store: store, reduceMotion: reduceMotion)
+                                } else {
+                                    store.openLightbox(assetId: member.id)
+                                }
+                            },
                             onRevealInFinder: { Task { await store.revealInFinder(assetId: member.id) } },
                             onExport: {
                                 if !store.selectionState.isSelected(member.id) {

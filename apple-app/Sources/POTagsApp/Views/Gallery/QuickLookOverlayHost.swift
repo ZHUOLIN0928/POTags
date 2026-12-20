@@ -11,6 +11,7 @@ struct QuickLookOverlayHost: View {
 
     @ViewState private var presentedAssetId: String?
     @ViewState private var isExpanded: Bool = false
+    @ViewState private var expandTask: Task<Void, Never>?
     @ViewState private var collapseTask: Task<Void, Never>?
 
     var body: some View {
@@ -34,6 +35,7 @@ struct QuickLookOverlayHost: View {
                     asset: qlAsset,
                     originFrame: heroState.originFrame(for: qlAsset.assetId),
                     isExpanded: isExpanded,
+                    isPlaybackActive: heroState.quickLookAssetId == qlAsset.assetId && isExpanded,
                     onDismiss: dismiss,
                     onOpenDetail: { heroState.openLightboxWithHero(assetId: $0, store: store, reduceMotion: reduceMotion) }
                 )
@@ -43,6 +45,8 @@ struct QuickLookOverlayHost: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(isWorkspaceActive && heroState.quickLookAssetId != nil)
         .onChange(of: heroState.quickLookAssetId) { _, newId in
+            expandTask?.cancel()
+            expandTask = nil
             collapseTask?.cancel()
             collapseTask = nil
             if let newId {
@@ -54,8 +58,13 @@ struct QuickLookOverlayHost: View {
                     var instant = Transaction()
                     instant.disablesAnimations = true
                     withTransaction(instant) { isExpanded = false }
-                    withAnimation(POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion)) {
-                        isExpanded = true
+                    // Yield one frame so SwiftUI commits the collapsed origin rect before springing open.
+                    expandTask = Task { @MainActor in
+                        await Task.yield()
+                        guard !Task.isCancelled, heroState.quickLookAssetId == newId else { return }
+                        withAnimation(POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion)) {
+                            isExpanded = true
+                        }
                     }
                 }
             } else {
@@ -69,6 +78,12 @@ struct QuickLookOverlayHost: View {
                     presentedAssetId = nil
                 }
             }
+        }
+        .onDisappear {
+            expandTask?.cancel()
+            expandTask = nil
+            collapseTask?.cancel()
+            collapseTask = nil
         }
         .background(
             SpacebarQuickLookMonitor(

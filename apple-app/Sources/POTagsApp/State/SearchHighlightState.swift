@@ -93,7 +93,10 @@ public final class SearchHighlightState {
     public var revision: Int = 0
     public var inspectorFocusSectionId: String? = nil
     public var inspectorFocusNonce: Int = 0
+    public static let maxOCRBlocksCacheCount = 512
+
     @ObservationIgnored public var ocrBlocksByAssetId: [String: [VisionTextBlock]] = [:]
+    @ObservationIgnored private var ocrBlocksOrder: [String] = []
     @ObservationIgnored public var semanticMatchedAssetIds: Set<String> = []
     @ObservationIgnored public var matchMetaByAssetId: [String: SearchMatchMeta] = [:]
 
@@ -105,7 +108,18 @@ public final class SearchHighlightState {
     }
 
     public func cacheOCRBlocks(_ blocks: [VisionTextBlock], for assetId: String) {
+        if ocrBlocksByAssetId.isEmpty && !ocrBlocksOrder.isEmpty {
+            ocrBlocksOrder.removeAll(keepingCapacity: true)
+        }
+        if ocrBlocksByAssetId[assetId] != nil, let idx = ocrBlocksOrder.firstIndex(of: assetId) {
+            ocrBlocksOrder.remove(at: idx)
+        }
         ocrBlocksByAssetId[assetId] = blocks
+        ocrBlocksOrder.append(assetId)
+        while ocrBlocksOrder.count > Self.maxOCRBlocksCacheCount {
+            let evicted = ocrBlocksOrder.removeFirst()
+            ocrBlocksByAssetId.removeValue(forKey: evicted)
+        }
     }
 
     public func requestInspectorFocus(sectionId: String) {

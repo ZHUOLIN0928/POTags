@@ -27,19 +27,15 @@ static TRUTH_CACHE: OnceLock<Mutex<HashMap<(String, String), CachedTruth>>> = On
 const TRUTH_CACHE_TTL: Duration = Duration::from_millis(1500);
 
 fn jobs_signature(jobs: &[Value]) -> String {
-    let mut sig = String::with_capacity(jobs.len() * 48);
+    let mut sig = String::with_capacity(jobs.len() * 32);
     for j in jobs {
         sig.push_str(j["job_type"].as_str().unwrap_or(""));
         sig.push('|');
-        sig.push_str(j["status"].as_str().unwrap_or(""));
-        sig.push('|');
-        sig.push_str(&j["processed_items"].as_i64().unwrap_or(0).to_string());
-        sig.push('|');
-        sig.push_str(&j["failed_items"].as_i64().unwrap_or(0).to_string());
-        sig.push('|');
-        sig.push_str(&j["total_items"].as_i64().unwrap_or(0).to_string());
-        sig.push('|');
-        sig.push_str(j["updated_at"].as_str().unwrap_or(""));
+        let status = match j["status"].as_str().unwrap_or("") {
+            "completed" | "failed" | "paused" => j["status"].as_str().unwrap_or(""),
+            _ => "active",
+        };
+        sig.push_str(status);
         sig.push(';');
     }
     sig

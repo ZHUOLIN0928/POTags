@@ -20,7 +20,13 @@ impl PendingVideo {
         self,
         mut extract: impl FnMut(&Path) -> Result<T>,
     ) -> (String, Option<T>) {
-        let result = self.paths.iter().find_map(|path| extract(path).ok());
+        let result = self.paths.iter().find_map(|path| match extract(path) {
+            Ok(val) => Some(val),
+            Err(err) => {
+                eprintln!("[video_pending] 提取副本失败 ({}): {err:#}", path.display());
+                None
+            }
+        });
         (self.asset_id, result)
     }
 }

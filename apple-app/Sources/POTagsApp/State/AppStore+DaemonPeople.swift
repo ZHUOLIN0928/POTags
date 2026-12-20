@@ -204,13 +204,28 @@ public extension AppStore {
 
     /// 完全退出前统一收口全部前端后台任务，确保断点落盘后再安全停机。
     func cancelBackgroundWorkersForShutdown() {
+        placesState.resetForLibrarySwitch()
         autoOCRTask?.cancel()
+        autoOCRTask = nil
         faceDetectTask?.cancel()
+        faceDetectTask = nil
         qualityDedupTask?.cancel()
+        qualityDedupTask = nil
         thumbPrewarmTask?.cancel()
+        thumbPrewarmTask = nil
         jobTickerTask?.cancel()
+        jobTickerTask = nil
+        scanTask?.cancel()
+        scanTask = nil
         deepSearchTask?.cancel()
+        deepSearchTask = nil
         searchDebounceTask?.cancel()
+        searchDebounceTask = nil
         refreshAssetsTask?.cancel()
+        refreshAssetsTask = nil
+        detailRefreshTask?.cancel()
+        detailRefreshTask = nil
+        daemonStartTask?.cancel()
+        daemonStartTask = nil
     }
 }

@@ -53,19 +53,20 @@ public enum JSONRPCCodec {
     public static func encodeNDJSONRequest<Params: Encodable & Sendable>(
         id: String,
         methodName: String,
-        params: Params
+        params: Params,
+        encoder: JSONEncoder? = nil
     ) throws -> Data {
         let request = JSONRPCRequest(id: id, methodName: methodName, params: params)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        var payload = try encoder.encode(request)
+        let effectiveEncoder = encoder ?? JSONEncoder()
+        var payload = try effectiveEncoder.encode(request)
         payload.append(0x0A) // newline delimiter
         return payload
     }
 
     public static func decodeNDJSONResponse<Result: Decodable & Sendable>(
         _ data: Data,
-        as type: Result.Type = Result.self
+        as type: Result.Type = Result.self,
+        decoder: JSONDecoder? = nil
     ) throws -> Result {
         let trimmed: Data
         if let newlineIndex = data.firstIndex(of: 0x0A) {
@@ -74,10 +75,10 @@ public enum JSONRPCCodec {
             trimmed = data
         }
 
-        let decoder = JSONDecoder()
+        let effectiveDecoder = decoder ?? JSONDecoder()
         let response: JSONRPCResponse<Result>
         do {
-            response = try decoder.decode(JSONRPCResponse<Result>.self, from: trimmed)
+            response = try effectiveDecoder.decode(JSONRPCResponse<Result>.self, from: trimmed)
         } catch {
             throw POTagsBackendError.decodingError(error.localizedDescription)
         }
@@ -186,9 +187,10 @@ public struct POSIXUnixSocketTransport: RPCFrameTransport {
             }
         }
 
-        // Read until newline or EOF
+        // Read until newline or EOF (64 KB chunks; scan only the newly received slice)
         var responseBuffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 4096)
+        responseBuffer.reserveCapacity(65536)
+        var chunk = [UInt8](repeating: 0, count: 65536)
         while true {
             let received = Darwin.recv(fd, &chunk, chunk.count, 0)
             if received < 0 {
@@ -197,10 +199,12 @@ public struct POSIXUnixSocketTransport: RPCFrameTransport {
             if received == 0 {
                 break
             }
-            responseBuffer.append(contentsOf: chunk[0..<received])
-            if chunk[0..<received].contains(0x0A) {
+            let newSlice = chunk[0..<received]
+            if let newlineIdx = newSlice.firstIndex(of: 0x0A) {
+                responseBuffer.append(contentsOf: newSlice[0...newlineIdx])
                 break
             }
+            responseBuffer.append(contentsOf: newSlice)
         }
 
         guard !responseBuffer.isEmpty else {
@@ -224,6 +228,8 @@ public actor UnixSocketRPCBackend: POTagsBackendClient {
     /// Bound transport, not the potentially edited address in Settings.
     public nonisolated let boundSocketPath: String?
     private let transport: any RPCFrameTransport
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
     private var nextRequestSequence: Int = 1
 
     public init(socketPath: String = UnixSocketRPCBackend.defaultSocketPath, timeoutSeconds: TimeInterval = 15.0) {
@@ -251,9 +257,14 @@ public actor UnixSocketRPCBackend: POTagsBackendClient {
     ) async throws -> Result {
         let reqId = "req-\(nextRequestSequence)"
         nextRequestSequence += 1
-        let frame = try JSONRPCCodec.encodeNDJSONRequest(id: reqId, methodName: methodName, params: params)
+        let frame = try JSONRPCCodec.encodeNDJSONRequest(
+            id: reqId,
+            methodName: methodName,
+            params: params,
+            encoder: encoder
+        )
         let reply = try await transport.sendAndReceive(frame)
-        return try JSONRPCCodec.decodeNDJSONResponse(reply, as: resultType)
+        return try JSONRPCCodec.decodeNDJSONResponse(reply, as: resultType, decoder: decoder)
     }
 
     // 1. system.ping

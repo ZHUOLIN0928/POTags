@@ -61,7 +61,7 @@ pub fn write_bilingual_objects(
 impl crate::Engine {
     /// 无锁构建并持久化零样本中文词库向量（进程内 OnceLock + SQLite 双级缓存，多库零重复编码）。
     pub(crate) fn load_or_build_lexicon(&self) -> Vec<LexiconEntry> {
-        let mut existing = load_lexicon_rows(&self.db.lock().unwrap().conn).unwrap_or_default();
+        let mut existing = self.with_read_conn(load_lexicon_rows).unwrap_or_default();
         if existing.len() == ZERO_SHOT_LEXICON.len() {
             if let Ok(mut guard) = LEXICON_CACHE.write() {
                 *guard = Some(existing.clone());
@@ -69,17 +69,7 @@ impl crate::Engine {
             return existing;
         }
         if let Some(cached) = LEXICON_CACHE.read().ok().and_then(|g| g.clone()) {
-            let db = self.db.lock().unwrap();
-            let now = crate::db::Database::now();
-            for (key, label_zh, category, vec) in &cached {
-                let blob = siglip2::encode_f32_blob(vec);
-                let _ = db.conn.execute(
-                    "INSERT OR REPLACE INTO analysis_tag_lexicon(
-                        tag_key, label_zh, category, model_name, vector_blob, updated_at
-                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![key, label_zh, category, siglip2::SIGLIP2_MODEL_NAME, blob, now],
-                );
-            }
+            persist_lexicon_batch(self, &cached);
             return cached;
         }
         if !siglip2::text_available() {
@@ -96,17 +86,7 @@ impl crate::Engine {
             }
         }
         if !newly_encoded.is_empty() {
-            let db = self.db.lock().unwrap();
-            let now = crate::db::Database::now();
-            for (key, label_zh, category, vec) in &newly_encoded {
-                let blob = siglip2::encode_f32_blob(vec);
-                let _ = db.conn.execute(
-                    "INSERT OR REPLACE INTO analysis_tag_lexicon(
-                        tag_key, label_zh, category, model_name, vector_blob, updated_at
-                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![key, label_zh, category, siglip2::SIGLIP2_MODEL_NAME, blob, now],
-                );
-            }
+            persist_lexicon_batch(self, &newly_encoded);
             existing.extend(newly_encoded);
         }
         if existing.len() == ZERO_SHOT_LEXICON.len() {
@@ -116,6 +96,23 @@ impl crate::Engine {
         }
         existing
     }
+}
+
+#[cfg(target_os = "macos")]
+fn persist_lexicon_batch(engine: &crate::Engine, entries: &[LexiconEntry]) {
+    let mut db = engine.db.lock().unwrap();
+    let Ok(tx) = db.tx() else { return };
+    let now = crate::db::Database::now();
+    for (key, label_zh, category, vec) in entries {
+        let blob = siglip2::encode_f32_blob(vec);
+        let _ = tx.execute(
+            "INSERT OR REPLACE INTO analysis_tag_lexicon(
+                tag_key, label_zh, category, model_name, vector_blob, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![key, label_zh, category, siglip2::SIGLIP2_MODEL_NAME, blob, now],
+        );
+    }
+    let _ = tx.commit();
 }
 
 #[cfg(target_os = "macos")]
@@ -276,7 +273,7 @@ pub fn rebuild_asset_tags_fts(conn: &Connection, asset_id: &str) -> Result<()> {
         return Ok(());
     };
     if is_deleted != 0 || vault_state != "none" {
-        let _ = conn.execute("DELETE FROM fts_asset_search WHERE asset_id = ?1", [asset_id]);
+        let _ = crate::db::fts_delete_asset(conn, asset_id);
         return Ok(());
     }
 
@@ -339,12 +336,13 @@ pub fn rebuild_asset_tags_fts(conn: &Connection, asset_id: &str) -> Result<()> {
         }
     }
     let indexed = tokenize(&parts.join(" "));
-    if conn.execute("UPDATE fts_asset_search SET tags_text = ?1 WHERE asset_id = ?2", params![indexed, asset_id])? == 0 {
+    if crate::db::fts_update_column(conn, asset_id, "tags_text", &indexed)? == 0 {
         conn.execute(
             "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
              VALUES(?1, ?2, ?3, '', '', ?4)",
             params![asset_id, tokenize(&fname), tokenize(&loc), indexed],
         )?;
+        crate::db::fts_upsert_rowid(conn, asset_id, conn.last_insert_rowid())?;
     }
     Ok(())
 }

@@ -100,9 +100,18 @@ public extension AppStore {
     /// particular, never let an old original path take precedence over RPC.
     func clearPreviousLibraryForRPC() {
         cancelBackgroundWorkers()
+        scanTask?.cancel()
+        scanTask = nil
+        deepSearchTask?.cancel()
+        deepSearchTask = nil
         searchDebounceTask?.cancel()
+        searchDebounceTask = nil
         refreshAssetsTask?.cancel()
+        refreshAssetsTask = nil
         detailRefreshTask?.cancel()
+        detailRefreshTask = nil
+        daemonStartTask?.cancel()
+        daemonStartTask = nil
         ThumbnailCache.shared.cancelAllPrefetches()
         selection = .allPhotos
         previousNonTaskDestination = .allPhotos

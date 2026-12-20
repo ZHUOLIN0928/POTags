@@ -177,7 +177,7 @@ public extension AppStore {
     /// 记录 `assets.detail` 返回的真实 `files[].abs_path` 到双轨精准路径索引表
     func recordDaemonDetailPaths(_ detail: AssetsDetailResult) {
         let daemonAssetId = detail.asset.assetId
-        daemonBridge.daemonDetailCache[daemonAssetId] = detail
+        daemonBridge.cacheDaemonDetail(detail, for: daemonAssetId)
         for file in detail.files {
             guard let rawAbs = file.absPath, !rawAbs.isEmpty else { continue }
             let stdAbs = POTagsDaemonPaths.standardizeFile(rawAbs)
@@ -212,11 +212,8 @@ public extension AppStore {
         daemonBridge.daemonAssetIdsByFilename = byFilename
         daemonBridge.lastIndexedAssetMapRefreshAt = Date()
 
-        // 统计本地资产同名次数，仅对“后端同名或本地同名”的碰撞项拉取 `assets.detail` 建立精确 `abs_path` 索引
-        var localFilenameCounts: [String: Int] = [:]
-        for asset in cachedAllAssets {
-            localFilenameCounts[asset.primaryFilename.lowercased(), default: 0] += 1
-        }
+        // 统计本地资产同名次数（复用缓存避免每次 resolveDaemonAssetId 执行 O(N) 扫描）
+        let localFilenameCounts = daemonBridge.cachedLocalFilenameCounts(for: cachedAllAssets)
 
         var collisionDaemonIds: [String] = []
         for (fname, ids) in byFilename {
@@ -260,9 +257,7 @@ public extension AppStore {
             return nil
         }
 
-        let localSameNameCount = cachedAllAssets.reduce(0) { acc, item in
-            acc + (item.primaryFilename.lowercased() == filenameKey ? 1 : 0)
-        }
+        let localSameNameCount = daemonBridge.cachedLocalFilenameCounts(for: cachedAllAssets)[filenameKey] ?? 0
 
         // 若存在任何同名冲突，必须逐一核对标准化 `abs_path` 后才返回，绝不猜测串图
         if candidates.count > 1 || localSameNameCount > 1 {

@@ -49,7 +49,10 @@ public extension AppStore {
 
     private func enterLibraryRecoveryMode(dbDir: String, issue: String) {
         cancelBackgroundWorkers()
-        daemonProcess.terminateManagedDaemon()
+        let process = daemonProcess
+        Task { @MainActor in
+            await process.terminateManagedDaemonAsync()
+        }
         daemonBridge.resetForNewLibrary()
         rpcConnected = false
         activeLibraryDbDir = dbDir

@@ -183,35 +183,42 @@ impl Engine {
                 &tx, library_id, phase, &cursor, proc_now, tot_now,
             )?;
         }
-        if count > 0 {
-            let active_total: i64 = tx.query_row(
-                "SELECT COUNT(DISTINCT a.asset_id)
-                 FROM logical_assets a
-                 JOIN file_instances f ON f.asset_id = a.asset_id
-                 JOIN watch_roots r ON r.root_id = f.watch_root_id
-                 WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
-                   AND a.vault_state = 'none' AND a.is_deleted = 0",
-                [library_id],
-                |r| r.get(0),
-            )?;
-            for (kind, title) in [
-                ("blake3_hash", "BLAKE3 指纹校验"),
-                ("thumbnail_gen", "离线缩略图生成"),
-                ("ai_provenance", "AI 来源与 C2PA 识别"),
-                ("ocr_extract", "OCR 文字提取"),
-            ] {
-                Self::enqueue_or_merge_job(&tx, library_id, kind, title, active_total, &now)?;
-            }
-            #[cfg(target_os = "macos")]
-            if crate::siglip2::vision_available() {
-                Self::enqueue_or_merge_job(
-                    &tx,
-                    library_id,
-                    "semantic_embed",
-                    "SigLIP2 开放语义向量",
-                    active_total,
-                    &now,
-                )?;
+        if count > 0 || (finished && !stream.incomplete) {
+            let active_total: Option<i64> = if finished && !stream.incomplete {
+                Some(tx.query_row(
+                    "SELECT COUNT(DISTINCT a.asset_id)
+                     FROM logical_assets a
+                     JOIN file_instances f ON f.asset_id = a.asset_id
+                     JOIN watch_roots r ON r.root_id = f.watch_root_id
+                     WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
+                       AND a.vault_state = 'none' AND a.is_deleted = 0",
+                    [library_id],
+                    |r| r.get(0),
+                )?)
+            } else {
+                None
+            };
+            if count > 0 || active_total.is_some_and(|n| n > 0) {
+                for (kind, title) in [
+                    ("blake3_hash", "BLAKE3 指纹校验"),
+                    ("thumbnail_gen", "离线缩略图生成"),
+                    ("ai_provenance", "AI 来源与 C2PA 识别"),
+                    ("ocr_extract", "OCR 文字提取"),
+                ] {
+                    Self::enqueue_or_merge_job(&tx, library_id, kind, title, active_total, count, &now)?;
+                }
+                #[cfg(target_os = "macos")]
+                if crate::siglip2::vision_available() {
+                    Self::enqueue_or_merge_job(
+                        &tx,
+                        library_id,
+                        "semantic_embed",
+                        "SigLIP2 开放语义向量",
+                        active_total,
+                        count,
+                        &now,
+                    )?;
+                }
             }
         }
         tx.commit()?;
@@ -223,7 +230,8 @@ impl Engine {
         library_id: &str,
         kind: &str,
         title: &str,
-        active_total: i64,
+        active_total: Option<i64>,
+        delta: i64,
         now: &str,
     ) -> Result<()> {
         let keep_id: Option<String> = tx
@@ -241,16 +249,28 @@ impl Engine {
                  WHERE library_id = ?1 AND job_type = ?2 AND job_id != ?3",
                 params![library_id, kind, job_id],
             )?;
-            tx.execute(
-                "UPDATE background_jobs
-                 SET total_items = ?1,
-                     processed_items = MIN(processed_items, ?1),
-                     status = CASE WHEN status IN ('completed', 'failed') THEN 'queued' ELSE status END,
-                     updated_at = ?2
-                 WHERE job_id = ?3",
-                params![active_total.max(0), now, job_id],
-            )?;
+            if let Some(total) = active_total {
+                tx.execute(
+                    "UPDATE background_jobs
+                     SET total_items = ?1,
+                         processed_items = MIN(processed_items, ?1),
+                         status = CASE WHEN status IN ('completed', 'failed') THEN 'queued' ELSE status END,
+                         updated_at = ?2
+                     WHERE job_id = ?3",
+                    params![total.max(0), now, job_id],
+                )?;
+            } else if delta > 0 {
+                tx.execute(
+                    "UPDATE background_jobs
+                     SET total_items = total_items + ?1,
+                         status = CASE WHEN status IN ('completed', 'failed') THEN 'queued' ELSE status END,
+                         updated_at = ?2
+                     WHERE job_id = ?3",
+                    params![delta.max(0), now, job_id],
+                )?;
+            }
         } else {
+            let initial_total = active_total.unwrap_or(delta).max(0);
             let id = format!("job-{}", uuid());
             tx.execute(
                 "INSERT INTO background_jobs(
@@ -258,7 +278,7 @@ impl Engine {
                     total_items, processed_items, failed_items, current_item_label,
                     created_at, updated_at
                  ) VALUES(?1, ?2, ?3, ?4, 'queued', 'idle_only', ?5, 0, 0, ?4, ?6, ?6)",
-                params![id, library_id, kind, title, active_total.max(0), now],
+                params![id, library_id, kind, title, initial_total, now],
             )?;
         }
         Ok(())
@@ -407,6 +427,12 @@ pub(crate) fn insert_rows(
             })
             .collect();
         stmt.execute(params_from_iter(vals))?;
+        if table == "fts_asset_search" {
+            let aid = str_val(&row, "asset_id");
+            if !aid.is_empty() {
+                crate::db::fts_upsert_rowid(conn, aid, conn.last_insert_rowid())?;
+            }
+        }
     }
     Ok(())
 }
@@ -445,6 +471,7 @@ pub(crate) fn insert_fts_fresh(
         tokenize(&join_kind(&["ai_provenance", "c2pa_manifest"])),
         tokenize(tags),
     ])?;
+    crate::db::fts_upsert_rowid(conn, asset_id, conn.last_insert_rowid())?;
     Ok(())
 }
 

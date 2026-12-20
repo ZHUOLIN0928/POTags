@@ -114,11 +114,10 @@ public enum OfflineAssetPartitioner {
         return String(volume)
     }
 
-    public static func resolveVolumeName(
-        for asset: AssetSummary,
+    public static func buildRootsById(
         watchRoots: [WatchRootInfo],
         daemonRoots: [WatchRootInfo] = []
-    ) -> String {
+    ) -> [String: WatchRootInfo] {
         var rootsById: [String: WatchRootInfo] = [:]
         rootsById.reserveCapacity(watchRoots.count + daemonRoots.count)
         for root in daemonRoots {
@@ -127,30 +126,59 @@ public enum OfflineAssetPartitioner {
         for root in watchRoots {
             rootsById[root.rootId] = root
         }
+        return rootsById
+    }
 
-        let orderedFiles = (asset.files ?? []).sorted { lhs, rhs in
-            (lhs.role == .primary ? 0 : 1) < (rhs.role == .primary ? 0 : 1)
+    public static func resolveVolumeName(
+        for asset: AssetSummary,
+        watchRoots: [WatchRootInfo],
+        daemonRoots: [WatchRootInfo] = []
+    ) -> String {
+        let rootsById = buildRootsById(watchRoots: watchRoots, daemonRoots: daemonRoots)
+        return resolveVolumeName(for: asset, rootsById: rootsById)
+    }
+
+    public static func resolveVolumeName(
+        for asset: AssetSummary,
+        rootsById: [String: WatchRootInfo]
+    ) -> String {
+        guard let files = asset.files, !files.isEmpty else {
+            return fallbackVolumeName
         }
-
-        for file in orderedFiles {
-            if let name = extractVolumeName(fromPath: file.absPath) {
+        // Two-pass lookup avoids allocating/sorting a copy of `files` per asset.
+        for file in files where file.role == .primary {
+            if let name = volumeName(for: file, rootsById: rootsById) {
                 return name
             }
-            if let name = extractVolumeName(fromPath: file.rootAbsPath) {
+        }
+        for file in files where file.role != .primary {
+            if let name = volumeName(for: file, rootsById: rootsById) {
                 return name
             }
-            if let rootId = file.rootId, let root = rootsById[rootId] {
-                if let name = extractVolumeName(fromPath: root.absPath) {
-                    return name
-                }
-                let trimmed = root.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    return trimmed
-                }
-            }
         }
-
         return fallbackVolumeName
+    }
+
+    private static func volumeName(
+        for file: FileInstance,
+        rootsById: [String: WatchRootInfo]
+    ) -> String? {
+        if let name = extractVolumeName(fromPath: file.absPath) {
+            return name
+        }
+        if let name = extractVolumeName(fromPath: file.rootAbsPath) {
+            return name
+        }
+        if let rootId = file.rootId, let root = rootsById[rootId] {
+            if let name = extractVolumeName(fromPath: root.absPath) {
+                return name
+            }
+            let trimmed = root.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
     }
 
     public static func makeRowItem(
@@ -159,14 +187,19 @@ public enum OfflineAssetPartitioner {
         daemonRoots: [WatchRootInfo],
         previewDirectory: String?
     ) -> OfflineAssetRowItem {
+        let rootsById = buildRootsById(watchRoots: watchRoots, daemonRoots: daemonRoots)
+        return makeRowItem(from: asset, rootsById: rootsById, previewDirectory: previewDirectory)
+    }
+
+    public static func makeRowItem(
+        from asset: AssetSummary,
+        rootsById: [String: WatchRootInfo],
+        previewDirectory: String?
+    ) -> OfflineAssetRowItem {
         let thumbPath = previewDirectory.flatMap {
             DaemonLibraryBinding.thumbnailPath(relativePath: asset.thumbRelPath, directory: $0)
         }
-        let volumeName = resolveVolumeName(
-            for: asset,
-            watchRoots: watchRoots,
-            daemonRoots: daemonRoots
-        )
+        let volumeName = resolveVolumeName(for: asset, rootsById: rootsById)
         return OfflineAssetRowItem(
             assetId: asset.assetId,
             primaryFilename: asset.primaryFilename,
@@ -176,6 +209,17 @@ public enum OfflineAssetPartitioner {
             volumeName: volumeName,
             thumbnailPath: thumbPath
         )
+    }
+
+    public static func makeRowItems(
+        from assets: [AssetSummary],
+        watchRoots: [WatchRootInfo],
+        daemonRoots: [WatchRootInfo] = [],
+        previewDirectory: String?
+    ) -> [OfflineAssetRowItem] {
+        guard !assets.isEmpty else { return [] }
+        let rootsById = buildRootsById(watchRoots: watchRoots, daemonRoots: daemonRoots)
+        return assets.map { makeRowItem(from: $0, rootsById: rootsById, previewDirectory: previewDirectory) }
     }
 
     public static func reconcileSmartAlbumsForOnlineOnly(

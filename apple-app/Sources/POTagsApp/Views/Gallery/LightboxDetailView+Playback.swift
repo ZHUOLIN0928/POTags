@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import ImageIO
 import VisionKit
 import POTagsCore
 
@@ -50,7 +51,7 @@ extension LightboxDetailView {
         if let fastPath {
             let primarySize = asset.mediaKind == .video ? 512 : detailPixels
             let cachedHi = ThumbnailCache.shared.cachedMemoryImage(for: fastPath, maxPixelSize: primarySize)
-            let cachedLo = cachedHi == nil ? ThumbnailCache.shared.cachedMemoryImage(for: fastPath, maxPixelSize: 360) : nil
+            let cachedLo = cachedHi == nil ? (ThumbnailCache.shared.cachedMemoryImage(for: fastPath, maxPixelSize: 512) ?? ThumbnailCache.shared.cachedMemoryImage(for: fastPath, maxPixelSize: 360)) : nil
             highResImage = cachedHi
             previewImage = cachedLo
             loadedAssetId = targetId
@@ -148,6 +149,8 @@ extension LightboxDetailView {
 
     func syncGlobalLUTRestoreMode(_ enabled: Bool) {
         hasManualLUTOverride = false
+        lutTask?.cancel()
+        lutTask = nil
         let targetId = asset.assetId
         guard let profile = detectedColorProfile else { return }
 
@@ -177,20 +180,24 @@ extension LightboxDetailView {
             if asset.mediaKind != .video, lutRestoredImage != nil {
                 return
             }
-            Task {
-                guard let path = await store.resolveLocalFilePath(for: targetId) else { return }
+            lutTask = Task {
+                guard let path = await store.resolveLocalFilePath(for: targetId),
+                      !Task.isCancelled, asset.assetId == targetId else { return }
                 await renderActiveLUT(lut: lut, assetId: targetId, filePath: path)
             }
         } else {
             // 此前模式关闭时未触发未知设备 GitHub 自动拉取或匹配：开启后立即重新解析
-            Task {
-                guard let path = await store.resolveLocalFilePath(for: targetId) else { return }
+            lutTask = Task {
+                guard let path = await store.resolveLocalFilePath(for: targetId),
+                      !Task.isCancelled, asset.assetId == targetId else { return }
                 await applyAutoLUTIfNeeded(assetId: targetId, filePath: path)
             }
         }
     }
 
     func selectManualLUT(_ lut: DiscoveredLUTItem?) {
+        lutTask?.cancel()
+        lutTask = nil
         let targetId = asset.assetId
         hasManualLUTOverride = true
         lutRestoredImage = nil
@@ -206,8 +213,9 @@ extension LightboxDetailView {
         if let deviceKey = detectedColorProfile?.detectedDeviceKey {
             store.setPreferredLUT(lut, forDeviceKey: deviceKey)
         }
-        Task {
-            guard let path = await store.resolveLocalFilePath(for: targetId) else { return }
+        lutTask = Task {
+            guard let path = await store.resolveLocalFilePath(for: targetId),
+                  !Task.isCancelled, asset.assetId == targetId else { return }
             await renderActiveLUT(lut: lut, assetId: targetId, filePath: path)
         }
     }
@@ -251,11 +259,22 @@ extension LightboxDetailView {
             return
         }
         let config = ImageAnalyzer.Configuration([.text])
-        guard let analysis = try? await SharedLiveTextAnalyzer.shared.analyze(
-            imageAt: URL(fileURLWithPath: path),
-            orientation: .up,
-            configuration: config
-        ) else { return }
+        let analysis: ImageAnalysis?
+        if let orientedImg = highResImage {
+            analysis = try? await SharedLiveTextAnalyzer.shared.analyze(
+                orientedImg,
+                orientation: .up,
+                configuration: config
+            )
+        } else {
+            let url = URL(fileURLWithPath: path)
+            analysis = try? await SharedLiveTextAnalyzer.shared.analyze(
+                imageAt: url,
+                orientation: Self.exifOrientation(for: url),
+                configuration: config
+            )
+        }
+        guard let analysis else { return }
         guard !Task.isCancelled else { return }
         if !analysis.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             storeLiveTextCache(analysis, for: targetId)
@@ -263,6 +282,16 @@ extension LightboxDetailView {
                 liveTextAnalysis = analysis
             }
         }
+    }
+
+    private static func exifOrientation(for url: URL) -> CGImagePropertyOrientation {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let raw = props[kCGImagePropertyOrientation] as? UInt32,
+              let orientation = CGImagePropertyOrientation(rawValue: raw) else {
+            return .up
+        }
+        return orientation
     }
 
     private func storeLiveTextCache(_ analysis: ImageAnalysis, for assetId: String) {
@@ -349,6 +378,8 @@ extension LightboxDetailView {
     }
 
     func stopAllPlayers() {
+        lutTask?.cancel()
+        lutTask = nil
         removeEndObserver()
         livePlayer?.pause()
         livePlayer?.replaceCurrentItem(with: nil)

@@ -23,7 +23,7 @@ public extension AppStore {
                 (self?.jobsState.status.jobs ?? []).filter(\.isFinishedSuccessfully).map(\.jobId)
             )
             while !Task.isCancelled {
-                let pollIntervalSeconds = (mode == .unixSocketRPC && self?.selection != .backgroundTasks) ? 2 : 1
+                let pollIntervalSeconds = (self?.selection != .backgroundTasks) ? 2 : 1
                 try? await Task.sleep(for: .seconds(pollIntervalSeconds))
                 guard let self, !Task.isCancelled else { break }
                 let active = self.jobsState.hasRunningOrQueuedJobs || self.daemonBridge.hasRunningOrQueuedDaemonJobs
@@ -222,7 +222,18 @@ public extension AppStore {
         }
 
         let mergedBudget: ResourceBudget? = {
-            let localSnap = SystemResourceMetrics.sample()
+            let now = Date()
+            let localSnap: SystemResourceMetrics.Snapshot
+            if let cached = daemonBridge.lastResourceMetricsSnapshot,
+               selection != .backgroundTasks,
+               now.timeIntervalSince(daemonBridge.lastResourceMetricsAt) < 4.5 {
+                localSnap = cached
+            } else {
+                let sampled = SystemResourceMetrics.sample()
+                daemonBridge.lastResourceMetricsSnapshot = sampled
+                daemonBridge.lastResourceMetricsAt = now
+                localSnap = sampled
+            }
             if var db = daemonStatus.resourceBudget {
                 db.memoryFootprintMb = localSnap.processFootprintMB + max(0, db.memoryFootprintMb)
                 db.externalCacheUsedMb = max(db.externalCacheUsedMb, base.resourceBudget?.externalCacheUsedMb ?? 0)
@@ -391,7 +402,7 @@ public extension AppStore {
             guard !Task.isCancelled, scope == jobScope else { return }
             daemonBridge.announcedCompletedDaemonJobKeys.remove("semantic_embed:\(libId)")
             daemonBridge.announcedCompletedDaemonJobKeys.remove("video_timeline:\(libId)")
-            daemonBridge.daemonDetailCache.removeAll()
+            daemonBridge.clearDaemonDetailCache()
             await refreshJobs()
             guard !Task.isCancelled, scope == jobScope else { return }
             ensureJobTickerRunning()
