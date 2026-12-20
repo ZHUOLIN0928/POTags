@@ -274,7 +274,7 @@ fn has_valid_prc_id_number(text: &str) -> bool {
         if i > 0 && bytes[i - 1].is_ascii_digit() {
             continue;
         }
-        if i + 18 < bytes.len() && bytes[i + 18].is_ascii_digit() {
+        if i + 18 < bytes.len() && bytes[i + 18].is_ascii_alphanumeric() {
             continue;
         }
         let win = &bytes[i..i + 18];
@@ -287,7 +287,15 @@ fn has_valid_prc_id_number(text: &str) -> bool {
             + (win[9] - b'0') as u32;
         let month = (win[10] - b'0') as u32 * 10 + (win[11] - b'0') as u32;
         let day = (win[12] - b'0') as u32 * 10 + (win[13] - b'0') as u32;
-        if !(1900..=2030).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let max_day = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if is_leap => 29,
+            2 => 28,
+            _ => continue,
+        };
+        if !(1900..=2099).contains(&year) || !(1..=max_day).contains(&day) {
             continue;
         }
         let sum: u32 = win[..17]

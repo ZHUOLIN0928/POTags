@@ -198,8 +198,9 @@ public extension AppStore {
         }
         await localBackend.mergePeople(sourcePersonId: sourceId, targetPersonId: targetId)
         await refreshAlbumsAndRoots()
-        if case .person(let activeId) = selection, activeId == sourceId {
-            selectDestination(.person(targetId))
+        if case .person(let activeId) = selection {
+            if activeId == sourceId { selectDestination(.person(targetId)) }
+            else if activeId == targetId { await refreshAssets() }
         }
         if showInspector { triggerSelectedAssetDetailRefresh() }
         showToast("已合并至「\(targetName)」并更新人物模型")
@@ -475,37 +476,38 @@ public extension AppStore {
     }
 
     func toggleFavorite(assetId: String) async {
+        guard inFlightFavoriteAssetIds.insert(assetId).inserted else { return }
+        defer { inFlightFavoriteAssetIds.remove(assetId) }
         let source = currentSource
         guard let index = assetIndexById[assetId], index < assets.count else { return }
-        let nowFav = !assets[index].isFavorite
-        if dataSourceMode == .unixSocketRPC {
-            guard await commitRPCEdit(assetId: assetId, isFavorite: nowFav) else { return }
-        }
-        if let idx = assetIndexById[assetId], idx < assets.count {
-            guard assets[idx].isFavorite != nowFav else { return }
-            assets[idx].isFavorite = nowFav
-            if idx < gridItems.count { gridItems[idx].isFavorite = nowFav }
-            if let cIdx = cachedAllAssetIndexById[assetId], cIdx < cachedAllAssets.count {
-                cachedAllAssets[cIdx].isFavorite = nowFav
-            }
+        let previousFav = assets[index].isFavorite
+        let nowFav = !previousFav
+        func apply(_ value: Bool) {
+            guard let idx = assetIndexById[assetId], idx < assets.count, assets[idx].isFavorite != value else { return }
+            assets[idx].isFavorite = value
+            if idx < gridItems.count { gridItems[idx].isFavorite = value }
+            if let cIdx = cachedAllAssetIndexById[assetId], cIdx < cachedAllAssets.count { cachedAllAssets[cIdx].isFavorite = value }
             if let favIdx = smartAlbums.firstIndex(where: { $0.albumId == "smart-favorites" }) {
-                smartAlbums[favIdx].assetCount = max(0, smartAlbums[favIdx].assetCount + (nowFav ? 1 : -1))
+                smartAlbums[favIdx].assetCount = max(0, smartAlbums[favIdx].assetCount + (value ? 1 : -1))
             }
             if let detail = selectionState.validDetail(for: assetId) {
-                var updated = detail.asset
-                updated.isFavorite = nowFav
+                var updated = detail.asset; updated.isFavorite = value
                 selectionState.selectedAssetDetail = AssetsDetailResult(asset: updated, files: detail.files, signals: detail.signals)
             }
         }
-        if dataSourceMode != .unixSocketRPC {
+        apply(nowFav)
+        if dataSourceMode == .unixSocketRPC {
+            if !(await commitRPCEdit(assetId: assetId, isFavorite: nowFav)) {
+                if currentSource == source { apply(previousFav) }
+                return
+            }
+        } else {
             _ = await localBackend.toggleFavorite(assetId: assetId)
             guard currentSource == source else { return }
             await mirrorLocalEdit(assetId: assetId, isFavorite: nowFav)
         }
         guard currentSource == source else { return }
-        if !nowFav && selection == .album("smart-favorites") {
-            await refreshAssets()
-        }
+        if !nowFav && selection == .album("smart-favorites") { await refreshAssets() }
     }
 
     func setRating(assetId: String, rating: Int) async {

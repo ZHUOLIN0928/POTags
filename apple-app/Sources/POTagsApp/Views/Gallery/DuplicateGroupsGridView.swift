@@ -92,9 +92,8 @@ struct DuplicateGroupsGridView: View {
                             isViewingPerson: false,
                             isViewingPrivacyReview: false,
                             isCompactCell: store.gridItemSize < 110,
-                            isSensitiveProtected: store.preferences.enableSensitiveContentBlur
-                                && member.gridItem.isSensitiveBlurred
-                                && !store.vaultState.isSensitiveRevealed(member.id),
+                            isSensitiveFlagged: store.preferences.enableSensitiveContentBlur && member.gridItem.isSensitiveBlurred,
+                            vaultState: store.vaultState,
                             searchMatch: nil,
                             dragFileURLsProvider: { dragURLsProvider(member.gridItem) },
                             onDragInteractionActive: onDragInteractionActive,

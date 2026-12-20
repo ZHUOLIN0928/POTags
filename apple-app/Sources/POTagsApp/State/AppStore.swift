@@ -91,11 +91,18 @@ public final class AppStore {
     public var mediaCountSubtitle: String = "暂无项目"
     @ObservationIgnored private var assetRequest: UInt64 = 0
     var currentAssetRequest: UInt64 { assetRequest }
+    func invalidatePendingAssetRequests() { assetRequest &+= 1 }
     public var isLoadingAssets: Bool = false
 
     public var smartAlbums: [AlbumSummary] = []
     public var userAlbums: [AlbumSummary] = []
-    public var people: [PersonCluster] = []
+    public var people: [PersonCluster] = [] {
+        didSet { peopleVersion &+= 1 }
+    }
+    @ObservationIgnored private var peopleVersion: Int = 0
+    @ObservationIgnored private var peopleByAssetIdVersion: Int = -1
+    @ObservationIgnored private var peopleByAssetIdCache: [String: [PersonCluster]] = [:]
+    @ObservationIgnored private var peopleByNameCache: [String: PersonCluster] = [:]
     public let placesState = PlacesIndexState()
     public var hiddenPeopleCount: Int = 0
     public var watchRoots: [WatchRootInfo] = []
@@ -112,6 +119,8 @@ public final class AppStore {
             if oldValue != lightboxAssetId { daemonBridge.videoSeekCommand.cancel() }
         }
     }
+    @ObservationIgnored public var pendingLightboxAssetId: String? = nil
+    @ObservationIgnored var inFlightFavoriteAssetIds: Set<String> = []
     public var lightboxDirection: Int = 1
     public var lightboxNavNonce: Int = 0
     public var isImmersivePreview: Bool = false
@@ -181,10 +190,46 @@ public final class AppStore {
     }
 
     public var canSearchCurrentView: Bool {
-        launchPhase == .workspace && lightboxAsset == nil && selection != .backgroundTasks && selection != .vault
+        launchPhase == .workspace && lightboxAssetId == nil && selection != .backgroundTasks && selection != .vault
     }
 
-    public var isLightboxOpen: Bool { lightboxAsset != nil }
+    public var isLightboxOpen: Bool { lightboxAssetId != nil }
+
+    public func peopleForAsset(_ assetId: String) -> [PersonCluster] {
+        _ = people
+        rebuildPeopleIndexesIfNeeded()
+        return peopleByAssetIdCache[assetId] ?? []
+    }
+
+    public func personByName(_ name: String) -> PersonCluster? {
+        _ = people
+        rebuildPeopleIndexesIfNeeded()
+        return peopleByNameCache[name]
+    }
+
+    private func rebuildPeopleIndexesIfNeeded() {
+        guard peopleByAssetIdVersion != peopleVersion else { return }
+        peopleByAssetIdVersion = peopleVersion
+        var byAsset: [String: [PersonCluster]] = [:]
+        var byName: [String: PersonCluster] = [:]
+        byName.reserveCapacity(people.count)
+        for cluster in people {
+            if byName[cluster.name] == nil { byName[cluster.name] = cluster }
+            var ids = Set(cluster.assetIds)
+            ids.formUnion(cluster.faceRectsByAssetId.keys)
+            for assetId in ids { byAsset[assetId, default: []].append(cluster) }
+        }
+        for (assetId, list) in byAsset where list.count > 1 {
+            byAsset[assetId] = list.sorted { lhs, rhs in
+                let lx = lhs.faceRectsByAssetId[assetId]?.x ?? 1.0
+                let rx = rhs.faceRectsByAssetId[assetId]?.x ?? 1.0
+                if abs(lx - rx) > 0.01 { return lx < rx }
+                return lhs.photoCount > rhs.photoCount
+            }
+        }
+        peopleByAssetIdCache = byAsset
+        peopleByNameCache = byName
+    }
     public var isViewingUserAlbum: Bool {
         guard case .album(let id) = selection else { return false }
         return userAlbums.contains(where: { $0.albumId == id })

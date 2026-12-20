@@ -162,10 +162,12 @@ struct SettingsIntelligencePane: View {
     @ViewState private var isProbingService: Bool = false
     @ViewState private var serviceFeedback: String?
     @ViewState private var serviceFeedbackIsError: Bool = false
+    @ViewState private var thresholdDebounceTask: Task<Void, Never>?
 
     var body: some View {
         @Bindable var prefs = store.preferences
         let semanticReady = inventory.semanticSearchReady(rpcConnected: store.rpcConnected)
+        let libraryIsEmpty = store.totalLibraryAssetCount == 0 && store.cachedAllAssets.isEmpty
         VStack(alignment: .leading, spacing: 18) {
             if let serviceFeedback {
                 InlineFeedbackBanner(message: serviceFeedback, isError: serviceFeedbackIsError) {
@@ -185,7 +187,7 @@ struct SettingsIntelligencePane: View {
                     Spacer()
                     Button("重新识别") { store.rerunAllAutoOCR() }
                         .buttonStyle(QuietSecondaryButtonStyle())
-                        .disabled(!prefs.enableAutoOCR || store.assets.isEmpty)
+                        .disabled(!prefs.enableAutoOCR || libraryIsEmpty)
                     Toggle("", isOn: $prefs.enableAutoOCR)
                         .labelsHidden()
                         .toggleStyle(.switch)
@@ -199,7 +201,7 @@ struct SettingsIntelligencePane: View {
                     Spacer()
                     Button("重新扫描") { store.rerunFaceRecognition() }
                         .buttonStyle(QuietSecondaryButtonStyle())
-                        .disabled(!prefs.enableFaceRecognition || store.isFaceDetectionRunning || store.assets.isEmpty)
+                        .disabled(!prefs.enableFaceRecognition || store.isFaceDetectionRunning || libraryIsEmpty)
                     Toggle("", isOn: $prefs.enableFaceRecognition)
                         .labelsHidden()
                         .toggleStyle(.switch)
@@ -229,7 +231,7 @@ struct SettingsIntelligencePane: View {
                     Spacer()
                     Button("重新检测") { store.rerunQualityAndDedup() }
                         .buttonStyle(QuietSecondaryButtonStyle())
-                        .disabled(!prefs.enableQualityAndDedup || store.assets.isEmpty)
+                        .disabled(!prefs.enableQualityAndDedup || libraryIsEmpty)
                     Toggle("", isOn: $prefs.enableQualityAndDedup)
                         .labelsHidden()
                         .toggleStyle(.switch)
@@ -285,7 +287,20 @@ struct SettingsIntelligencePane: View {
             store.syncFaceRecognitionPreference()
         }
         .onChange(of: store.preferences.faceClusterThreshold) { _, _ in
-            Task { await store.reclusterFacesWithCurrentThreshold() }
+            thresholdDebounceTask?.cancel()
+            thresholdDebounceTask = Task {
+                do {
+                    try await Task.sleep(for: .milliseconds(250))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                await store.reclusterFacesWithCurrentThreshold()
+            }
+        }
+        .onDisappear {
+            thresholdDebounceTask?.cancel()
+            thresholdDebounceTask = nil
         }
         .onChange(of: store.preferences.enableQualityAndDedup) { _, _ in
             store.syncQualityAndDedupPreference()

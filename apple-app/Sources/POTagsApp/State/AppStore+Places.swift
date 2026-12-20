@@ -163,12 +163,12 @@ public extension AppStore {
         let backgroundTask = Task.detached(priority: .utility) { [weak self] in
             var collected = baseItems
             if initialTotal > collected.count {
-                collected.reserveCapacity(min(initialTotal, baseItems.count + 20_000))
+                collected.reserveCapacity(min(initialTotal, 20_000))
             }
             var cursor: String? = initialCursor
             var pages = 0
             var latestTotal = initialTotal
-            let maxBackgroundPages = 20
+            let maxBackgroundPages = 200
 
             while let nextCursor = cursor, !nextCursor.isEmpty, pages < maxBackgroundPages {
                 do {

@@ -136,7 +136,6 @@ pub fn assign_face_identities_with_cache(
         let ord_i64 = ordinal as i64;
         let quality = face.quality_score.clamp(0.0, 1.0);
         let emb_blob = encode_vec_blob(&face.embedding);
-        let emb_json = serde_json::to_string(&face.embedding)?;
 
         // 构造当前脸的互斥/拒斥集合：仅存在排除项时才做子集过滤，单人新照片零克隆直接复用全库模型切片
         let mut excluded: HashSet<&str> = HashSet::new();
@@ -160,6 +159,7 @@ pub fn assign_face_identities_with_cache(
         let identity_id = if let Some((ref win_id, _)) = matched {
             win_id.clone()
         } else {
+            let emb_json = serde_json::to_string(&face.embedding)?;
             let identity_id = format!("person-auto-{}", uuid());
             tx.execute(
                 "INSERT INTO analysis_face_identities(
@@ -187,13 +187,12 @@ pub fn assign_face_identities_with_cache(
             "INSERT OR REPLACE INTO analysis_face_observations(
                 asset_id, face_ordinal, library_id, identity_id, embedding_json, embedding_blob,
                 bbox_json, confidence, quality_score, is_user_confirmed, created_at
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)",
+             ) VALUES(?1, ?2, ?3, ?4, '', ?5, ?6, ?7, ?8, 0, ?9)",
             params![
                 asset_id,
                 ord_i64,
                 library_id,
                 identity_id,
-                emb_json,
                 emb_blob,
                 bbox.to_string(),
                 face.confidence,

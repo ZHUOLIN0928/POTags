@@ -202,7 +202,7 @@ struct PhotoGridHeaderBar: View {
                             .frame(width: 20, height: 20)
                     }
                     .buttonStyle(ToolbarIconButtonStyle())
-                    .disabled(store.assets.isEmpty)
+                    .disabled(store.totalAssetCount == 0)
                     .help("导出 (⌘E)")
 
                     Button {
@@ -238,7 +238,7 @@ struct PhotoGridHeaderBar: View {
                             .frame(width: 20, height: 20)
                     }
                     .buttonStyle(ToolbarIconButtonStyle(isActive: store.showInspector))
-                    .disabled(store.assets.isEmpty)
+                    .disabled(store.totalAssetCount == 0)
                     .help("信息检视器 (⌘I)")
                 }
                 .padding(.horizontal, 4)
@@ -314,7 +314,7 @@ private struct MultiSelectModeButton: View {
                 .padding(.horizontal, 14)
         }
         .buttonStyle(FloatingGlassControlButtonStyle(size: 40))
-        .disabled(store.assets.isEmpty && !active)
+        .disabled(store.totalAssetCount == 0 && !active)
         .help(active ? "退出多选 (Esc)" : "多选照片")
     }
 }
@@ -327,7 +327,7 @@ private struct SelectAllToolbarButton: View {
 
     var body: some View {
         if selectionState.isMultiSelectMode {
-            let allSelected = !store.assets.isEmpty && selectionState.selectionCount >= store.assets.count
+            let allSelected = store.totalAssetCount > 0 && selectionState.selectionCount >= store.totalAssetCount
             Button {
                 withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
                     if allSelected {
@@ -342,7 +342,7 @@ private struct SelectAllToolbarButton: View {
                     .padding(.horizontal, 14)
             }
             .buttonStyle(FloatingGlassControlButtonStyle(size: 40))
-            .disabled(store.assets.isEmpty)
+            .disabled(store.totalAssetCount == 0)
             .help(allSelected ? "取消全部选择" : "全选当前照片 (⌘A)")
             .transition(reduceMotion ? .opacity : .scale(scale: 0.92).combined(with: .opacity))
         }

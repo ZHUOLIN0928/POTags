@@ -143,6 +143,7 @@ struct SettingsLibraryPane: View {
                         initialPath: store.preferences.externalModelDir
                     ) {
                         store.preferences.externalModelDir = picked
+                        Task { await store.syncPerformanceConfigToDaemon() }
                     }
                 } label: {
                     HStack(spacing: 10) {
@@ -184,7 +185,6 @@ struct SettingsLibraryPane: View {
                         showClearCacheConfirm = true
                     }
                     .buttonStyle(QuietSecondaryButtonStyle())
-                    .disabled(cacheUsageMB == 0)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -263,12 +263,14 @@ struct SettingsLibraryPane: View {
 
     private func performRemoveRoot(_ root: WatchRootInfo) {
         removingRootIds.insert(root.rootId)
-        feedbackIsError = false
-        feedbackMessage = "已移出目录「\(root.displayName)」"
         Task {
             let result = await store.unlinkWatchRootFromActiveLibrary(root: root)
             removingRootIds.remove(root.rootId)
-            if case .failure(let err) = result {
+            switch result {
+            case .success:
+                feedbackIsError = false
+                feedbackMessage = "已移出目录「\(root.displayName)」"
+            case .failure(let err):
                 feedbackIsError = true
                 feedbackMessage = "移出失败：\(err.localizedDescription)"
             }

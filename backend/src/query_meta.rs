@@ -305,7 +305,7 @@ impl Engine {
         crate::model_lifecycle::update_runtime_performance_config(cfg);
         if dir_changed || toggles_changed {
             let _ = crate::model_lifecycle::force_unload_all_models();
-            let db = self.db.lock().unwrap();
+            let db = self.db_lock();
             let now = Database::now();
             #[cfg(target_os = "macos")]
             let sem_ready = crate::siglip2::vision_available();
@@ -387,12 +387,12 @@ impl Engine {
         let id = format!("signal-{}", uuid());
         let now = Database::now();
 
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let asset_id = resolve_alias(&db.conn, raw_asset_id)?;
         let exists = db
             .conn
             .query_row(
-                "SELECT 1 FROM logical_assets WHERE asset_id = ?1 AND is_deleted = 0",
+                "SELECT 1 FROM logical_assets WHERE asset_id = ?1 AND is_deleted = 0 AND vault_state = 'none'",
                 [&asset_id],
                 |_| Ok(()),
             )

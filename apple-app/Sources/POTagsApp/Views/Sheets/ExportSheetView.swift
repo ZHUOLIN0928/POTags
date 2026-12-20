@@ -24,7 +24,6 @@ public struct ExportSheetView: View {
     @ViewState private var showResumableExport = false
     @ViewState private var activeTab: Int = 0
     @ViewState private var selectedMode: ExportMode = .filesOnly
-    @ViewState private var writeXMPSidecar: Bool = true
     @ViewState private var exportTargetPath: String = POTagsFormatters.defaultExportDirectory()
     @ViewState private var passphrase: String = ""
     @ViewState private var passphraseConfirm: String = ""
@@ -120,6 +119,7 @@ public struct ExportSheetView: View {
                 Button("取消") { dismiss() }
                     .buttonStyle(QuietSecondaryButtonStyle())
                     .keyboardShortcut(.escape, modifiers: [])
+                    .disabled(isSubmitting)
 
                 Button {
                     Task { await submitAction() }
@@ -143,10 +143,15 @@ public struct ExportSheetView: View {
             activeTab = store.exportInitialTab
             selectedMode = store.preferences.defaultExportMode
             exportTargetPath = store.preferences.defaultExportDir
-            writeXMPSidecar = store.preferences.enableXMPSidecar
             if selectedIdsInCurrentView.isEmpty && !store.assets.isEmpty {
                 exportAllVisible = true
             }
+        }
+        .interactiveDismissDisabled(isSubmitting)
+        .onDisappear {
+            passphrase = ""
+            passphraseConfirm = ""
+            restorePassphrase = ""
         }
     }
 
@@ -197,21 +202,6 @@ public struct ExportSheetView: View {
                     }
                     .buttonStyle(SubtleCardButtonStyle(cornerRadius: 12, isSelected: isSelected))
                 }
-            }
-
-            if selectedMode == .embedMetadata {
-                HStack {
-                    Text("保存为伴随元数据文件 (.xmp)")
-                        .font(POTagsTheme.fontBodyMedium)
-                    Spacer()
-                    Toggle("", isOn: $writeXMPSidecar)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .quietSurfaceCard(cornerRadius: 12)
-                .transition(.opacity)
             }
 
             if selectedMode == .encryptedArchive {
@@ -282,7 +272,7 @@ public struct ExportSheetView: View {
                         assetIds: targetAssetIds,
                         mode: selectedMode,
                         targetPath: exportTargetPath,
-                        passphraseRef: selectedMode == .encryptedArchive ? "keychain://\(passphrase.count)" : nil
+                        passphraseRef: selectedMode == .encryptedArchive ? passphrase : nil
                     )
                 )
                 await store.refreshJobs()

@@ -32,7 +32,7 @@ impl Engine {
                 "SELECT * FROM watch_roots WHERE library_id = ?1 ORDER BY root_id ASC",
                 &[&p.library_id],
             )?;
-            let lib_asset_subq = "SELECT la.asset_id FROM logical_assets la WHERE la.is_deleted = 0
+            let lib_asset_subq = "SELECT la.asset_id FROM logical_assets la WHERE la.is_deleted = 0 AND la.vault_state = 'none'
                 AND (la.origin_library_id = ?1 OR EXISTS (
                      SELECT 1 FROM file_instances fi
                      JOIN watch_roots wr ON wr.root_id = fi.watch_root_id
@@ -84,15 +84,27 @@ impl Engine {
                 "album_assets": links,
             }))
         })?;
-        // 锁外完成 JSON 序列化、磁盘落盘与 BLAKE3 计算
+        // 锁外完成 JSON 序列化、原子磁盘落盘与 BLAKE3 计算
         let bytes = serde_json::to_vec_pretty(&payload)?;
-        if let Some(dir) = Path::new(&p.output_path)
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-        {
+        let out_path = Path::new(&p.output_path);
+        if let Some(dir) = out_path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&p.output_path, &bytes)?;
+        let fname = out_path.file_name().and_then(|s| s.to_str()).unwrap_or("index.json");
+        let tmp_path = out_path.with_file_name(format!(".{fname}.{}.tmp", uuid()));
+        let write_res = (|| -> Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp_path)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp_path, out_path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_res?;
         Ok(json!({
             "output_path": p.output_path,
             "manifest_blake3": blake3::hash(&bytes).to_hex().to_string()
@@ -116,7 +128,7 @@ impl Engine {
         let (roots, cands, index, aliases) = scan_remap_targets(&p.target_root_paths)?;
         let mut claimed = vec![false; cands.len()];
         let now = Database::now();
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let library_id = if db.library_exists(src_lib)? {
             format!("lib-{}", uuid())
         } else {

@@ -287,6 +287,7 @@ pub fn insert_scanned(tx: &Transaction<'_>, library_id: &str, root_id: &str, fil
                     "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
                      VALUES(?1, ?2, ?3, '', ?4, ?5)"
                     )?.execute(params![asset_id, fts_filename, fts_location, fts_signal, fts_meta])?;
+                crate::db::fts_upsert_rowid(tx, &asset_id, tx.last_insert_rowid())?;
             }
         } else if file.role == "live_video" {
             tx.prepare_cached(
@@ -319,17 +320,6 @@ pub(crate) fn role_priority(role: &str) -> u8 {
     match role { "primary" => 0, "raw" => 1, "live_video" => 2, "xmp_sidecar" => 3, _ => 4 }
 }
 
-fn escape_like_pattern(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 4);
-    for ch in input.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 /// 跨批次增量伴生挂载：当 `.mov`/`.dng`/`.xmp` 晚于主图到达时，在同一 watch_root 同目录下按 stem（不区分大小写）查找已有主文件。
 fn find_existing_primary_by_stem(
     tx: &Transaction<'_>,
@@ -340,21 +330,30 @@ fn find_existing_primary_by_stem(
     if stem_lower.is_empty() {
         return Ok(None);
     }
-    let pattern = if parent.is_empty() {
-        format!("{}.%", escape_like_pattern(stem_lower))
+    // SQLite's built-in lower() only folds ASCII A-Z; match that exact range to hit idx_files_root_role_lower_rel.
+    let parent_ascii = parent.to_ascii_lowercase();
+    let stem_ascii = stem_lower.to_ascii_lowercase();
+    let lower_bound = if parent_ascii.is_empty() {
+        format!("{stem_ascii}.")
     } else {
-        format!("{}/{}.%", escape_like_pattern(parent), escape_like_pattern(stem_lower))
+        format!("{parent_ascii}/{stem_ascii}.")
     };
+    let upper_bound = if parent_ascii.is_empty() {
+        format!("{stem_ascii}/")
+    } else {
+        format!("{parent_ascii}/{stem_ascii}/")
+    };
+    let parent_cmp = parent.to_lowercase();
+    let stem_cmp = stem_lower.to_lowercase();
     let mut stmt = tx.prepare_cached(
         "SELECT f.asset_id, f.rel_path
          FROM file_instances f
          JOIN logical_assets a ON a.asset_id = f.asset_id
          WHERE f.watch_root_id = ?1 AND f.role = 'primary'
            AND a.is_deleted = 0 AND a.vault_state = 'none'
-           AND f.rel_path LIKE ?2 ESCAPE '\\'
-         LIMIT 16",
+           AND lower(f.rel_path) >= ?2 AND lower(f.rel_path) < ?3",
     )?;
-    let rows = stmt.query_map(params![root_id, pattern], |r| {
+    let rows = stmt.query_map(params![root_id, lower_bound, upper_bound], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
     for row in rows {
@@ -365,8 +364,8 @@ fn find_existing_primary_by_stem(
             .file_stem()
             .and_then(|v| v.to_str())
             .unwrap_or("")
-            .to_ascii_lowercase();
-        if cand_parent == parent && cand_stem == stem_lower {
+            .to_lowercase();
+        if cand_parent.to_lowercase() == parent_cmp && cand_stem == stem_cmp {
             return Ok(Some(aid));
         }
     }

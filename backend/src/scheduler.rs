@@ -8,9 +8,12 @@ use crate::{
     pipeline::PipelineResult,
     scanner, thumbnails, Engine,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{atomic::{AtomicU64, Ordering}, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 static SCHED_TICK_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_SCAN_RESUME: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+const SCAN_RESUME_INTERVAL: Duration = Duration::from_secs(30);
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::json;
@@ -34,34 +37,11 @@ impl Engine {
             return Ok(0);
         }
         let workers = runtime_performance_config().worker_concurrency.clamp(1, 8).min(files.len());
-        let computed: Vec<(String, Result<String>)> = if workers <= 1 {
-            files
-                .iter()
-                .map(|(fid, path)| (fid.clone(), scanner::full_blake3(path)))
-                .collect()
-        } else {
-            let chunk_len = files.len().div_ceil(workers);
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = files
-                    .chunks(chunk_len)
-                    .map(|chunk| {
-                        scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|(fid, path)| (fid.clone(), scanner::full_blake3(path)))
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().unwrap_or_default())
-                    .collect()
-            })
-        };
-        let mut db = self.db.lock().unwrap();
+        let computed = run_parallel(&files, workers, |(_, path)| scanner::full_blake3(path));
+        let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = db.tx()?;
         let now = Database::now();
+        let mut promoted_vault = false;
         for (file_id, hash) in computed {
             let Some((old, role)) = tx
                 .query_row(
@@ -75,7 +55,7 @@ impl Engine {
             };
             let failed = if let Ok(hash) = hash {
                 if role == "primary" && old.starts_with("temp:") {
-                    promote_asset_id(&tx, &old, &format!("b3:{hash}"), &now)?;
+                    promoted_vault |= promote_asset_id(&tx, &old, &format!("b3:{hash}"), &now)?;
                 }
                 tx.execute(
                     "UPDATE file_instances SET blake3_hash = ?1, hash_state = 'verified', last_verified_at = ?2 WHERE file_id = ?3",
@@ -94,6 +74,9 @@ impl Engine {
             }
         }
         tx.commit()?;
+        if promoted_vault {
+            crate::siglip2_vectors::clear_vector_cache();
+        }
         Ok(files.len())
     }
 
@@ -107,55 +90,55 @@ impl Engine {
             return Ok(0);
         }
         let workers = runtime_performance_config().worker_concurrency.clamp(1, 8).min(pending.len());
-        let results: Vec<(String, Result<Option<(String, u32, u32)>>)> = if workers <= 1 {
-            pending
-                .iter()
-                .map(|(aid, src)| (aid.clone(), thumbnails::generate_offline_thumbnail(&db_path, aid, src)))
-                .collect()
-        } else {
-            let chunk_len = pending.len().div_ceil(workers);
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = pending
-                    .chunks(chunk_len)
-                    .map(|chunk| {
-                        let db_ref = &db_path;
-                        scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|(aid, src)| {
-                                    (aid.clone(), thumbnails::generate_offline_thumbnail(db_ref, aid, src))
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().unwrap_or_default())
-                    .collect()
-            })
-        };
+        let results = run_parallel(&pending, workers, |(aid, src)| {
+            thumbnails::generate_offline_thumbnail(&db_path, aid, src)
+        });
         let processed = results.len();
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = db.tx()?;
         let now = Database::now();
         for (asset_id, result) in results {
-            let is_err = result.is_err();
-            let updated = match result {
-                Ok(Some((rel_path, width, height))) => tx.execute(
-                    "UPDATE logical_assets
-                     SET thumb_rel_path = ?1, thumb_width = ?2, thumb_height = ?3, updated_at = ?4
-                     WHERE asset_id = ?5 AND is_deleted = 0 AND vault_state = 'none'",
-                    params![rel_path, width as i64, height as i64, now, asset_id],
-                )?,
-                Ok(None) | Err(_) => tx.execute(
-                    "UPDATE logical_assets SET thumb_rel_path = '', updated_at = ?1
-                     WHERE asset_id = ?2 AND is_deleted = 0 AND vault_state = 'none'",
-                    params![now, asset_id],
-                )?,
+            let (updated, is_err) = match result {
+                Ok(Some((rel, w, h))) => (
+                    tx.execute(
+                        "UPDATE logical_assets SET thumb_rel_path=?1, thumb_width=?2, thumb_height=?3, updated_at=?4
+                         WHERE asset_id=?5 AND is_deleted=0 AND vault_state='none'",
+                        params![rel, w as i64, h as i64, now, asset_id],
+                    )?,
+                    false,
+                ),
+                Ok(None) => (
+                    tx.execute(
+                        "UPDATE logical_assets SET thumb_rel_path='', updated_at=?1
+                         WHERE asset_id=?2 AND is_deleted=0 AND vault_state='none'",
+                        params![now, asset_id],
+                    )?,
+                    false,
+                ),
+                Err(err) => {
+                    eprintln!("[thumbnail] 生成缩略图失败 asset={asset_id}: {err:#}");
+                    if !asset_is_active(&tx, &asset_id)? { continue; }
+                    if !crate::scheduler_writers::mark_cap_transient_or_failed(&tx, &asset_id, ("thumbnail_gen", "v1"), &now)? {
+                        continue;
+                    }
+                    (
+                        tx.execute(
+                            "UPDATE logical_assets SET thumb_rel_path='', updated_at=?1
+                             WHERE asset_id=?2 AND is_deleted=0 AND vault_state='none'",
+                            params![now, asset_id],
+                        )?,
+                        true,
+                    )
+                }
             };
             // 若资产在离线生成缩略图期间已被卸载/删除或由 temp: 升级为 b3:，不再误推进任务进度
             if updated > 0 {
+                if !is_err {
+                    let _ = tx.execute(
+                        "DELETE FROM analysis_capability_state WHERE asset_id=?1 AND capability='thumbnail_gen' AND status='retry_pending'",
+                        [&asset_id],
+                    );
+                }
                 advance_job(&tx, library_id, "thumbnail_gen", is_err, &now)?;
             }
         }
@@ -205,8 +188,19 @@ impl Engine {
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
 
-        // 每次调度巡检先尝试续跑因退出/断连中断的扫盘断点
-        let _ = crate::job_checkpoints::resume_interrupted_scans(self);
+        // 首轮立即检查，之后每 30s 最多续跑一次中断的扫盘断点，避免每秒执行 4 表 JSON JOIN
+        let should_resume = {
+            let mut last = LAST_SCAN_RESUME.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_none_or(|t| t.elapsed() >= SCAN_RESUME_INTERVAL) {
+                *last = Some(Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if should_resume {
+            let _ = crate::job_checkpoints::resume_interrupted_scans(self);
+        }
 
         let metrics = sample_system_metrics();
         let tick_seq = SCHED_TICK_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -269,7 +263,7 @@ impl Engine {
                 })
                 .unwrap_or(true);
             if has_active_jobs {
-                let db = self.db.lock().unwrap();
+                let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Database::now();
                 complete_job_if_empty(
                     &db.conn,
@@ -295,7 +289,7 @@ impl Engine {
     }
 
     pub fn persist_pipeline_result(&self, asset_id: &str, result: &PipelineResult) -> Result<usize> {
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = db.tx()?;
         if !asset_is_active(&tx, asset_id)? {
             return Ok(0);
@@ -362,7 +356,29 @@ pub(crate) fn pending_asset_paths(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn promote_asset_id(tx: &Transaction<'_>, old: &str, canonical: &str, now: &str) -> Result<()> {
+fn run_parallel<T: Send>(
+    items: &[(String, PathBuf)],
+    workers: usize,
+    f: impl Fn(&(String, PathBuf)) -> T + Sync,
+) -> Vec<(String, T)> {
+    if workers <= 1 {
+        return items.iter().map(|it| (it.0.clone(), f(it))).collect();
+    }
+    let f_ref = &f;
+    std::thread::scope(|scope| {
+        items
+            .chunks(items.len().div_ceil(workers))
+            .map(|chunk| {
+                scope.spawn(move || chunk.iter().map(|it| (it.0.clone(), f_ref(it))).collect::<Vec<_>>())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    })
+}
+
+fn promote_asset_id(tx: &Transaction<'_>, old: &str, canonical: &str, now: &str) -> Result<bool> {
     tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
     let fresh = tx.execute(
         "UPDATE OR IGNORE logical_assets SET asset_id = ?1 WHERE asset_id = ?2",
@@ -372,36 +388,41 @@ fn promote_asset_id(tx: &Transaction<'_>, old: &str, canonical: &str, now: &str)
         "UPDATE file_instances SET asset_id = ?1 WHERE asset_id = ?2",
         params![canonical, old],
     )?;
+    for table in [
+        "asset_signals", "album_assets", "analysis_face_observations", "analysis_face_rejections",
+        "analysis_semantic_vectors", "analysis_media_fingerprints",
+        "analysis_capability_state", "analysis_video_segments", "analysis_video_transcripts", "analysis_user_tags", "analysis_vault_entries",
+    ] {
+        tx.execute(&format!("UPDATE OR IGNORE {table} SET asset_id = ?1 WHERE asset_id = ?2"), params![canonical, old])?;
+    }
+    tx.execute("UPDATE asset_id_aliases SET canonical_asset_id = ?1 WHERE canonical_asset_id = ?2", params![canonical, old])?;
+    tx.execute("UPDATE albums SET cover_asset_id = ?1 WHERE cover_asset_id = ?2", params![canonical, old])?;
+    tx.execute("UPDATE analysis_face_prefs SET cover_asset_id = ?1 WHERE cover_asset_id = ?2", params![canonical, old])?;
+    crate::db::fts_promote_asset_id(tx, old, canonical, fresh == 1)?;
+    let mut vaulted = false;
+    if fresh != 1 {
+        let changed = tx.execute(
+            "UPDATE logical_assets SET vault_state = 'encrypted_vault' WHERE asset_id = ?1
+             AND EXISTS (SELECT 1 FROM logical_assets WHERE asset_id = ?2 AND vault_state = 'encrypted_vault')",
+            params![canonical, old],
+        )?;
+        if changed > 0 {
+            crate::db::fts_delete_asset(tx, canonical)?;
+            vaulted = true;
+        }
         for table in [
-            "asset_signals", "album_assets", "analysis_face_observations", "analysis_face_rejections",
-            "analysis_semantic_vectors", "analysis_media_fingerprints",
-            "analysis_capability_state", "analysis_video_segments", "analysis_video_transcripts", "analysis_user_tags", "analysis_vault_entries",
+            "analysis_face_observations", "analysis_face_rejections", "analysis_semantic_vectors",
+            "analysis_media_fingerprints", "analysis_capability_state",
+            "analysis_video_segments", "analysis_video_transcripts", "analysis_user_tags", "logical_assets",
         ] {
-            tx.execute(&format!("UPDATE OR IGNORE {table} SET asset_id = ?1 WHERE asset_id = ?2"), params![canonical, old])?;
+            tx.execute(&format!("DELETE FROM {table} WHERE asset_id = ?1"), [old])?;
         }
-        tx.execute("UPDATE asset_id_aliases SET canonical_asset_id = ?1 WHERE canonical_asset_id = ?2", params![canonical, old])?;
-        tx.execute("UPDATE albums SET cover_asset_id = ?1 WHERE cover_asset_id = ?2", params![canonical, old])?;
-        tx.execute("UPDATE analysis_face_prefs SET cover_asset_id = ?1 WHERE cover_asset_id = ?2", params![canonical, old])?;
-        crate::db::fts_promote_asset_id(&tx, old, canonical, fresh == 1)?;
-        if fresh != 1 {
-            tx.execute(
-                "UPDATE logical_assets SET vault_state = 'encrypted_vault' WHERE asset_id = ?1
-                 AND EXISTS (SELECT 1 FROM logical_assets WHERE asset_id = ?2 AND vault_state = 'encrypted_vault')",
-                params![canonical, old],
-            )?;
-            for table in [
-                "analysis_face_observations", "analysis_face_rejections", "analysis_semantic_vectors",
-                "analysis_media_fingerprints", "analysis_capability_state",
-                "analysis_video_segments", "analysis_video_transcripts", "analysis_user_tags", "logical_assets",
-            ] {
-                tx.execute(&format!("DELETE FROM {table} WHERE asset_id = ?1"), [old])?;
-            }
-        }
+    }
     tx.execute(
         "INSERT OR REPLACE INTO asset_id_aliases VALUES(?1, ?2, 'blake3_promotion', ?3)",
         params![old, canonical, now],
     )?;
-    Ok(())
+    Ok(vaulted)
 }
 
 pub(crate) fn advance_job(
@@ -478,7 +499,20 @@ pub(crate) fn complete_job_if_empty(
          WHERE library_id = ?2 AND job_type = ?3 AND status IN ('running', 'queued')
            AND NOT EXISTS ({pending_subquery})"
     );
-    conn.execute(&sql, params![now, library_id, kind])?;
+    let completed = conn.execute(&sql, params![now, library_id, kind])?;
+    if completed > 0 {
+        let failed_expr = match kind {
+            "blake3_hash" => Some("SELECT COUNT(DISTINCT a.asset_id) FROM logical_assets a JOIN file_instances f ON f.asset_id=a.asset_id JOIN watch_roots r ON r.root_id=f.watch_root_id WHERE r.library_id=?1 AND r.is_online=1 AND f.role='primary' AND a.vault_state='none' AND a.is_deleted=0 AND f.hash_state='missing'"),
+            "thumbnail_gen" => Some("SELECT COUNT(DISTINCT a.asset_id) FROM logical_assets a JOIN file_instances f ON f.asset_id=a.asset_id JOIN watch_roots r ON r.root_id=f.watch_root_id WHERE r.library_id=?1 AND r.is_online=1 AND f.role='primary' AND a.vault_state='none' AND a.is_deleted=0 AND a.thumb_rel_path=''"),
+            "ocr_extract" | "ai_provenance" => Some("SELECT COUNT(DISTINCT c.asset_id) FROM analysis_capability_state c JOIN file_instances f ON f.asset_id=c.asset_id JOIN watch_roots r ON r.root_id=f.watch_root_id JOIN logical_assets a ON a.asset_id=c.asset_id WHERE r.library_id=?1 AND r.is_online=1 AND f.role='primary' AND a.vault_state='none' AND a.is_deleted=0 AND c.capability IN ('core_vision','video_timeline') AND c.status='failed'"),
+            "semantic_embed" => Some("SELECT COUNT(DISTINCT c.asset_id) FROM analysis_capability_state c JOIN file_instances f ON f.asset_id=c.asset_id JOIN watch_roots r ON r.root_id=f.watch_root_id JOIN logical_assets a ON a.asset_id=c.asset_id WHERE r.library_id=?1 AND r.is_online=1 AND f.role='primary' AND a.vault_state='none' AND a.is_deleted=0 AND c.capability IN ('siglip2','video_siglip2','video_timeline') AND c.status='failed'"),
+            _ => None,
+        };
+        if let Some(sub) = failed_expr {
+            let sync_sql = format!("UPDATE background_jobs SET failed_items=({sub}) WHERE library_id=?1 AND job_type=?2 AND status='completed'");
+            let _ = conn.execute(&sync_sql, params![library_id, kind]);
+        }
+    }
     Ok(())
 }
 

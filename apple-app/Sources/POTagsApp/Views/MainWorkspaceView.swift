@@ -68,33 +68,15 @@ public struct MainWorkspaceView: View {
 
             // 单一常驻大图与沉浸舞台：动画严格限定在独立浮层容器，绝不污染底层 NavigationSplitView 切页动画
             ZStack {
-                if store.launchPhase == .workspace,
-                   let activeLightboxAsset = store.lightboxAsset {
-                    let isSidebarHidden = columnVisibility == .detailOnly
-                    let isEdgeToEdge = store.isImmersivePreview || store.isSystemFullScreen
-                    let effectiveLeading = isEdgeToEdge
-                        ? 0
-                        : (isSidebarHidden ? 0 : detailColumnLeadingOffset)
-                    let topBarSafeInset = isEdgeToEdge
-                        ? 0
-                        : (isSidebarHidden ? dynamicLeadingSafeInset : 0)
-
-                    HeroLightboxOpacityWrapper(heroState: heroState) {
-                        ZStack(alignment: .trailing) {
-                            LightboxDetailView(
-                                store: store,
-                                asset: activeLightboxAsset,
-                                leadingSafeInset: topBarSafeInset,
-                                fixedSlideWidth: max(640, windowWidth - effectiveLeading),
-                                isImmersiveOverlay: store.isImmersivePreview,
-                                isSystemFullScreen: store.isSystemFullScreen,
-                                onRequestClose: { heroState.closeLightboxWithHero(store: store, reduceMotion: reduceMotion) }
-                            )
-                        }
-                        .ignoresSafeArea()
-                        .padding(.leading, effectiveLeading)
-                    }
-                    .transition(.opacity)
+                if store.launchPhase == .workspace && store.isLightboxOpen {
+                    LightboxHostView(
+                        store: store,
+                        heroState: heroState,
+                        isSidebarHidden: columnVisibility == .detailOnly,
+                        detailColumnLeadingOffset: detailColumnLeadingOffset,
+                        dynamicLeadingSafeInset: dynamicLeadingSafeInset,
+                        windowWidth: windowWidth
+                    )
                 }
             }
             .zIndex(50)
@@ -245,6 +227,40 @@ public struct MainWorkspaceView: View {
         .navigationSplitViewStyle(.balanced)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .allowsHitTesting(!store.isImmersivePreview)
+    }
+}
+
+private struct LightboxHostView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let store: AppStore
+    let heroState: HeroTransitionState
+    let isSidebarHidden: Bool
+    let detailColumnLeadingOffset: CGFloat
+    let dynamicLeadingSafeInset: CGFloat
+    let windowWidth: CGFloat
+
+    var body: some View {
+        if let activeLightboxAsset = store.lightboxAsset {
+            let isEdgeToEdge = store.isImmersivePreview || store.isSystemFullScreen
+            let effectiveLeading = isEdgeToEdge ? 0 : (isSidebarHidden ? 0 : detailColumnLeadingOffset)
+            let topBarSafeInset = isEdgeToEdge ? 0 : (isSidebarHidden ? dynamicLeadingSafeInset : 0)
+            HeroLightboxOpacityWrapper(heroState: heroState) {
+                ZStack(alignment: .trailing) {
+                    LightboxDetailView(
+                        store: store,
+                        asset: activeLightboxAsset,
+                        leadingSafeInset: topBarSafeInset,
+                        fixedSlideWidth: max(640, windowWidth - effectiveLeading),
+                        isImmersiveOverlay: store.isImmersivePreview,
+                        isSystemFullScreen: store.isSystemFullScreen,
+                        onRequestClose: { heroState.closeLightboxWithHero(store: store, reduceMotion: reduceMotion) }
+                    )
+                }
+                .ignoresSafeArea()
+                .padding(.leading, effectiveLeading)
+            }
+            .transition(.opacity)
+        }
     }
 }
 

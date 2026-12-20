@@ -16,6 +16,7 @@ public extension AppStore {
 
         // P0-1 & P0-3: always clear Lightbox, Immersive mode, Inspector & hidden filters on destination switch
         lightboxAssetId = nil
+        if destination != .allPhotos { pendingLightboxAssetId = nil }
         isImmersivePreview = false
         showInspector = false
         gridFilter.reset()
@@ -23,6 +24,10 @@ public extension AppStore {
         searchHighlightState.clearMatches()
         applyDefaultSearchScope(for: destination)
         searchDebounceTask?.cancel()
+        refreshAssetsTask?.cancel()
+        refreshAssetsTask = nil
+        invalidatePendingAssetRequests()
+        isLoadingAssets = false
         cancelProgressiveRPCHydration()
         ThumbnailCache.shared.cancelAllPrefetches()
         selectionState.clear()
@@ -150,6 +155,7 @@ public extension AppStore {
         videoCount = vCount
         mediaCountSubtitle = AppStore.formatMediaSubtitle(photos: pCount, videos: vCount)
         lastPrefetchRange = 0..<0
+        if let lbId = lightboxAssetId, indexMap[lbId] == nil { lightboxAssetId = nil }
     }
 
     func returnFromBackgroundTasks() {

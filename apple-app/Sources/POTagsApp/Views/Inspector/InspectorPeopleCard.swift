@@ -97,15 +97,8 @@ struct InspectorPeopleAndSceneCard: View {
         var seenPersonIds: Set<String> = []
         var seenNames: Set<String> = []
 
-        // 1. 优先收集所有包含本张照片的真实人物簇（带精确人脸框，按画面从左到右排列）
-        let matchedClusters = store.people
-            .filter { $0.assetIds.contains(asset.assetId) || $0.faceRectsByAssetId[asset.assetId] != nil }
-            .sorted { lhs, rhs in
-                let lx = lhs.faceRectsByAssetId[asset.assetId]?.x ?? 1.0
-                let rx = rhs.faceRectsByAssetId[asset.assetId]?.x ?? 1.0
-                if abs(lx - rx) > 0.01 { return lx < rx }
-                return lhs.photoCount > rhs.photoCount
-            }
+        // 1. O(1) 缓存索引收集所有包含本张照片的真实人物簇（已按画面从左到右排列）
+        let matchedClusters = store.peopleForAsset(asset.assetId)
 
         for cluster in matchedClusters {
             seenPersonIds.insert(cluster.personId)
@@ -121,9 +114,8 @@ struct InspectorPeopleAndSceneCard: View {
         }
 
         // 2. 补充来自后端 `face_summary` / `person_tag` 但尚未在本地簇中出现的人物名
-        let peopleByName = Dictionary(store.people.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
         for name in personNames where !seenNames.contains(name) {
-            let person = peopleByName[name]
+            let person = store.personByName(name)
             if let pid = person?.personId, !seenPersonIds.insert(pid).inserted { continue }
             seenNames.insert(name)
             entries.append(

@@ -78,7 +78,6 @@ struct GridFilterPopoverView: View {
                 Spacer()
                 Button("重置") {
                     store.gridFilter.reset()
-                    store.triggerAssetsRefresh()
                 }
                 .buttonStyle(InlineTextButtonStyle())
                 .opacity(store.gridFilter.isActive ? 1 : 0)

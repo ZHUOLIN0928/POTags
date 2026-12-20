@@ -18,11 +18,50 @@ use std::{
 const VAULT_FILE_MAGIC: &str = "POTAGSVAULT1";
 const VAULT_STREAM_MAGIC: &str = "POTAGSVAULT2";
 const VAULT_STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INMEM_VAULT_BYTES: u64 = 64 * 1024 * 1024;
 const WRAP_AAD: &[u8] = b"POTAGS_VAULT_MASTER_KEY_WRAP_V1";
 const ARGON2_M_COST: u32 = 19_456;
 const ARGON2_T_COST: u32 = 2;
 const ARGON2_P_COST: u32 = 1;
 const DEFAULT_AUTO_LOCK_SECS: u64 = 600;
+
+pub(crate) fn set_private_dir_mode(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+pub(crate) fn set_private_file_mode(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(path)?;
+    set_private_file_mode(path);
+    Ok(f)
+}
+
+fn unique_tmp_path(dst: &Path, tag: &str) -> PathBuf {
+    let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("vault");
+    dst.with_file_name(format!(".{fname}.{tag}.{}.tmp", uuid::Uuid::new_v4().simple()))
+}
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -86,7 +125,7 @@ pub fn session_key(db_path: &Path, library_id: &str) -> String {
 }
 
 pub fn is_unlocked(sess_key: &str) -> bool {
-    let mut map = sessions().lock().unwrap();
+    let mut map = sessions().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = map.get(sess_key) {
         if entry.last_used.elapsed() <= entry.ttl {
             return true;
@@ -97,7 +136,7 @@ pub fn is_unlocked(sess_key: &str) -> bool {
 }
 
 pub fn active_master_key(sess_key: &str) -> Result<[u8; 32]> {
-    let mut map = sessions().lock().unwrap();
+    let mut map = sessions().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = map.get_mut(sess_key) {
         if entry.last_used.elapsed() <= entry.ttl {
             entry.last_used = Instant::now();
@@ -109,7 +148,7 @@ pub fn active_master_key(sess_key: &str) -> Result<[u8; 32]> {
 }
 
 pub fn cache_unlocked_key(sess_key: &str, key: [u8; 32], ttl_secs: u64, preview_dir: PathBuf) {
-    let mut map = sessions().lock().unwrap();
+    let mut map = sessions().lock().unwrap_or_else(|e| e.into_inner());
     map.insert(
         sess_key.to_string(),
         UnlockedVault {
@@ -122,7 +161,7 @@ pub fn cache_unlocked_key(sess_key: &str, key: [u8; 32], ttl_secs: u64, preview_
 }
 
 pub fn lock_session(sess_key: &str) -> bool {
-    sessions().lock().unwrap().remove(sess_key).is_some()
+    sessions().lock().unwrap_or_else(|e| e.into_inner()).remove(sess_key).is_some()
 }
 
 pub fn derive_kek(secret: &str, salt: &[u8], m_cost: u32, t_cost: u32, p_cost: u32) -> Result<[u8; 32]> {
@@ -249,19 +288,28 @@ pub fn encrypt_file_atomic(master_key: &[u8; 32], src: &Path, dst: &Path, aad: &
         .map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
+        set_private_dir_mode(parent);
     }
-    let tmp = dst.with_extension("pvault.tmp");
-    let mut f = File::create(&tmp)?;
-    f.write_all(header.as_bytes())?;
-    f.write_all(&[0])?;
-    f.write_all(&nonce)?;
-    f.write_all(&ct)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, dst)?;
-    // 二次校验落盘密文 AEAD 完整性，确保删除明文前 100% 可无损解密
-    let verified = decrypt_file_bytes(master_key, dst, aad)?;
-    ensure!(verified.len() == plaintext.len(), "CRYPTO_AUTH_FAILED");
+    let tmp = unique_tmp_path(dst, "pvault");
+    let res = (|| -> Result<()> {
+        let mut f = create_private_file(&tmp)?;
+        f.write_all(header.as_bytes())?;
+        f.write_all(&[0])?;
+        f.write_all(&nonce)?;
+        f.write_all(&ct)?;
+        f.sync_all()?;
+        drop(f);
+        // 二次校验落盘密文 AEAD 完整性，确保覆盖目标与删除明文前 100% 可无损解密
+        let verified = decrypt_file_bytes(master_key, &tmp, aad)?;
+        ensure!(verified.len() == plaintext.len(), "CRYPTO_AUTH_FAILED");
+        fs::rename(&tmp, dst)?;
+        set_private_file_mode(dst);
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res?;
     Ok(plaintext.len() as u64)
 }
 
@@ -272,18 +320,19 @@ pub fn encrypt_file_streaming_atomic(
     aad: &str,
     chunk_size: usize,
 ) -> Result<u64> {
-    let chunk_size = chunk_size.max(1024);
+    let chunk_size = chunk_size.clamp(1024, VAULT_STREAM_CHUNK_BYTES);
     let mut base_nonce = [0u8; 24];
     OsRng.fill_bytes(&mut base_nonce);
     let header = format!("{VAULT_STREAM_MAGIC}|{aad}");
     let cipher = XChaCha20Poly1305::new_from_slice(master_key).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
+        set_private_dir_mode(parent);
     }
-    let tmp = dst.with_extension("pvault.tmp");
-    let total_plain = {
+    let tmp = unique_tmp_path(dst, "pvault");
+    let res = (|| -> Result<u64> {
         let mut reader = BufReader::new(File::open(src).with_context(|| format!("读取待加密原件失败: {}", src.display()))?);
-        let mut writer = BufWriter::new(File::create(&tmp)?);
+        let mut writer = BufWriter::new(create_private_file(&tmp)?);
         writer.write_all(header.as_bytes())?;
         writer.write_all(&[0])?;
         writer.write_all(&base_nonce)?;
@@ -313,13 +362,18 @@ pub fn encrypt_file_streaming_atomic(
         }
         writer.flush()?;
         writer.get_ref().sync_all()?;
-        total
-    };
-    fs::rename(&tmp, dst)?;
-    // 流式二次校验落盘密文 AEAD 完整性（恒定 4 MiB 内存，绝不整文件读入 RAM）
-    let verified_len = decrypt_stream_to_sink(master_key, dst, aad, &mut std::io::sink())?;
-    ensure!(verified_len == total_plain, "CRYPTO_AUTH_FAILED");
-    Ok(total_plain)
+        drop(writer);
+        // 流式二次校验落盘密文 AEAD 完整性（恒定 4 MiB 内存，绝不整文件读入 RAM）
+        let verified_len = decrypt_stream_to_sink(master_key, &tmp, aad, &mut std::io::sink())?;
+        ensure!(verified_len == total, "CRYPTO_AUTH_FAILED");
+        fs::rename(&tmp, dst)?;
+        set_private_file_mode(dst);
+        Ok(total)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn read_full_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize> {
@@ -403,6 +457,10 @@ fn is_stream_vault_file(src: &Path) -> Result<bool> {
 }
 
 pub fn decrypt_file_bytes(master_key: &[u8; 32], src: &Path, expected_aad: &str) -> Result<Vec<u8>> {
+    let file_len = fs::metadata(src)
+        .with_context(|| format!("读取保险箱密文失败: {}", src.display()))?
+        .len();
+    ensure!(file_len <= MAX_INMEM_VAULT_BYTES, "CRYPTO_AUTH_FAILED");
     if is_stream_vault_file(src)? {
         let mut out = Vec::new();
         decrypt_stream_to_sink(master_key, src, expected_aad, &mut out)?;
@@ -429,32 +487,31 @@ pub fn decrypt_file_bytes(master_key: &[u8; 32], src: &Path, expected_aad: &str)
 pub fn decrypt_file_atomic(master_key: &[u8; 32], src: &Path, dst: &Path, expected_aad: &str) -> Result<u64> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
+        set_private_dir_mode(parent);
     }
-    let tmp = dst.with_extension("potags-restore.tmp");
-    let written = if is_stream_vault_file(src)? {
-        let mut f = BufWriter::new(File::create(&tmp)?);
-        let res = decrypt_stream_to_sink(master_key, src, expected_aad, &mut f);
-        match res {
-            Ok(n) => {
-                f.flush()?;
-                f.get_ref().sync_all()?;
-                n
-            }
-            Err(err) => {
-                drop(f);
-                let _ = fs::remove_file(&tmp);
-                return Err(err);
-            }
-        }
-    } else {
-        let plain = decrypt_file_bytes(master_key, src, expected_aad)?;
-        let mut f = File::create(&tmp)?;
-        f.write_all(&plain)?;
-        f.sync_all()?;
-        plain.len() as u64
-    };
-    fs::rename(&tmp, dst)?;
-    Ok(written)
+    let tmp = unique_tmp_path(dst, "potags-restore");
+    let res = (|| -> Result<u64> {
+        let written = if is_stream_vault_file(src)? {
+            let mut f = BufWriter::new(create_private_file(&tmp)?);
+            let n = decrypt_stream_to_sink(master_key, src, expected_aad, &mut f)?;
+            f.flush()?;
+            f.get_ref().sync_all()?;
+            n
+        } else {
+            let plain = decrypt_file_bytes(master_key, src, expected_aad)?;
+            let mut f = create_private_file(&tmp)?;
+            f.write_all(&plain)?;
+            f.sync_all()?;
+            plain.len() as u64
+        };
+        fs::rename(&tmp, dst)?;
+        set_private_file_mode(dst);
+        Ok(written)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 #[cfg(test)]

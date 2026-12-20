@@ -34,6 +34,8 @@ public struct PhotoPlacesMapView: View {
     @ViewState private var clusters: [PhotoMapCluster] = []
     @ViewState private var selectedCluster: PhotoMapCluster?
     @ViewState private var hasInitializedCamera: Bool = false
+    @ViewState private var clusterGeneration: UInt64 = 0
+    @ViewState private var clusterTask: Task<Void, Never>?
 
     public init(store: AppStore, leadingSafeInset: CGFloat = 0) {
         self.store = store
@@ -174,82 +176,48 @@ public struct PhotoPlacesMapView: View {
             }
         }
         .onChange(of: store.activeLibraryDbDir) { _, _ in
-            selectedCluster = nil
-            hasInitializedCamera = false
-            currentRegion = nil
-            clusters = []
+            clusterTask?.cancel(); clusterTask = nil; clusterGeneration &+= 1
+            selectedCluster = nil; hasInitializedCamera = false; currentRegion = nil; clusters = []
         }
+        .onDisappear { clusterTask?.cancel(); clusterTask = nil }
         .onChange(of: store.placesState.revision) { _, _ in
             if entries.isEmpty {
-                selectedCluster = nil
-                hasInitializedCamera = false
-                currentRegion = nil
-                clusters = []
+                selectedCluster = nil; hasInitializedCamera = false; currentRegion = nil; clusters = []
             } else if let region = currentRegion {
                 rebuildClusters(entries: entries, region: region)
-                if let selection = selectedCluster {
-                    selectedCluster = clusters.first { $0.id == selection.id } ?? selection.refreshed(from: entries)
-                }
-            } else {
-                initializeMapIfNeeded(entries: entries)
-            }
+                if let sel = selectedCluster { selectedCluster = clusters.first { $0.id == sel.id } ?? sel.refreshed(from: entries) }
+            } else { initializeMapIfNeeded(entries: entries) }
         }
         .animation(POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion), value: selectedCluster?.id)
     }
 
     private func initializeMapIfNeeded(entries: [PhotoMapCluster.Entry]) {
-        guard !entries.isEmpty else { return }
-        if !hasInitializedCamera {
-            hasInitializedCamera = true
-            let region = PhotoMapClusterEngine.boundingRegion(for: entries)
-            currentRegion = region
-            cameraPosition = .region(region)
-            rebuildClusters(entries: entries, region: region)
-        }
+        guard !entries.isEmpty, !hasInitializedCamera else { return }
+        hasInitializedCamera = true
+        let region = PhotoMapClusterEngine.boundingRegion(for: entries)
+        currentRegion = region; cameraPosition = .region(region)
+        rebuildClusters(entries: entries, region: region)
     }
 
     private func fitAllEntries(_ entries: [PhotoMapCluster.Entry]) {
         let region = PhotoMapClusterEngine.boundingRegion(for: entries)
         selectedCluster = nil
-        withAnimation(POTagsTheme.motion(POTagsTheme.springPage, reduceMotion: reduceMotion)) {
-            cameraPosition = .region(region)
-        }
-        currentRegion = region
-        rebuildClusters(entries: entries, region: region)
+        withAnimation(POTagsTheme.motion(POTagsTheme.springPage, reduceMotion: reduceMotion)) { cameraPosition = .region(region) }
+        currentRegion = region; rebuildClusters(entries: entries, region: region)
     }
 
-    private func flyToPlace(
-        _ place: PlacesIndexState.PlaceSummary,
-        entries: [PhotoMapCluster.Entry]
-    ) {
+    private func flyToPlace(_ place: PlacesIndexState.PlaceSummary, entries: [PhotoMapCluster.Entry]) {
         let matched = entries.filter { entry in
-            let raw = entry.asset.locationLabel ?? LocationGeoService.offlinePlaceName(
-                latitude: entry.coord.latitude,
-                longitude: entry.coord.longitude
-            )
+            let raw = entry.asset.locationLabel ?? LocationGeoService.offlinePlaceName(latitude: entry.coord.latitude, longitude: entry.coord.longitude)
             return raw.map { LocationGeoService.shortPlaceName(from: $0) } == place.placeName
         }
         let targetRegion = matched.isEmpty
-            ? MKCoordinateRegion(
-                center: CLLocationCoordinate2D(latitude: place.center.latitude, longitude: place.center.longitude),
-                span: MKCoordinateSpan(latitudeDelta: 0.25, longitudeDelta: 0.25)
-            )
+            ? MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: place.center.latitude, longitude: place.center.longitude), span: MKCoordinateSpan(latitudeDelta: 0.25, longitudeDelta: 0.25))
             : PhotoMapClusterEngine.boundingRegion(for: matched)
-
-        withAnimation(POTagsTheme.motion(POTagsTheme.springPage, reduceMotion: reduceMotion)) {
-            cameraPosition = .region(targetRegion)
-        }
-        currentRegion = targetRegion
-        rebuildClusters(entries: entries, region: targetRegion)
+        withAnimation(POTagsTheme.motion(POTagsTheme.springPage, reduceMotion: reduceMotion)) { cameraPosition = .region(targetRegion) }
+        currentRegion = targetRegion; rebuildClusters(entries: entries, region: targetRegion)
         if !matched.isEmpty {
-            selectedCluster = PhotoMapCluster(
-                id: "city-\(place.placeName)",
-                coordinate: targetRegion.center,
-                entries: matched,
-                placeTitle: place.placeName,
-                latSpan: targetRegion.span.latitudeDelta,
-                lonSpan: targetRegion.span.longitudeDelta
-            )
+            selectedCluster = PhotoMapCluster(id: "city-\(place.placeName)", coordinate: targetRegion.center, entries: matched, placeTitle: place.placeName, latSpan: targetRegion.span.latitudeDelta, lonSpan: targetRegion.span.longitudeDelta)
         }
     }
 
@@ -257,21 +225,31 @@ public struct PhotoPlacesMapView: View {
         selectedCluster = cluster
         let curSpan = currentRegion?.span ?? MKCoordinateSpan(latitudeDelta: 10, longitudeDelta: 10)
         if cluster.count > 1 && max(cluster.latSpan, cluster.lonSpan) > curSpan.latitudeDelta * 0.14 {
-            let nextRegion = MKCoordinateRegion(
-                center: cluster.coordinate,
-                span: MKCoordinateSpan(
-                    latitudeDelta: max(0.015, cluster.latSpan * 1.6),
-                    longitudeDelta: max(0.015, cluster.lonSpan * 1.6)
-                )
-            )
-            withAnimation(POTagsTheme.motion(POTagsTheme.springPage, reduceMotion: reduceMotion)) {
-                cameraPosition = .region(nextRegion)
-            }
+            let nextRegion = MKCoordinateRegion(center: cluster.coordinate, span: MKCoordinateSpan(latitudeDelta: max(0.015, cluster.latSpan * 1.6), longitudeDelta: max(0.015, cluster.lonSpan * 1.6)))
+            withAnimation(POTagsTheme.motion(POTagsTheme.springPage, reduceMotion: reduceMotion)) { cameraPosition = .region(nextRegion) }
         }
     }
 
     private func rebuildClusters(entries: [PhotoMapCluster.Entry], region: MKCoordinateRegion) {
-        clusters = PhotoMapClusterEngine.cluster(entries: entries, span: region.span, visibleRegion: region)
+        clusterGeneration &+= 1
+        let gen = clusterGeneration
+        clusterTask?.cancel(); clusterTask = nil
+        if entries.count <= 1000 {
+            clusters = PhotoMapClusterEngine.cluster(entries: entries, span: region.span, visibleRegion: region)
+            return
+        }
+        let (cLat, cLon, dLat, dLon) = (region.center.latitude, region.center.longitude, region.span.latitudeDelta, region.span.longitudeDelta)
+        clusterTask = Task {
+            let box = await Task.detached(priority: .userInitiated) { () -> ClusterBatchBox in
+                let r = MKCoordinateRegion(center: .init(latitude: cLat, longitude: cLon), span: .init(latitudeDelta: dLat, longitudeDelta: dLon))
+                return ClusterBatchBox(clusters: PhotoMapClusterEngine.cluster(entries: entries, span: r.span, visibleRegion: r))
+            }.value
+            guard !Task.isCancelled, gen == clusterGeneration else { return }
+            clusters = box.clusters
+            if let sel = selectedCluster {
+                selectedCluster = box.clusters.first { $0.id == sel.id } ?? sel.refreshed(from: entries)
+            }
+        }
     }
 
     private func clusterPreviewTray(_ cluster: PhotoMapCluster) -> some View {
@@ -323,6 +301,12 @@ public struct PhotoPlacesMapView: View {
                         .buttonStyle(SubtleCardButtonStyle(cornerRadius: 8, fillWhenIdle: false))
                         .help(entry.asset.primaryFilename)
                     }
+                    if cluster.entries.count > 200 {
+                        Text("+ 还有 \(cluster.entries.count - 200) 张")
+                            .font(POTagsTheme.fontCaptionSemibold).monospacedDigit().foregroundStyle(.secondary)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(Capsule(style: .continuous).fill(POTagsTheme.elevatedSurface(for: colorScheme).opacity(0.9)))
+                    }
                 }
             }
             .frame(height: 82)
@@ -333,11 +317,15 @@ public struct PhotoPlacesMapView: View {
 
     private func openClusterEntryInLightbox(_ entry: PhotoMapCluster.Entry) {
         if store.assetIndexById[entry.asset.assetId] == nil {
+            store.pendingLightboxAssetId = entry.asset.assetId
             store.selectDestination(.allPhotos)
+        } else {
+            store.openLightbox(assetId: entry.asset.assetId)
         }
-        store.openLightbox(assetId: entry.asset.assetId)
     }
 }
+
+private struct ClusterBatchBox: @unchecked Sendable { let clusters: [PhotoMapCluster] }
 
 /// Apple Photos 风格地图缩略图钉（实图缩略图 + 右上数量胶囊 + 悬停微弹）
 private struct MapPhotoClusterPin: View {

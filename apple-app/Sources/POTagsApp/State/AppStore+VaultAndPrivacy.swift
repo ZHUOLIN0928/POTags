@@ -63,9 +63,15 @@ public extension AppStore {
         defer { vaultState.isBusy = false }
 
         let targetKeyId = effectiveVaultLibraryId ?? activeLibraryId
-        let bioSecret = enableTouchId ? VaultBiometricKeychain.generateRandomSecretHex() : nil
-        if let bioSecret {
-            VaultBiometricKeychain.storeSecret(bioSecret, forLibrary: targetKeyId)
+        var bioEnabled = enableTouchId
+        var bioSecret = enableTouchId ? VaultBiometricKeychain.generateRandomSecretHex() : nil
+        var keychainUnavailable = false
+        if let secret = bioSecret {
+            if !VaultBiometricKeychain.storeSecret(secret, forLibrary: targetKeyId) {
+                bioSecret = nil
+                bioEnabled = false
+                keychainUnavailable = true
+            }
         } else {
             VaultBiometricKeychain.deleteSecret(forLibrary: targetKeyId)
         }
@@ -76,7 +82,7 @@ public extension AppStore {
                     VaultSetupParams(
                         libraryId: libId,
                         passphrase: trimmed,
-                        enableTouchId: enableTouchId,
+                        enableTouchId: bioEnabled,
                         biometricSecret: bioSecret,
                         autoLockSecs: autoLockSecs
                     )
@@ -84,14 +90,14 @@ public extension AppStore {
             } else {
                 _ = try await localBackend.localVaultSetup(
                     passphrase: trimmed,
-                    enableTouchId: enableTouchId,
+                    enableTouchId: bioEnabled,
                     autoLockSecs: autoLockSecs
                 )
             }
             await refreshVaultStatus()
             await refreshVaultItems()
             armVaultAutoLockTimer()
-            showSuccessToast("私密保险箱已启用")
+            showSuccessToast(keychainUnavailable ? "保险箱已启用（钥匙串不可用，已回退主口令解锁）" : "私密保险箱已启用")
             await flushPendingVaultMoveIfNeeded()
             return true
         } catch {
@@ -223,18 +229,31 @@ public extension AppStore {
             }
             vaultState.items = res.items
             var paths = vaultState.previewPathsByAssetId
-            var projected: [AssetGridItem] = []
-            projected.reserveCapacity(res.items.count)
-            for item in res.items {
-                if paths[item.assetId] == nil {
-                    if let preview = await fetchVaultPreviewPath(assetId: item.assetId) {
-                        paths[item.assetId] = preview
-                    }
-                }
-                projected.append(AssetGridItem(asset: item, filePath: paths[item.assetId]))
+            let missingIds = res.items.map(\.assetId).filter { id in
+                guard let cached = paths[id] else { return true }
+                return !FileManager.default.fileExists(atPath: cached)
             }
-            vaultState.previewPathsByAssetId = paths
-            vaultState.gridItems = projected
+            vaultState.gridItems = res.items.map { AssetGridItem(asset: $0, filePath: paths[$0.assetId]) }
+
+            if !missingIds.isEmpty {
+                let libId = effectiveVaultLibraryId; let rpc = rpcBackend; let local = localBackend
+                await withTaskGroup(of: (String, String?).self) { group in
+                    var nextIndex = 0
+                    func enqueueNext() {
+                        guard nextIndex < missingIds.count else { return }
+                        let id = missingIds[nextIndex]; nextIndex += 1
+                        group.addTask {
+                            if let libId { return (id, (try? await rpc.vaultPreview(VaultPreviewParams(libraryId: libId, assetId: id)))?.previewPath) }
+                            return (id, (try? await local.localVaultPreview(assetId: id))?.previewPath)
+                        }
+                    }
+                    for _ in 0..<min(6, missingIds.count) { enqueueNext() }
+                    for await (id, preview) in group { if let preview { paths[id] = preview }; enqueueNext() }
+                }
+                guard !vaultState.status.locked else { return }
+                vaultState.previewPathsByAssetId = paths
+                vaultState.gridItems = res.items.map { AssetGridItem(asset: $0, filePath: paths[$0.assetId]) }
+            }
         } catch {
             if case POTagsBackendError.rpc(let code, _, _) = error, code == .vaultLocked {
                 vaultState.clearUnlockedData()
@@ -285,34 +304,26 @@ public extension AppStore {
 
         do {
             let movedCount: Int
-            if let libId = effectiveVaultLibraryId {
-                if dataSourceMode == .unixSocketRPC {
-                    let res = try await rpcBackend.vaultMoveIn(VaultMoveParams(libraryId: libId, assetIds: assetIds))
-                    movedCount = res.movedIn
-                } else {
-                    await refreshDaemonAssetLookup(libraryId: libId, force: false)
-                    var daemonIds: [String] = []
-                    var mirroredLocalIds: [String] = []
-                    for localId in assetIds {
-                        if let asset = lookupAnyAsset(localId),
-                           let dId = await resolveDaemonAssetId(for: asset, libraryId: libId) {
-                            daemonIds.append(dId)
-                            mirroredLocalIds.append(localId)
-                        }
-                    }
-                    if !daemonIds.isEmpty {
-                        let res = try await rpcBackend.vaultMoveIn(VaultMoveParams(libraryId: libId, assetIds: daemonIds))
-                        movedCount = res.movedIn
-                        await localBackend.markAssetsVaulted(mirroredLocalIds, vaulted: true)
-                    } else {
-                        let res = try await localBackend.localVaultMoveIn(assetIds: assetIds)
-                        movedCount = res.movedIn
+            var usedRealEncryption = false
+            let res: VaultMoveInResult
+            if let libId = effectiveVaultLibraryId, dataSourceMode == .unixSocketRPC {
+                res = try await rpcBackend.vaultMoveIn(VaultMoveParams(libraryId: libId, assetIds: assetIds))
+                usedRealEncryption = true
+            } else if let libId = effectiveVaultLibraryId {
+                await refreshDaemonAssetLookup(libraryId: libId, force: false)
+                var daemonIds: [String] = []; var mirroredLocalIds: [String] = []
+                for localId in assetIds {
+                    if let asset = lookupAnyAsset(localId), let dId = await resolveDaemonAssetId(for: asset, libraryId: libId) {
+                        daemonIds.append(dId); mirroredLocalIds.append(localId)
                     }
                 }
-            } else {
-                let res = try await localBackend.localVaultMoveIn(assetIds: assetIds)
-                movedCount = res.movedIn
-            }
+                if !daemonIds.isEmpty {
+                    res = try await rpcBackend.vaultMoveIn(VaultMoveParams(libraryId: libId, assetIds: daemonIds))
+                    usedRealEncryption = true
+                    await localBackend.markAssetsVaulted(mirroredLocalIds, vaulted: true)
+                } else { res = try await localBackend.localVaultMoveIn(assetIds: assetIds) }
+            } else { res = try await localBackend.localVaultMoveIn(assetIds: assetIds) }
+            movedCount = res.movedIn
 
             if let lbId = lightboxAssetId, assetIds.contains(lbId) {
                 closeLightbox()
@@ -321,7 +332,11 @@ public extension AppStore {
             await refreshVaultStatus()
             await refreshVaultItems()
             await refreshAll()
-            showSuccessToast("已加密移入私密保险箱 · \(movedCount) 项")
+            if usedRealEncryption {
+                showSuccessToast("已加密移入私密保险箱 · \(movedCount) 项")
+            } else {
+                showToast("已隐藏至本地私密列表（未连接守护进程，原件未加密）· \(movedCount) 项", isError: true)
+            }
         } catch {
             showToast("移入保险箱失败：\(friendlyVaultError(error))", isError: true)
         }
@@ -374,53 +389,49 @@ public extension AppStore {
         let uniqueIds = Array(Set(assetIds)).filter { !$0.isEmpty }
         guard !uniqueIds.isEmpty else { return }
         let payload: JSONValue = .object(["action": .string("mark_safe")])
-
+        let isRPC = dataSourceMode == .unixSocketRPC
+        let daemonLibId = (!isRPC && rpcConnected) ? daemonBridge.daemonLibraryId : nil
+        var targets: [(localId: String, daemonId: String?)] = []
+        targets.reserveCapacity(uniqueIds.count)
         for id in uniqueIds {
-            if dataSourceMode == .unixSocketRPC {
-                _ = try? await activeClient.assetsUpsertSignal(
-                    AssetsUpsertSignalParams(
-                        assetId: id,
-                        signalType: "exif_extended",
-                        extractorName: "potags_privacy_guard",
-                        extractorVersion: "1",
-                        payloadJson: payload
-                    )
-                )
-            } else {
-                _ = try? await localBackend.assetsUpsertSignal(
-                    AssetsUpsertSignalParams(
-                        assetId: id,
-                        signalType: "exif_extended",
-                        extractorName: "potags_privacy_guard",
-                        extractorVersion: "1",
-                        payloadJson: payload
-                    )
-                )
-                if rpcConnected, let libId = daemonBridge.daemonLibraryId,
-                   let asset = lookupAnyAsset(id),
-                   let daemonId = await resolveDaemonAssetId(for: asset, libraryId: libId) {
-                    _ = try? await rpcBackend.assetsUpsertSignal(
-                        AssetsUpsertSignalParams(
-                            assetId: daemonId,
-                            signalType: "exif_extended",
-                            extractorName: "potags_privacy_guard",
-                            extractorVersion: "1",
-                            payloadJson: payload
-                        )
-                    )
-                    daemonBridge.daemonDetailCache.removeValue(forKey: daemonId)
-                }
+            var dId: String? = nil
+            if let libId = daemonLibId, let asset = lookupAnyAsset(id) {
+                dId = await resolveDaemonAssetId(for: asset, libraryId: libId)
             }
-            vaultState.revealedSensitiveAssetIds.remove(id)
+            targets.append((id, dId))
         }
 
+        let rpc = rpcBackend; let local = localBackend; let active = activeClient
+        var succeeded = 0; var failed = 0
+        await withTaskGroup(of: (String, String?, Bool).self) { group in
+            var idx = 0
+            func enqueue() {
+                guard idx < targets.count else { return }
+                let t = targets[idx]; idx += 1
+                group.addTask {
+                    let p = AssetsUpsertSignalParams(assetId: t.localId, signalType: "exif_extended", extractorName: "potags_privacy_guard", extractorVersion: "1", payloadJson: payload)
+                    do {
+                        if isRPC { _ = try await active.assetsUpsertSignal(p) } else {
+                            _ = try await local.assetsUpsertSignal(p)
+                            if let dId = t.daemonId { _ = try await rpc.assetsUpsertSignal(AssetsUpsertSignalParams(assetId: dId, signalType: "exif_extended", extractorName: "potags_privacy_guard", extractorVersion: "1", payloadJson: payload)) }
+                        }
+                        return (t.localId, t.daemonId, true)
+                    } catch { return (t.localId, t.daemonId, false) }
+                }
+            }
+            for _ in 0..<min(6, targets.count) { enqueue() }
+            for await (localId, dId, ok) in group {
+                if ok { succeeded += 1; vaultState.hideSensitive(localId); if let dId { daemonBridge.daemonDetailCache.removeValue(forKey: dId) } } else { failed += 1 }
+                enqueue()
+            }
+        }
         selectionState.exitMultiSelect()
         await refreshAlbumsAndRoots()
         await refreshAssets()
-        if showInspector {
-            triggerSelectedAssetDetailRefresh()
-        }
-        showSuccessToast("已标记 \(uniqueIds.count) 项为安全")
+        if showInspector { triggerSelectedAssetDetailRefresh() }
+        if failed == 0 { showSuccessToast("已标记 \(succeeded) 项为安全") }
+        else if succeeded > 0 { showToast("已标记 \(succeeded) 项为安全，\(failed) 项失败", isError: true) }
+        else { showToast("标记安全失败（\(failed) 项）", isError: true) }
     }
 
     /// 在本地镜像模式下同步 `potagsd` 的 `smart-documents-receipts` 与 `smart-privacy-review` 信号，使票据与敏感保护即时生效
@@ -451,23 +462,39 @@ public extension AppStore {
         }
         guard !daemonIdsToHydrate.isEmpty else { return }
 
-        var signalsByLocalId: [String: AssetSignal] = [:]
+        var detailsByLocalId: [String: AssetsDetailResult] = [:]
+        var missingPairs: [(daemonId: String, localId: String)] = []
         for pair in daemonIdsToHydrate {
-            guard let detail = try? await rpcBackend.assetsDetail(AssetsDetailParams(assetId: pair.daemonId)),
-                  let sig = detail.signals.first(where: { $0.extractorName == "potags_privacy_guard" }) else {
-                continue
+            if let cached = daemonBridge.daemonDetailCache[pair.daemonId] { detailsByLocalId[pair.localId] = cached }
+            else { missingPairs.append(pair) }
+        }
+        if !missingPairs.isEmpty {
+            let rpc = rpcBackend
+            await withTaskGroup(of: (String, AssetsDetailResult?).self) { group in
+                var idx = 0
+                func enqueue() {
+                    guard idx < missingPairs.count else { return }
+                    let pair = missingPairs[idx]; idx += 1
+                    group.addTask { (pair.localId, try? await rpc.assetsDetail(AssetsDetailParams(assetId: pair.daemonId))) }
+                }
+                for _ in 0..<min(6, missingPairs.count) { enqueue() }
+                for await (localId, detail) in group {
+                    if let detail { recordDaemonDetailPaths(detail); detailsByLocalId[localId] = detail }
+                    enqueue()
+                }
             }
-            recordDaemonDetailPaths(detail)
+        }
+        var signalsByLocalId: [String: AssetSignal] = [:]
+        for (localId, detail) in detailsByLocalId {
+            guard let sig = detail.signals.first(where: { $0.extractorName == "potags_privacy_guard" }) else { continue }
             // 仅保留具备真实 OCR 证据的票据/证件分类，剔除纯视觉猜测把印章/海报误判进「票据与证件」
             let localOCRText: String? = {
-                if let localAsset = lookupAnyAsset(pair.localId),
+                if let localAsset = lookupAnyAsset(localId),
                    let localOCR = localAsset.signals?.first(where: { $0.signalType == "ocr_text" })?.textSummary,
-                   !localOCR.isEmpty {
-                    return localOCR
-                }
+                   !localOCR.isEmpty { return localOCR }
                 return detail.signals.first(where: { $0.signalType == "ocr_text" })?.textSummary
             }()
-            signalsByLocalId[pair.localId] = DocumentAndQRClassifier.sanitizeDaemonPrivacySignal(sig, ocrText: localOCRText)
+            signalsByLocalId[localId] = DocumentAndQRClassifier.sanitizeDaemonPrivacySignal(sig, ocrText: localOCRText)
         }
         guard !signalsByLocalId.isEmpty else { return }
         await localBackend.applyPrivacyGuardSignals(signalsByLocalId)

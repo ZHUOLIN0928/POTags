@@ -46,7 +46,7 @@ impl Engine {
         let src_links = query_rows(&src, "SELECT * FROM album_assets", &[])?;
         drop(src);
 
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         if !db.library_exists(&p.target_library_id)? {
             return Err(anyhow!("LIBRARY_NOT_FOUND"));
         }
@@ -74,6 +74,7 @@ impl Engine {
 
         let (mut imported, mut deduped, mut id_map) = (0i64, 0i64, HashMap::new());
         let (mut new_assets, mut all_files, mut all_sigs) = (Vec::new(), Vec::new(), Vec::new());
+        let mut vault_changed = false;
         for mut asset in src_assets {
             let src_id = str_val(&asset, "asset_id").to_string();
             let src_vaulted = str_val(&asset, "vault_state") == "encrypted_vault";
@@ -84,10 +85,12 @@ impl Engine {
                 deduped += 1;
                 if src_vaulted {
                     tx.prepare_cached(
-                        "UPDATE logical_assets SET vault_state = 'encrypted_vault', updated_at = ?1
+                        "UPDATE logical_assets SET vault_state = 'encrypted_vault', thumb_rel_path = NULL, updated_at = ?1
                          WHERE asset_id = ?2",
                     )?
                     .execute(params![now, canon])?;
+                    crate::db::fts_delete_asset(&tx, &canon)?;
+                    vault_changed = true;
                 }
                 if src_id != canon {
                     tx.prepare_cached(
@@ -120,6 +123,9 @@ impl Engine {
         insert_rows(&tx, "asset_signals", all_sigs, None)?;
         restore_albums(&tx, &src_lib, src_albums, src_links, &id_map)?;
         tx.commit()?;
+        if vault_changed {
+            crate::siglip2_vectors::clear_vector_cache();
+        }
         Ok(json!({
             "attached_library_id": src_lib,
             "imported_assets": imported,
@@ -155,7 +161,7 @@ impl Engine {
         })?;
         let _ = (name, created);
 
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let state: Option<String> = db
             .conn
             .query_row("SELECT merge_state FROM libraries WHERE library_id = ?1", [&p.attached_library_id], |r| r.get(0))
@@ -193,6 +199,18 @@ impl Engine {
             "DELETE FROM albums WHERE origin_library_id = ?1",
             "DELETE FROM fts_asset_search
              WHERE asset_id IN (SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1)",
+            "DELETE FROM analysis_fts_rowid
+             WHERE asset_id IN (SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1)",
+            "DELETE FROM analysis_semantic_vectors
+             WHERE library_id = ?1 OR asset_id IN (SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1)",
+            "DELETE FROM analysis_media_fingerprints
+             WHERE library_id = ?1 OR asset_id IN (SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1)",
+            "DELETE FROM analysis_video_segments
+             WHERE library_id = ?1 OR asset_id IN (SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1)",
+            "DELETE FROM analysis_video_transcripts
+             WHERE library_id = ?1 OR asset_id IN (SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1)",
+            "DELETE FROM analysis_user_tags
+             WHERE asset_id IN (SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1)",
             "DELETE FROM file_instances
              WHERE watch_root_id IN (SELECT root_id FROM watch_roots WHERE library_id = ?1)",
             "DELETE FROM watch_roots WHERE library_id = ?1",
@@ -206,6 +224,7 @@ impl Engine {
             params![p.attached_library_id, Database::now()],
         )?;
         tx.commit()?;
+        crate::siglip2_vectors::clear_vector_cache();
         Ok(json!({ "detached_assets": detached_assets, "detached_albums": detached_albums }))
     }
 }

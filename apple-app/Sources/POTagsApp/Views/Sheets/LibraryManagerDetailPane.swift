@@ -228,10 +228,15 @@ struct LibraryManagerDetailPane: View {
                             let folderName = URL(fileURLWithPath: picked).lastPathComponent
                             onShowToast("正在链接：\(folderName)", false)
                             Task {
-                                await store.mountNewReadOnlyDirectory(path: picked)
+                                let result = await store.mountNewReadOnlyDirectory(path: picked)
                                 await reloadRoots()
                                 isLinkingFolder = false
-                                onShowToast("已链接文件夹：\(folderName)", false)
+                                switch result {
+                                case .success(let msg):
+                                    onShowToast(msg, false)
+                                case .failure(let err):
+                                    onShowToast("链接失败：\(err.localizedDescription)", true)
+                                }
                             }
                         }
                     } label: {

@@ -108,13 +108,27 @@ pub fn hybrid_search_phased(
         acc.add(id, channel, strength);
     }
     if let Some(expr) = fts_expr {
-        let mut fts_hits = fts_rank_ids(conn, library_id, expr, filters, max_candidates)?;
+        let mut fts_hits = match fts_rank_ids(conn, library_id, expr, filters, max_candidates) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[search] FTS5 query failed: {e:#}");
+                Vec::new()
+            }
+        };
         let mut base_strength = 0.92f32;
-        // 若严格多词 AND 交集返回 0 命中（例如“海边 日落”中一词在 FTS、一词靠语义），回退到 OR 由 BM25 排序
-        if fts_hits.is_empty() && expr.contains(" AND ") {
+        // 若严格多词交集返回 0 命中（例如“海边 日落”中一词在 FTS、一词靠语义），回退到宽松 OR 由 BM25 排序
+        if fts_hits.is_empty() {
             if let Some(relaxed) = crate::search_ranking::build_relaxed_fts_query(trimmed) {
-                fts_hits = fts_rank_ids(conn, library_id, &relaxed, filters, max_candidates)?;
-                base_strength = 0.72;
+                if relaxed != expr {
+                    fts_hits = match fts_rank_ids(conn, library_id, &relaxed, filters, max_candidates) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("[search] relaxed FTS5 query failed: {e:#}");
+                            Vec::new()
+                        }
+                    };
+                    base_strength = 0.72;
+                }
             }
         }
         for (rank, id) in fts_hits.into_iter().enumerate() {
@@ -354,19 +368,42 @@ fn hydrate_assets_in_order(
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut map: HashMap<String, Value> = HashMap::new();
+    let mut video_ids: Vec<String> = Vec::new();
     let mut rows = stmt.query(params_from_iter(values))?;
     while let Some(row) = rows.next()? {
-        let mut item = asset_json_from_row(row)?;
+        let item = asset_json_from_row(row)?;
         if let Some(id) = item["asset_id"].as_str().map(str::to_string) {
             if item["media_kind"] == "video" {
-                if let Some(matches) = crate::speech_asr::resolve_video_matches(conn, &id, query, query_vec) {
-                    if let Some(obj) = item.as_object_mut() {
-                        obj.insert("matched_segment".into(), matches.primary);
-                        obj.insert("matched_segments".into(), Value::Array(matches.jumps));
-                    }
-                }
+                video_ids.push(id.clone());
             }
             map.insert(id, item);
+        }
+    }
+    if !video_ids.is_empty() {
+        let mut video_hits = batch_load_video_matches(conn, library_id, &video_ids, query);
+        for id in video_ids {
+            let matched = video_hits.remove(&id).or_else(|| {
+                #[cfg(target_os = "macos")]
+                if let Some(qvec) = query_vec {
+                    if let Ok(Some((s, e, score))) =
+                        crate::video_analysis::best_matching_segment(conn, &id, qvec)
+                    {
+                        if e >= s && score.is_finite() {
+                            return Some((
+                                serde_json::json!({ "start_ms": s, "end_ms": e, "source": "video_semantic", "score": (score * 1000.0).round() / 1000.0 }),
+                                vec![serde_json::json!({ "start_ms": s, "end_ms": e, "seek_ms": s, "source": "video_semantic" })],
+                            ));
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = query_vec;
+                None
+            });
+            if let (Some((primary, jumps)), Some(obj)) = (matched, map.get_mut(&id).and_then(Value::as_object_mut)) {
+                obj.insert("matched_segment".into(), primary);
+                obj.insert("matched_segments".into(), Value::Array(jumps));
+            }
         }
     }
     let mut items: Vec<Value> = ranked
@@ -381,4 +418,87 @@ fn hydrate_assets_in_order(
         .collect();
     attach_primary_abs_paths(conn, &mut items)?;
     Ok(items)
+}
+
+fn batch_load_video_matches(
+    conn: &Connection,
+    library_id: &str,
+    video_ids: &[String],
+    query: &str,
+) -> HashMap<String, (Value, Vec<Value>)> {
+    let strip_low = |text: &str| -> String {
+        text.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).flat_map(char::to_lowercase).collect()
+    };
+    let mut terms = Vec::new();
+    for raw in query.split_whitespace() {
+        let cleaned = strip_low(raw);
+        let t = cleaned.trim();
+        if t.is_empty() { continue; }
+        terms.push(t.to_string());
+        let cjk: Vec<char> = t.chars().filter(|c| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{323af}')).collect();
+        if cjk.len() >= 4 && cjk.len() == t.chars().count() {
+            for win in cjk.windows(2).take(8) {
+                let bg: String = win.iter().collect();
+                if !terms.contains(&bg) { terms.push(bg); }
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    let Ok(ids_json) = serde_json::to_string(video_ids) else { return out; };
+    if terms.is_empty() { return out; }
+    let mut hits_by_id: HashMap<String, Vec<((bool, usize), u64, u64, u64, &'static str, String)>> = HashMap::new();
+    let push_hit = |list: &mut Vec<((bool, usize), u64, u64, u64, &'static str, String)>, item: ((bool, usize), u64, u64, u64, &'static str, String)| {
+        if let Some(i) = list.iter().position(|h| h.3 == item.3) {
+            if list[i].0 >= item.0 { return; }
+            list.remove(i);
+        }
+        let pos = list.partition_point(|h| h.0 >= item.0);
+        if pos < 5 { list.insert(pos, item); list.truncate(5); }
+    };
+    if let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT t.asset_id, t.start_ms, t.end_ms, t.text FROM analysis_video_transcripts t
+         JOIN logical_assets a ON a.asset_id = t.asset_id AND a.origin_library_id = t.library_id
+         WHERE t.library_id = ?2 AND t.asset_id IN (SELECT value FROM json_each(?1))
+           AND a.is_deleted = 0 AND a.vault_state = 'none' AND a.media_kind = 'video'
+           AND t.start_ms >= 0 AND t.end_ms >= t.start_ms ORDER BY t.asset_id ASC, t.segment_idx ASC",
+    ) {
+        if let Ok(mut rows) = stmt.query(rusqlite::params![ids_json, library_id]) {
+            while let Ok(Some(row)) = rows.next() {
+                let (Ok(aid), Ok(s), Ok(e), Ok(text)) = (row.get::<_, String>(0), row.get::<_, u64>(1), row.get::<_, u64>(2), row.get::<_, String>(3)) else { continue; };
+                let norm = strip_low(&text);
+                let compact: String = norm.chars().filter(|c| !c.is_whitespace()).collect();
+                let cnt = terms.iter().filter(|t| norm.contains(t.as_str()) || compact.contains(t.as_str())).count();
+                if cnt > 0 { push_hit(hits_by_id.entry(aid).or_default(), ((true, cnt), s, e, s, "asr_transcript", text)); }
+            }
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT s.asset_id, s.start_ms, s.end_ms, s.keyframe_ms, s.ocr_text, s.objects_json FROM analysis_video_segments s
+         JOIN logical_assets a ON a.asset_id = s.asset_id AND a.origin_library_id = s.library_id
+         WHERE s.library_id = ?2 AND s.asset_id IN (SELECT value FROM json_each(?1))
+           AND a.is_deleted = 0 AND a.vault_state = 'none' AND a.media_kind = 'video'
+           AND s.start_ms >= 0 AND s.end_ms >= s.start_ms ORDER BY s.asset_id ASC, s.segment_idx ASC",
+    ) {
+        if let Ok(mut rows) = stmt.query(rusqlite::params![ids_json, library_id]) {
+            while let Ok(Some(row)) = rows.next() {
+                let (Ok(aid), Ok(s), Ok(e), Ok(ocr), Ok(objs)) = (row.get::<_, String>(0), row.get::<_, u64>(1), row.get::<_, u64>(2), row.get::<_, String>(4), row.get::<_, String>(5)) else { continue; };
+                if hits_by_id.get(&aid).is_some_and(|v| v.len() >= 5) { continue; }
+                let hay = strip_low(&format!("{ocr} {objs}"));
+                let cnt = terms.iter().filter(|t| hay.contains(t.as_str())).count();
+                if cnt > 0 {
+                    let seek = row.get::<_, u64>(3).ok().filter(|ms| (s..e).contains(ms)).unwrap_or(s);
+                    let snippet = if ocr.is_empty() { objs } else { ocr };
+                    push_hit(hits_by_id.entry(aid).or_default(), ((false, cnt), s, e, seek, "video_ocr_object", snippet));
+                }
+            }
+        }
+    }
+    for (aid, list) in hits_by_id {
+        if let Some(first) = list.first() {
+            let primary = serde_json::json!({ "start_ms": first.1, "end_ms": first.2, "source": first.4, "snippet": first.5 });
+            let jumps = list.iter().map(|h| serde_json::json!({ "source": h.4, "start_ms": h.1, "end_ms": h.2, "seek_ms": h.3 })).collect();
+            out.insert(aid, (primary, jumps));
+        }
+    }
+    out
 }

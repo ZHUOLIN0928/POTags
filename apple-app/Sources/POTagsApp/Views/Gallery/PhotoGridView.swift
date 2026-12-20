@@ -29,6 +29,7 @@ public struct PhotoGridView: View {
     @ViewState private var marqueeSuppressed: Bool = false
     @ViewState private var isNativeDragLocked: Bool = false
     @ViewState private var marqueeBaseSelection: Set<String> = []
+    @ViewState private var lastMarqueeIds: Set<String> = []
     @ViewState private var isSearchOrbExpanded: Bool = false
     @ViewState private var displayedGridLimit: Int = 400
     @FocusState private var isGridFocused: Bool
@@ -142,7 +143,7 @@ public struct PhotoGridView: View {
                                             preferences: store.preferences, isViewingUserAlbum: isViewingUserAlbum,
                                             isViewingPerson: currentPersonId != nil, isViewingPrivacyReview: isPrivacyReviewView,
                                             isCompactCell: isCompactCell,
-                                            isSensitiveProtected: blurEnabled && item.isSensitiveBlurred && !vaultState.isSensitiveRevealed(item.assetId),
+                                            isSensitiveFlagged: blurEnabled && item.isSensitiveBlurred, vaultState: vaultState,
                                             searchMatch: activeSearchMatches?[item.assetId],
                                             dragFileURLsProvider: { dragURLs(for: item) },
                                             onDragInteractionActive: { handleDragInteractionActive($0) },
@@ -236,7 +237,7 @@ public struct PhotoGridView: View {
                     .onChange(of: store.preferences.groupByMonth) { _, enabled in if !enabled { stickyHeaderState.reset() } }
                     .onChange(of: store.selection) { _, _ in stickyHeaderState.reset(); anchorTracker.reset() }
                     .onChange(of: store.selectionState.primarySelectedAssetId) { _, newId in
-                        guard let newId, !store.isLightboxOpen else { return }
+                        guard let newId, !store.isLightboxOpen, marqueeStart == nil else { return }
                         if let idx = store.assetIndexById[newId], idx >= displayedGridLimit {
                             displayedGridLimit = min(store.gridItems.count, idx + 200)
                         }
@@ -309,7 +310,7 @@ public struct PhotoGridView: View {
     }
 
     private func cancelMarquee() {
-        marqueeStart = nil; marqueeOverlay.rect = nil; marqueeSuppressed = false; marqueeBaseSelection.removeAll()
+        marqueeStart = nil; marqueeOverlay.rect = nil; marqueeSuppressed = false; marqueeBaseSelection.removeAll(); lastMarqueeIds.removeAll()
     }
 
     private var marqueeSelectionGesture: some Gesture {
@@ -319,35 +320,26 @@ public struct PhotoGridView: View {
                 let items = store.gridItems
                 if marqueeStart == nil && !marqueeSuppressed {
                     layoutMetrics.columnCount = max(2, Int((layoutMetrics.gridWidth + 2) / (store.gridItemSize + 2)))
-                    // O(1) 数学命中检测：起手落在已选照片上立即让位给原图多文件拖拽，绝不清空多选态
                     if let hitIdx = layoutMetrics.index(at: value.startLocation, itemCount: items.count),
-                       store.selectionState.isSelected(items[hitIdx].assetId) {
-                        marqueeSuppressed = true
-                        return
-                    }
+                       store.selectionState.isSelected(items[hitIdx].assetId) { marqueeSuppressed = true; return }
                     marqueeStart = value.startLocation
-                    let shift = NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false
-                    let cmd = NSApp.currentEvent?.modifierFlags.contains(.command) ?? false
-                    marqueeBaseSelection = (shift || cmd) ? store.selectionState.selectedAssetIds : []
+                    let flags = NSApp.currentEvent?.modifierFlags ?? []
+                    marqueeBaseSelection = (flags.contains(.shift) || flags.contains(.command)) ? store.selectionState.selectedAssetIds : []
+                    lastMarqueeIds = marqueeBaseSelection.isEmpty ? store.selectionState.selectedAssetIds : []
                 }
                 guard !marqueeSuppressed, let start = marqueeStart else { return }
                 let cur = value.location
                 let box = CGRect(x: min(start.x, cur.x), y: min(start.y, cur.y), width: abs(cur.x - start.x), height: abs(cur.y - start.y))
                 marqueeOverlay.rect = box
-
-                // O(K) 坐标算术框选：仅遍历实际落入选框内的行列，零字典全表扫描
-                var next = marqueeBaseSelection
-                for idx in layoutMetrics.indices(intersecting: box, itemCount: items.count) {
-                    next.insert(items[idx].assetId)
+                let inBox = Set(layoutMetrics.indices(intersecting: box, itemCount: items.count).map { items[$0].assetId })
+                let added = inBox.filter { !lastMarqueeIds.contains($0) && !marqueeBaseSelection.contains($0) }
+                let removed = lastMarqueeIds.filter { !inBox.contains($0) && !marqueeBaseSelection.contains($0) }
+                if !added.isEmpty || !removed.isEmpty {
+                    store.selectionState.applyMarqueeDelta(added: Array(added), removed: Array(removed), primaryFallback: added.first ?? marqueeBaseSelection.first)
                 }
-                if store.selectionState.selectedAssetIds != next {
-                    store.selectionState.selectedAssetIds = next
-                    if let first = next.first { store.selectionState.primarySelectedAssetId = first }
-                }
+                lastMarqueeIds = inBox
             }
-            .onEnded { _ in
-                cancelMarquee()
-            }
+            .onEnded { _ in cancelMarquee() }
     }
 
     private func dragURLs(for item: AssetGridItem) -> [URL] { resolvePhotoGridDragURLs(for: item, store: store) }

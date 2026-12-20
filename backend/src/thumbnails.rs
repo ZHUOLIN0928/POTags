@@ -73,7 +73,10 @@ fn decode_source(source_path: &Path) -> Option<DynamicImage> {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if matches!(ext.as_str(), "mov" | "mp4" | "m4v") {
+    if matches!(
+        ext.as_str(),
+        "mov" | "mp4" | "m4v" | "mkv" | "avi" | "webm" | "3gp" | "mts" | "m2ts" | "ts" | "flv" | "wmv"
+    ) {
         let time_ms = crate::video_io::probe(source_path)
             .map(|p| (p.duration_ms / 7).min(2_000))
             .unwrap_or(0);

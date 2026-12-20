@@ -162,9 +162,9 @@ pub(crate) fn parse_kdf_costs(spec: &str) -> Result<(u32, u32, u32)> {
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| anyhow!("CRYPTO_AUTH_FAILED"))?;
     if nums.next().is_some()
-        || !(8..=524_288).contains(&m_cost)
-        || !(1..=32).contains(&t_cost)
-        || !(1..=16).contains(&p_cost)
+        || !(8..=262_144).contains(&m_cost)
+        || !(1..=16).contains(&t_cost)
+        || !(1..=8).contains(&p_cost)
     {
         return Err(anyhow!("CRYPTO_AUTH_FAILED"));
     }
@@ -226,7 +226,18 @@ pub(crate) fn safe_unpack_tar_reader<R: Read>(reader: R, restore_dir: &Path) -> 
         if unsafe_path {
             return Err(anyhow!("INVALID_PARAMS"));
         }
-        let dest = restore_dir.join(&rel);
+        let mut cur = restore_dir.to_path_buf();
+        for comp in rel.components() {
+            if let Component::Normal(part) = comp {
+                cur.push(part);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(anyhow!("INVALID_PARAMS"));
+                    }
+                }
+            }
+        }
+        let dest = cur;
         fs::create_dir_all(dest.parent().unwrap_or(restore_dir))?;
         io::copy(&mut entry, &mut File::create(&dest)?).map_err(|e| {
             if e.to_string().contains("CRYPTO_AUTH_FAILED") {
@@ -244,7 +255,25 @@ pub(crate) fn safe_rel_path(rel: &str) -> PathBuf {
     let out: PathBuf = Path::new(&normalized)
         .components()
         .filter_map(|c| match c {
-            Component::Normal(part) => Some(part),
+            Component::Normal(part) => {
+                let raw = part.to_string_lossy();
+                let cleaned: String = raw
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_control() || matches!(ch, ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                            '_'
+                        } else {
+                            ch
+                        }
+                    })
+                    .collect();
+                let trimmed = cleaned.trim_end_matches(|ch| ch == '.' || ch == ' ');
+                if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+                    Some(PathBuf::from("_"))
+                } else {
+                    Some(PathBuf::from(trimmed))
+                }
+            }
             _ => None,
         })
         .collect();

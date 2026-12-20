@@ -10,12 +10,14 @@ public struct PersonConfirmMoreSheetView: View {
     let personId: String
 
     @ViewState private var isLoading: Bool = true
+    @ViewState private var loadError: String?
     @ViewState private var candidates: [FaceReviewCandidate] = []
     @ViewState private var currentIndex: Int = 0
     @ViewState private var confirmedCount: Int = 0
     @ViewState private var rejectedCount: Int = 0
     @ViewState private var isSubmitting: Bool = false
     @ViewState private var previewImage: CGImage?
+    @ViewState private var backdropImage: CGImage?
 
     private var personName: String {
         store.people.first(where: { $0.personId == personId })?.name ?? "该人物"
@@ -57,13 +59,19 @@ public struct PersonConfirmMoreSheetView: View {
         .preferredColorScheme(.dark)
         .task(id: personId) {
             isLoading = true
-            candidates = await store.fetchPersonReviewCandidates(personId: personId)
+            loadError = nil
+            previewImage = nil
+            backdropImage = nil
+            let result = await store.fetchPersonReviewCandidates(personId: personId)
+            guard !Task.isCancelled else { return }
+            candidates = result.candidates
+            loadError = result.errorMessage
             currentIndex = 0
             isLoading = false
-            await loadPreviewForCurrent()
         }
-        .onChange(of: currentIndex) { _, _ in
-            Task { await loadPreviewForCurrent() }
+        .task(id: currentCandidate?.assetId ?? "") {
+            guard !isLoading else { return }
+            await loadPreviewForCurrent()
         }
     }
 
@@ -71,15 +79,16 @@ public struct PersonConfirmMoreSheetView: View {
     private var ambientBackdrop: some View {
         ZStack {
             Color(hex: 0x121216)
-            if let previewImage {
-                Image(decorative: previewImage, scale: 1.0)
+            if let backdropImage {
+                Image(decorative: backdropImage, scale: 1.0)
                     .resizable()
                     .scaledToFill()
                     .frame(width: 640, height: 700)
-                    .blur(radius: 48)
+                    .blur(radius: 28)
                     .saturation(1.45)
                     .brightness(-0.08)
                     .opacity(0.78)
+                    .drawingGroup()
                     .clipped()
             }
             LinearGradient(
@@ -230,15 +239,20 @@ public struct PersonConfirmMoreSheetView: View {
 
     private var doneStateView: some View {
         let subtitle: String = {
+            if let loadError { return loadError }
             if !store.rpcConnected { return "本地引擎未连接" }
             if confirmedCount > 0 || rejectedCount > 0 {
                 return "已确认 \(confirmedCount) 张 · 排除 \(rejectedCount) 张"
             }
             return ""
         }()
+        let title: String = {
+            if loadError != nil { return "加载待确认照片失败" }
+            return confirmedCount > 0 || rejectedCount > 0 ? "复核完成" : "暂无待确认照片"
+        }()
         return POTagsEmptyStateView(
-            symbol: "person.crop.circle.badge.checkmark",
-            title: confirmedCount > 0 || rejectedCount > 0 ? "复核完成" : "暂无待确认照片",
+            symbol: loadError != nil ? "exclamationmark.triangle" : "person.crop.circle.badge.checkmark",
+            title: title,
             subtitle: subtitle
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -262,13 +276,25 @@ public struct PersonConfirmMoreSheetView: View {
     private func loadPreviewForCurrent() async {
         guard let candidate = currentCandidate, let path = candidate.absPath else {
             previewImage = nil
+            backdropImage = nil
             return
         }
-        previewImage = await ThumbnailCache.shared.thumbnail(
+        let targetId = candidate.assetId
+        async let mainImg = ThumbnailCache.shared.thumbnail(
             for: path,
             mediaKind: .photo,
             maxPixelSize: 960,
             priority: .visible
         )
+        async let tinyImg = ThumbnailCache.shared.thumbnail(
+            for: path,
+            mediaKind: .photo,
+            maxPixelSize: 96,
+            priority: .visible
+        )
+        let (stage, bg) = await (mainImg, tinyImg)
+        guard !Task.isCancelled, currentCandidate?.assetId == targetId else { return }
+        previewImage = stage
+        backdropImage = bg ?? stage
     }
 }

@@ -37,7 +37,7 @@ impl StreamingRootScanner {
         }
         let mut dir_queue = VecDeque::new();
         for dir in remaining_dirs {
-            if dir.is_dir() {
+            if std::fs::symlink_metadata(&dir).map(|m| m.is_dir()).unwrap_or(false) {
                 dir_queue.push_back(dir);
             }
         }
@@ -187,7 +187,8 @@ pub(crate) fn parse_exif_fast(path: &Path, head: &[u8]) -> Option<Exif> {
         return None;
     }
     let file = File::open(path).ok()?;
-    Reader::new().read_from_container(&mut BufReader::new(file)).ok()
+    let limited = file.take(8 * 1024 * 1024);
+    Reader::new().read_from_container(&mut BufReader::new(limited)).ok()
 }
 
 fn parse_png_dims(head: &[u8]) -> Option<(u32, u32)> {

@@ -36,7 +36,7 @@ public extension AppStore {
             "action": .string("add"),
             "tags": .array([.string(tag)])
         ])
-        let suggestions = await performUserTagMutation(asset: asset, payload: payload)
+        let suggestions = await performUserTagMutation(asset: asset, payload: payload).suggestions
         if !suggestions.isEmpty {
             showToast("已添加「\(tag)」· 发现 \(suggestions.count) 张视觉相似照片")
         } else {
@@ -125,35 +125,105 @@ public extension AppStore {
             "tags": .array([.string(tag)])
         ])
         var applied = 0
+        var failed = 0
         var latestSuggestionsCount = 0
         for id in assetIds {
             guard let asset = assetSummary(for: id) else { continue }
-            let suggestions = await performUserTagMutation(asset: asset, payload: payload)
-            applied += 1
-            if !suggestions.isEmpty { latestSuggestionsCount = suggestions.count }
+            let result = await performUserTagMutation(asset: asset, payload: payload, coalesceSideEffects: true)
+            if result.succeeded {
+                applied += 1
+                if !result.suggestions.isEmpty { latestSuggestionsCount = result.suggestions.count }
+            } else {
+                failed += 1
+            }
         }
-        guard applied > 0 else { return }
-        if latestSuggestionsCount > 0 {
-            showToast("已为 \(applied) 项贴上「\(tag)」· 发现 \(latestSuggestionsCount) 张相似照片")
-        } else {
-            showToast("已为 \(applied) 项贴上标签「\(tag)」")
+        if applied > 0 {
+            if dataSourceMode != .unixSocketRPC {
+                await analysisCache.flush()
+            }
+            if dataSourceMode == .unixSocketRPC || showInspector {
+                triggerSelectedAssetDetailRefresh()
+            }
+        }
+        if applied == 0 && failed > 0 {
+            showToast("添加标签失败（\(failed) 项）", isError: true)
+        } else if failed > 0 {
+            showToast("已为 \(applied) 项贴上「\(tag)」，\(failed) 项失败", isError: true)
+        } else if applied > 0 {
+            if latestSuggestionsCount > 0 {
+                showToast("已为 \(applied) 项贴上「\(tag)」· 发现 \(latestSuggestionsCount) 张相似照片")
+            } else {
+                showToast("已为 \(applied) 项贴上标签「\(tag)」")
+            }
         }
     }
 
-    /// 批量收藏多选照片
+    /// 批量收藏多选照片（完整支持 `.unixSocketRPC` 与本地模式，诚实回报成功与失败计数）
     func batchFavoriteAssets(_ assetIds: [String]) async {
-        guard dataSourceMode != .unixSocketRPC, !assetIds.isEmpty else { return }
-        var changed = 0
-        for id in assetIds {
-            guard let asset = assetSummary(for: id), !asset.isFavorite else { continue }
-            await toggleFavorite(assetId: id)
-            changed += 1
+        guard !assetIds.isEmpty else { return }
+        let toFavorite = Array(Set(assetIds)).filter { id in
+            guard let asset = assetSummary(for: id) else { return false }
+            return !asset.isFavorite
         }
-        if changed > 0 {
-            showToast("已收藏 \(changed) 项照片")
-        } else {
+        guard !toFavorite.isEmpty else {
             showToast("所选照片已在个人收藏中")
+            return
         }
+
+        if dataSourceMode == .unixSocketRPC {
+            let source = currentSource
+            let rpc = rpcBackend
+            var succeededIds: [String] = []
+            var failedCount = 0
+            await withTaskGroup(of: (String, Bool).self) { group in
+                var nextIndex = 0
+                func enqueueNext() {
+                    guard nextIndex < toFavorite.count else { return }
+                    let id = toFavorite[nextIndex]; nextIndex += 1
+                    group.addTask {
+                        do {
+                            _ = try await rpc.assetsUpdate(AssetsUpdateParams(assetId: id, isFavorite: true))
+                            return (id, true)
+                        } catch {
+                            return (id, false)
+                        }
+                    }
+                }
+                for _ in 0..<min(6, toFavorite.count) { enqueueNext() }
+                for await (id, ok) in group {
+                    if ok { succeededIds.append(id) } else { failedCount += 1 }
+                    enqueueNext()
+                }
+            }
+            guard currentSource == source else { return }
+            if !succeededIds.isEmpty {
+                for id in succeededIds {
+                    if let idx = assetIndexById[id], idx < assets.count {
+                        assets[idx].isFavorite = true
+                        if idx < gridItems.count { gridItems[idx].isFavorite = true }
+                    }
+                    if let cIdx = cachedAllAssetIndexById[id], cIdx < cachedAllAssets.count {
+                        cachedAllAssets[cIdx].isFavorite = true
+                    }
+                    if let detail = selectionState.validDetail(for: id) {
+                        var updated = detail.asset; updated.isFavorite = true
+                        selectionState.selectedAssetDetail = AssetsDetailResult(asset: updated, files: detail.files, signals: detail.signals)
+                    }
+                }
+                await refreshAlbumsAndRoots()
+            }
+            if failedCount == 0 {
+                showToast("已收藏 \(succeededIds.count) 项照片")
+            } else if succeededIds.isEmpty {
+                showToast("收藏失败（\(failedCount) 项）", isError: true)
+            } else {
+                showToast("已收藏 \(succeededIds.count) 项照片，\(failedCount) 项失败", isError: true)
+            }
+            return
+        }
+
+        for id in toFavorite { await toggleFavorite(assetId: id) }
+        showToast("已收藏 \(toFavorite.count) 项照片")
     }
 
     /// 重复照片分组一键勾选非推荐副本（进入多选态，零删除原图，方便用户复核后批量导出/整理）
@@ -192,11 +262,39 @@ public extension AppStore {
     }
 
     @discardableResult
-    private func performUserTagMutation(asset: AssetSummary, payload: JSONValue) async -> [SuggestedConceptMatch] {
+    private func performUserTagMutation(
+        asset: AssetSummary,
+        payload: JSONValue,
+        coalesceSideEffects: Bool = false
+    ) async -> (suggestions: [SuggestedConceptMatch], succeeded: Bool) {
         var collectedSuggestions: [SuggestedConceptMatch] = []
 
         if dataSourceMode == .unixSocketRPC {
-            if let res = try? await activeClient.assetsUpsertSignal(
+            do {
+                let res = try await activeClient.assetsUpsertSignal(
+                    AssetsUpsertSignalParams(
+                        assetId: asset.assetId,
+                        signalType: "exif_extended",
+                        extractorName: "user_tags",
+                        extractorVersion: "1",
+                        payloadJson: payload
+                    )
+                )
+                collectedSuggestions = parseSuggestedMatches(from: res.userTags)
+                if !coalesceSideEffects { triggerSelectedAssetDetailRefresh() }
+                if !collectedSuggestions.isEmpty {
+                    daemonBridge.suggestedMatchesByAssetId[asset.assetId] = collectedSuggestions
+                }
+                return (collectedSuggestions, true)
+            } catch {
+                return ([], false)
+            }
+        }
+
+        // 1. 写入本地状态机并更新内存资产信号与缓存
+        var localSucceeded = true
+        do {
+            _ = try await localBackend.assetsUpsertSignal(
                 AssetsUpsertSignalParams(
                     assetId: asset.assetId,
                     signalType: "exif_extended",
@@ -204,30 +302,14 @@ public extension AppStore {
                     extractorVersion: "1",
                     payloadJson: payload
                 )
-            ) {
-                collectedSuggestions = parseSuggestedMatches(from: res.userTags)
-            }
-            triggerSelectedAssetDetailRefresh()
-            if !collectedSuggestions.isEmpty {
-                daemonBridge.suggestedMatchesByAssetId[asset.assetId] = collectedSuggestions
-            }
-            return collectedSuggestions
-        }
-
-        // 1. 写入本地状态机并更新内存资产信号与缓存
-        _ = try? await localBackend.assetsUpsertSignal(
-            AssetsUpsertSignalParams(
-                assetId: asset.assetId,
-                signalType: "exif_extended",
-                extractorName: "user_tags",
-                extractorVersion: "1",
-                payloadJson: payload
             )
-        )
-        if let updatedDetail = try? await localBackend.assetsDetail(AssetsDetailParams(assetId: asset.assetId)) {
+        } catch {
+            localSucceeded = false
+        }
+        if localSucceeded, let updatedDetail = try? await localBackend.assetsDetail(AssetsDetailParams(assetId: asset.assetId)) {
             if let userSig = updatedDetail.signals.first(where: { $0.extractorName == "user_tags" }) {
                 patchLocalUserTagsSignal(assetId: asset.assetId, signal: userSig)
-                await persistUserTagSignalToDisk(assetId: asset.assetId, signal: userSig)
+                await persistUserTagSignalToDisk(assetId: asset.assetId, signal: userSig, flushImmediately: !coalesceSideEffects)
             }
             if let existing = selectionState.validDetail(for: asset.assetId) {
                 let merged = mergeUpdatedUserTags(into: existing, from: updatedDetail.signals)
@@ -257,10 +339,8 @@ public extension AppStore {
             }
         }
 
-        if showInspector {
-            triggerSelectedAssetDetailRefresh()
-        }
-        return collectedSuggestions
+        if !coalesceSideEffects && showInspector { triggerSelectedAssetDetailRefresh() }
+        return (collectedSuggestions, localSucceeded)
     }
 
     internal func parseSuggestedMatches(from userTagsResult: JSONValue?) -> [SuggestedConceptMatch] {
@@ -350,7 +430,7 @@ public extension AppStore {
         return AssetsDetailResult(asset: existing.asset, files: existing.files, signals: sigs)
     }
 
-    private func persistUserTagSignalToDisk(assetId: String, signal: AssetSignal) async {
+    private func persistUserTagSignalToDisk(assetId: String, signal: AssetSignal, flushImmediately: Bool = true) async {
         guard let path = allFilePathMap[assetId] ?? localFilePathMap[assetId] else { return }
         let obj = signal.payloadJson?.objectValue
         let record = CachedUserTagRecord(
@@ -361,6 +441,6 @@ public extension AppStore {
         let keys = await analysisCache.batchResolveFileKeys(for: [path])
         let fileKey = keys[path] ?? path
         await analysisCache.setUserTagRecord(record, for: fileKey)
-        await analysisCache.flush()
+        if flushImmediately { await analysisCache.flush() }
     }
 }

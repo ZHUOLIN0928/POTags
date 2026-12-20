@@ -8,7 +8,10 @@ use serde_json::json;
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Mutex, OnceLock,
+    },
     time::Duration,
 };
 use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
@@ -34,6 +37,9 @@ static VISION_SLOT: ModelSlot<VisionEngine> = ModelSlot::new();
 static VISION_CPU_SLOT: ModelSlot<VisionEngine> = ModelSlot::new();
 static TEXT_SLOT: ModelSlot<TextEngine> = ModelSlot::new();
 static TEXT_QUERY_CACHE: OnceLock<Mutex<VecDeque<(String, Vec<f32>)>>> = OnceLock::new();
+static COREML_CONSECUTIVE_FULL_FAILS: AtomicUsize = AtomicUsize::new(0);
+static COREML_CIRCUIT_OPEN: AtomicBool = AtomicBool::new(false);
+const COREML_CIRCUIT_THRESHOLD: usize = 3;
 const TEXT_CACHE_CAP: usize = 256;
 
 fn siglip2_file(filename: &str) -> PathBuf {
@@ -79,13 +85,21 @@ pub fn force_unload() -> usize {
 
 pub fn embed_image(preview: &RgbImage) -> Result<Vec<f32>> {
     let input = preprocess_vit_224(preview);
+    if COREML_CIRCUIT_OPEN.load(Ordering::Relaxed) {
+        return VISION_CPU_SLOT.with_model(load_vision_cpu, |cpu| run_vision_single(cpu, input));
+    }
     let mut already_cpu = false;
     let primary = VISION_SLOT.with_model(load_vision, |engine| {
         already_cpu = engine.is_cpu_only;
         run_vision_single(engine, input.clone())
     });
     match primary {
-        Ok(vec) => Ok(vec),
+        Ok(vec) => {
+            if !already_cpu {
+                COREML_CONSECUTIVE_FULL_FAILS.store(0, Ordering::Relaxed);
+            }
+            Ok(vec)
+        }
         Err(err) if already_cpu => Err(err),
         Err(err) => {
             eprintln!("[siglip2] 视觉主会话推理失败，回退 CPU INT8 重试: {err:#}");
@@ -103,18 +117,42 @@ pub fn embed_images_batch(tensors: &[&[f32]]) -> Result<Vec<Option<Vec<f32>>>> {
     let mut results: Vec<Option<Vec<f32>>> = vec![None; tensors.len()];
     let mut failed: Vec<(usize, String)> = Vec::new();
     let mut already_cpu = false;
-    let primary_err = VISION_SLOT
-        .with_model(load_vision, |engine| {
-            already_cpu = engine.is_cpu_only;
+    let primary_err = if COREML_CIRCUIT_OPEN.load(Ordering::Relaxed) {
+        already_cpu = true;
+        let mut first_cpu_err: Option<String> = None;
+        VISION_CPU_SLOT.with_model(load_vision_cpu, |cpu| {
             for (idx, t) in tensors.iter().enumerate() {
-                match run_vision_single(engine, t.to_vec()) {
+                match run_vision_single(cpu, t.to_vec()) {
                     Ok(vec) => results[idx] = Some(vec),
-                    Err(err) => failed.push((idx, err.to_string())),
+                    Err(err) if first_cpu_err.is_none() => first_cpu_err = Some(err.to_string()),
+                    Err(_) => {}
                 }
             }
             Ok(())
-        })
-        .err();
+        })?;
+        if let Some(err) = first_cpu_err {
+            eprintln!("[siglip2] CPU 视觉推理存在失败项，示例: {err}");
+        }
+        return Ok(results);
+    } else {
+        VISION_SLOT
+            .with_model(load_vision, |engine| {
+                already_cpu = engine.is_cpu_only;
+                for (idx, t) in tensors.iter().enumerate() {
+                    match run_vision_single(engine, t.to_vec()) {
+                        Ok(vec) => results[idx] = Some(vec),
+                        Err(err) => failed.push((idx, err.to_string())),
+                    }
+                }
+                Ok(())
+            })
+            .err()
+    };
+
+    let coreml_all_failed = !already_cpu && failed.len() == tensors.len();
+    if !already_cpu && primary_err.is_none() && results.iter().any(Option::is_some) {
+        COREML_CONSECUTIVE_FULL_FAILS.store(0, Ordering::Relaxed);
+    }
 
     let retry_indices: Vec<usize> = if let Some(err) = primary_err {
         eprintln!(
@@ -145,6 +183,15 @@ pub fn embed_images_batch(tensors: &[&[f32]]) -> Result<Vec<Option<Vec<f32>>>> {
     });
     match cpu_res {
         Ok(()) => {
+            if coreml_all_failed && recovered > 0 {
+                let fails = COREML_CONSECUTIVE_FULL_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+                if fails >= COREML_CIRCUIT_THRESHOLD
+                    && !COREML_CIRCUIT_OPEN.swap(true, Ordering::Relaxed)
+                {
+                    let _ = VISION_SLOT.force_unload();
+                    eprintln!("[siglip2] CoreML 连续 3 批全败，当前会话已自动熔断直切 CPU INT8");
+                }
+            }
             let tail = first_cpu_err.map(|e| format!("，剩余失败示例: {e}")).unwrap_or_default();
             eprintln!("[siglip2] CPU INT8 回退完成: 恢复 {}/{} 张{tail}", recovered, retry_indices.len());
             Ok(results)

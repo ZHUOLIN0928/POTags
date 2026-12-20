@@ -71,11 +71,17 @@ fn redact(mut asset: Value) -> Value {
                             | "quality_score"
                             | "aesthetic_score"
                     )
-                ) && signal["extractor_name"].as_str() != Some("potags-analysis-v2")
+                ) && !matches!(
+                    signal["extractor_name"].as_str(),
+                    Some("potags-analysis-v2" | "potags_privacy_guard")
+                )
             });
             for signal in signals {
                 if let Some(signal_obj) = signal.as_object_mut() {
                     signal_obj.remove("payload_json");
+                    if signal_obj.get("extractor_name").and_then(Value::as_str) == Some("user_tags") {
+                        signal_obj.remove("text_summary");
+                    }
                 }
             }
         }
@@ -236,6 +242,46 @@ fn handle_line(engine: &Engine, line: &str) -> Option<Value> {
     }
 }
 
+const MAX_STDIN_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_line_capped<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut overflow = false;
+    let mut saw_any = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(saw_any.then_some(!overflow));
+        }
+        saw_any = true;
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !overflow {
+                if buf.len() + pos > limit {
+                    overflow = true;
+                } else {
+                    buf.extend_from_slice(&available[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            return Ok(Some(!overflow));
+        }
+        let chunk_len = available.len();
+        if !overflow {
+            if buf.len() + chunk_len > limit {
+                overflow = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(chunk_len);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let path = std::env::var("POTAGS_DB").unwrap_or_else(|_| {
@@ -249,16 +295,31 @@ async fn main() -> Result<()> {
         std::thread::sleep(std::time::Duration::from_secs(60));
         potags_core::model_lifecycle::unload_idle_models(std::time::Duration::from_secs(120));
     });
-    let stdin = tokio::io::stdin();
-    let mut lines = BufReader::new(stdin).lines();
+    let mut reader = BufReader::new(tokio::io::stdin());
     let mut out = tokio::io::BufWriter::new(tokio::io::stdout());
+    let mut raw = Vec::new();
 
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let eng = engine.clone();
-        let response = tokio::task::spawn_blocking(move || handle_line(&eng, &line)).await?;
+    while let Some(within_limit) = read_line_capped(&mut reader, &mut raw, MAX_STDIN_LINE_BYTES).await? {
+        let response = if !within_limit {
+            Some(error_response(Value::Null, -32600, "INVALID_REQUEST"))
+        } else {
+            let line = match String::from_utf8(std::mem::take(&mut raw)) {
+                Ok(s) => s,
+                Err(_) => {
+                    out.write_all(serde_json::to_string(&error_response(Value::Null, -32600, "INVALID_REQUEST"))?.as_bytes())
+                        .await?;
+                    out.write_all(b"\n").await?;
+                    out.flush().await?;
+                    continue;
+                }
+            };
+            if line.trim().is_empty() {
+                raw = line.into_bytes();
+                continue;
+            }
+            let eng = engine.clone();
+            tokio::task::spawn_blocking(move || handle_line(&eng, &line)).await?
+        };
         if let Some(response) = response {
             out.write_all(serde_json::to_string(&response)?.as_bytes())
                 .await?;

@@ -27,7 +27,8 @@ struct PhotoGridCell: View, Equatable {
     let isViewingPerson: Bool
     let isViewingPrivacyReview: Bool
     let isCompactCell: Bool
-    let isSensitiveProtected: Bool
+    let isSensitiveFlagged: Bool
+    let vaultState: VaultState
     let searchMatch: AssetSearchMatch?
     let dragFileURLsProvider: () -> [URL]
     let onDragInteractionActive: (Bool) -> Void
@@ -56,7 +57,8 @@ struct PhotoGridCell: View, Equatable {
         isViewingPerson: Bool = false,
         isViewingPrivacyReview: Bool = false,
         isCompactCell: Bool = false,
-        isSensitiveProtected: Bool = false,
+        isSensitiveFlagged: Bool = false,
+        vaultState: VaultState,
         searchMatch: AssetSearchMatch?,
         dragFileURLsProvider: @escaping () -> [URL],
         onDragInteractionActive: @escaping (Bool) -> Void,
@@ -88,7 +90,8 @@ struct PhotoGridCell: View, Equatable {
         self.isViewingPerson = isViewingPerson
         self.isViewingPrivacyReview = isViewingPrivacyReview
         self.isCompactCell = isCompactCell
-        self.isSensitiveProtected = isSensitiveProtected
+        self.isSensitiveFlagged = isSensitiveFlagged
+        self.vaultState = vaultState
         self.searchMatch = searchMatch
         self.dragFileURLsProvider = dragFileURLsProvider
         self.onDragInteractionActive = onDragInteractionActive
@@ -114,7 +117,7 @@ struct PhotoGridCell: View, Equatable {
             && lhs.isViewingPerson == rhs.isViewingPerson
             && lhs.isViewingPrivacyReview == rhs.isViewingPrivacyReview
             && lhs.isCompactCell == rhs.isCompactCell
-            && lhs.isSensitiveProtected == rhs.isSensitiveProtected
+            && lhs.isSensitiveFlagged == rhs.isSensitiveFlagged
             && lhs.searchMatch == rhs.searchMatch
     }
 
@@ -123,20 +126,16 @@ struct PhotoGridCell: View, Equatable {
         Color.clear
             .aspectRatio(1, contentMode: .fit)
             .overlay {
-                AsyncThumbnailView(
-                    filePath: item.thumbnailPath ?? item.filePath,
-                    mediaKind: item.thumbnailPath == nil ? item.mediaKind : .photo,
-                    isOnline: item.thumbnailPath != nil || item.isOnline,
-                    maxPixelSize: thumbnailPixelSize,
-                    fallbackPixelSize: thumbnailPixelSize > 360 ? 360 : nil
-                )
-                .scaleEffect(shouldHoverZoom ? 1.018 : 1.0)
-                .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: shouldHoverZoom)
-                .blur(radius: isSensitiveProtected ? (isCompactCell ? 14 : 22) : 0)
-            }
-            .overlay {
-                if isSensitiveProtected {
-                    SensitiveGridCellOverlay(isCompact: isCompactCell)
+                SensitiveMediaContent(assetId: item.assetId, isFlagged: isSensitiveFlagged, isCompact: isCompactCell, vaultState: vaultState) {
+                    AsyncThumbnailView(
+                        filePath: item.thumbnailPath ?? item.filePath,
+                        mediaKind: item.thumbnailPath == nil ? item.mediaKind : .photo,
+                        isOnline: item.thumbnailPath != nil || item.isOnline,
+                        maxPixelSize: thumbnailPixelSize,
+                        fallbackPixelSize: thumbnailPixelSize > 360 ? 360 : nil
+                    )
+                    .scaleEffect(shouldHoverZoom ? 1.018 : 1.0)
+                    .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: shouldHoverZoom)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
@@ -300,6 +299,17 @@ struct PhotoGridCell: View, Equatable {
                 Capsule(style: .continuous)
                     .fill(highlighted ? POTagsTheme.searchHighlightYellow : Color.black.opacity(0.52))
             )
+    }
+}
+
+/// 隔离的单格敏感内容模糊叶视图：仅在 `isFlagged` 为真时读取单格令牌，切换小眼睛绝不牵连网格重算。
+private struct SensitiveMediaContent<Content: View>: View {
+    let assetId: String; let isFlagged: Bool; let isCompact: Bool; let vaultState: VaultState
+    @ViewBuilder let content: () -> Content
+    var body: some View {
+        let blurred = isFlagged && !vaultState.revealToken(for: assetId).isRevealed
+        content().blur(radius: blurred ? (isCompact ? 14 : 22) : 0)
+            .overlay { if blurred { SensitiveGridCellOverlay(isCompact: isCompact) } }
     }
 }
 

@@ -2,8 +2,9 @@
 //! all alternatives are timeline metadata only, never a second copy of the transcript.
 use super::TranscriptSegment;
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 const MAX_JUMPS: usize = 5;
 const ASR: &str = "asr_transcript";
@@ -227,6 +228,139 @@ pub(crate) fn resolve_video_matches(
     #[cfg(not(target_os = "macos"))]
     let _ = query_vec;
     None
+}
+
+/// Batch-load transcript + visual segment matches for all videos in a search result page
+/// using exactly 2 `json_each(?1)` queries instead of per-video N+1 queries.
+#[allow(dead_code)]
+pub(crate) fn resolve_video_matches_batch(
+    conn: &Connection,
+    library_id: &str,
+    video_ids: &[String],
+    query: &str,
+) -> Result<HashMap<String, VideoMatches>> {
+    let mut out = HashMap::new();
+    let terms = query_match_terms(query);
+    if video_ids.is_empty() || terms.is_empty() {
+        return Ok(out);
+    }
+    let ids_json = serde_json::to_string(video_ids)?;
+    let mut hits_by_id: HashMap<String, Vec<Hit>> = HashMap::new();
+
+    if let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT t.asset_id, t.start_ms, t.end_ms, t.text, t.confidence
+         FROM analysis_video_transcripts t
+         JOIN logical_assets a ON a.asset_id = t.asset_id AND a.origin_library_id = t.library_id
+         WHERE t.library_id = ?2 AND t.asset_id IN (SELECT value FROM json_each(?1))
+           AND a.is_deleted = 0 AND a.vault_state = 'none'
+           AND a.media_kind = 'video' AND t.start_ms >= 0 AND t.end_ms >= t.start_ms
+         ORDER BY t.asset_id ASC, t.segment_idx ASC",
+    ) {
+        if let Ok(mut rows) = stmt.query(params![ids_json, library_id]) {
+            while let Ok(Some(row)) = rows.next() {
+                let (Ok(aid), Ok(start_ms), Ok(end_ms), Ok(text), Ok(conf)) = (
+                    row.get::<_, String>(0),
+                    row.get::<_, u64>(1),
+                    row.get::<_, u64>(2),
+                    row.get::<_, String>(3),
+                    row.get::<_, f64>(4),
+                ) else {
+                    continue;
+                };
+                let norm = strip_punct_lower(&text);
+                let compact: String = norm.chars().filter(|c| !c.is_whitespace()).collect();
+                let hits = terms
+                    .iter()
+                    .filter(|t| norm.contains(t.as_str()) || compact.contains(t.as_str()))
+                    .count();
+                if hits == 0 {
+                    continue;
+                }
+                retain_hit(
+                    hits_by_id.entry(aid).or_default(),
+                    Hit {
+                        source: ASR,
+                        hits,
+                        seek_ms: start_ms,
+                        segment: TranscriptSegment {
+                            start_ms,
+                            end_ms,
+                            text,
+                            confidence: conf as f32,
+                        },
+                    },
+                );
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT s.asset_id, s.start_ms, s.end_ms, s.keyframe_ms, s.ocr_text, s.objects_json
+         FROM analysis_video_segments s
+         JOIN logical_assets a ON a.asset_id = s.asset_id AND a.origin_library_id = s.library_id
+         WHERE s.library_id = ?2 AND s.asset_id IN (SELECT value FROM json_each(?1))
+           AND a.is_deleted = 0 AND a.vault_state = 'none'
+           AND a.media_kind = 'video' AND s.start_ms >= 0 AND s.end_ms >= s.start_ms
+         ORDER BY s.asset_id ASC, s.segment_idx ASC",
+    ) {
+        if let Ok(mut rows) = stmt.query(params![ids_json, library_id]) {
+            while let Ok(Some(row)) = rows.next() {
+                let (Ok(aid), Ok(start_ms), Ok(end_ms), Ok(ocr), Ok(objects)) = (
+                    row.get::<_, String>(0),
+                    row.get::<_, u64>(1),
+                    row.get::<_, u64>(2),
+                    row.get::<_, String>(4),
+                    row.get::<_, String>(5),
+                ) else {
+                    continue;
+                };
+                if hits_by_id.get(&aid).is_some_and(|v| v.len() >= MAX_JUMPS) {
+                    continue;
+                }
+                let hay = strip_punct_lower(&format!("{ocr} {objects}"));
+                let hits = terms.iter().filter(|t| hay.contains(t.as_str())).count();
+                if hits == 0 {
+                    continue;
+                }
+                let seek_ms = row
+                    .get::<_, u64>(3)
+                    .ok()
+                    .filter(|ms| (start_ms..end_ms).contains(ms))
+                    .unwrap_or(start_ms);
+                retain_hit(
+                    hits_by_id.entry(aid).or_default(),
+                    Hit {
+                        source: VISUAL,
+                        hits,
+                        seek_ms,
+                        segment: TranscriptSegment {
+                            start_ms,
+                            end_ms,
+                            text: if ocr.is_empty() { objects } else { ocr },
+                            confidence: 0.0,
+                        },
+                    },
+                );
+            }
+        }
+    }
+
+    for (aid, best) in hits_by_id {
+        if let Some(first) = best.first() {
+            let primary = json!({
+                "start_ms": first.segment.start_ms, "end_ms": first.segment.end_ms,
+                "source": first.source, "snippet": first.segment.text
+            });
+            out.insert(
+                aid,
+                VideoMatches {
+                    primary,
+                    jumps: best.iter().map(Hit::jump).collect(),
+                },
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// Original single-hit API for consumers that do not need timeline alternatives.

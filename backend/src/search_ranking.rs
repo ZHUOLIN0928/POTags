@@ -76,6 +76,10 @@ pub fn weights_for_intent(intent: QueryIntent) -> DynamicWeights {
     }
 }
 
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{323af}')
+}
+
 pub fn classify_query_intent(query: &str) -> QueryIntent {
     let q = query.trim();
     let low = q.to_ascii_lowercase();
@@ -112,7 +116,7 @@ pub fn classify_query_intent(query: &str) -> QueryIntent {
 
     let char_count = q.chars().count();
     let word_count = q.split_whitespace().count();
-    let has_cjk = q.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let has_cjk = q.chars().any(is_han);
     if (has_cjk && char_count >= 5) || word_count >= 3 {
         return QueryIntent::NaturalSemantic;
     }
@@ -186,13 +190,10 @@ fn build_fts_query_mode(query: &str, force_or: bool) -> Option<String> {
         }
         let phrase = format!("\"{}\"*", words.join(" "));
         let escaped = token.replace('\0', "").replace('"', "\"\"");
-        let cjk_chars: Vec<char> = token
-            .chars()
-            .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
-            .collect();
+        let cjk_chars: Vec<char> = token.chars().filter(|&c| is_han(c)).collect();
         // 对 >=4 字无空格中文短语（如“海边日落剪影”）补充重叠二元词 OR 子句，兼顾整词高分与拆词召回
         if cjk_chars.len() >= 4 && cjk_chars.len() == token.chars().count() {
-            let mut sub = vec![phrase, format!("\"{escaped}\"*")];
+            let mut sub = vec![phrase];
             for win in cjk_chars.windows(2).take(8) {
                 sub.push(format!("\"{} {}\"", win[0], win[1]));
             }

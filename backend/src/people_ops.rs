@@ -1,7 +1,7 @@
 use crate::{
     db::Database,
     engine::{asset_json_from_row, Engine},
-    query_ops::{attach_primary_abs_paths, collect_json, ensure_library, ensure_library_conn, resolve_alias, ASSET_COLS, ASSET_JOIN, INSTANT_SQL, ONLINE_SQL},
+    query_ops::{attach_primary_abs_paths, collect_json, ensure_library, ensure_library_conn, resolve_alias, ASSET_COLS, ASSET_JOIN, INSTANT_SQL, LIBRARY_SCOPE, ONLINE_SQL},
     vault_ops::req_str,
 };
 use anyhow::{anyhow, ensure, Result};
@@ -111,30 +111,35 @@ impl Engine {
                 &format!(
                     "SELECT COUNT(DISTINCT a.asset_id)
                      FROM analysis_face_observations o
+                     JOIN analysis_face_identities i ON i.identity_id = o.identity_id
                      JOIN logical_assets a ON a.asset_id = o.asset_id
-                     WHERE o.identity_id = ?1 AND a.is_deleted = 0 AND a.vault_state = 'none' AND {ONLINE_SQL}"
+                     WHERE i.library_id = ?1 AND o.identity_id = ?2
+                       AND a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {ONLINE_SQL}"
                 ),
-                [person_id],
+                params![lib_id, person_id],
                 |r| r.get(0),
             )?;
             // 从 analysis_face_observations 索引驱动 + 延迟回表（先分页切出 <=limit 行，再 JOIN file_instances 聚合在线态）
             let sql = format!(
                 "WITH matched AS (
-                     SELECT DISTINCT asset_id FROM analysis_face_observations WHERE identity_id = ?1
+                     SELECT DISTINCT o.asset_id
+                     FROM analysis_face_observations o
+                     JOIN analysis_face_identities i ON i.identity_id = o.identity_id
+                     WHERE i.library_id = ?1 AND o.identity_id = ?2
                  ),
                  page AS (
                      SELECT a.asset_id FROM matched m
                      JOIN logical_assets a ON a.asset_id = m.asset_id
-                     WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {ONLINE_SQL}
+                     WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {ONLINE_SQL}
                      ORDER BY {INSTANT_SQL} DESC, a.asset_id DESC
-                     LIMIT ?2 OFFSET ?3
+                     LIMIT ?3 OFFSET ?4
                  )
                  SELECT {ASSET_COLS} FROM page
                  JOIN logical_assets a ON a.asset_id = page.asset_id
                  {ASSET_JOIN}
                  GROUP BY a.asset_id ORDER BY {INSTANT_SQL} DESC, a.asset_id DESC"
             );
-            let mut items = collect_json(conn, &sql, params![person_id, limit, offset], asset_json_from_row)?;
+            let mut items = collect_json(conn, &sql, params![lib_id, person_id, limit, offset], asset_json_from_row)?;
             attach_primary_abs_paths(conn, &mut items)?;
             let next_cursor = (!items.is_empty() && offset + (items.len() as i64) < total)
                 .then(|| (offset + (items.len() as i64)).to_string());
@@ -146,7 +151,7 @@ impl Engine {
     pub fn people_update(&self, p: Value) -> Result<Value> {
         let action = req_str(&p, "action")?;
         let now = Database::now();
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
 
         if action == "unhide_all" {
             let lib_id = req_str(&p, "library_id")?;
@@ -169,12 +174,31 @@ impl Engine {
         }
 
         let person_id = req_str(&p, "person_id")?;
-        let exists = db
-            .conn
-            .query_row("SELECT 1 FROM analysis_face_identities WHERE identity_id = ?1", [person_id], |_| Ok(()))
-            .optional()?
-            .is_some();
-        ensure!(exists, "ASSET_NOT_FOUND");
+        let scope_lib = p
+            .get("library_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let identity_lib: String = if let Some(lib_id) = scope_lib {
+            ensure_library(&db, lib_id)?;
+            db.conn
+                .query_row(
+                    "SELECT library_id FROM analysis_face_identities WHERE identity_id = ?1 AND library_id = ?2",
+                    params![person_id, lib_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow!("ASSET_NOT_FOUND"))?
+        } else {
+            db.conn
+                .query_row(
+                    "SELECT library_id FROM analysis_face_identities WHERE identity_id = ?1",
+                    [person_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow!("ASSET_NOT_FOUND"))?
+        };
 
         match action {
             "favorite" | "unfavorite" => {
@@ -200,6 +224,19 @@ impl Engine {
             "set_cover" => {
                 let raw_cover = req_str(&p, "cover_asset_id")?;
                 let cover_id = resolve_alias(&db.conn, raw_cover)?;
+                let cover_ok = db
+                    .conn
+                    .query_row(
+                        &format!(
+                            "SELECT 1 FROM logical_assets a
+                             WHERE a.asset_id = ?2 AND a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}"
+                        ),
+                        params![identity_lib, cover_id],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                ensure!(cover_ok, "ASSET_NOT_FOUND");
                 db.conn.execute(
                     "INSERT INTO analysis_face_prefs(identity_id, is_favorite, is_hidden, cover_asset_id, updated_at)
                      VALUES(?1, 0, 0, ?2, ?3)

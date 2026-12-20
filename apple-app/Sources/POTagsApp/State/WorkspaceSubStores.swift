@@ -193,6 +193,7 @@ public final class SelectionState {
     public var selectedAssetDetail: AssetsDetailResult?
     public var detailLoadingAssetId: String?
     @ObservationIgnored private var cellTokens: [String: AssetSelectionToken] = [:]
+    @ObservationIgnored private var skipNextTokenSync: Bool = false
 
     public init() {}
 
@@ -213,13 +214,30 @@ public final class SelectionState {
     }
 
     private func syncSelectionTokens(from oldSet: Set<String>, to newSet: Set<String>) {
-        guard !cellTokens.isEmpty else { return }
+        guard !skipNextTokenSync, !cellTokens.isEmpty else { return }
         for removed in oldSet where !newSet.contains(removed) {
             cellTokens[removed]?.isSelected = false
         }
         for added in newSet where !oldSet.contains(added) {
             cellTokens[added]?.isSelected = true
         }
+    }
+
+    /// 120Hz 框选增量更新：仅翻转变化项与对应单格令牌，避免 O(N) 全量扫描。
+    public func applyMarqueeDelta(added: [String], removed: [String], primaryFallback: String?) {
+        guard !added.isEmpty || !removed.isEmpty else { return }
+        var next = selectedAssetIds
+        for id in removed { next.remove(id) }
+        for id in added { next.insert(id) }
+        skipNextTokenSync = true
+        selectedAssetIds = next
+        skipNextTokenSync = false
+        if !cellTokens.isEmpty {
+            for id in removed { cellTokens[id]?.isSelected = false }
+            for id in added { cellTokens[id]?.isSelected = true }
+        }
+        if let primary = primarySelectedAssetId, next.contains(primary) { return }
+        primarySelectedAssetId = primaryFallback ?? next.first
     }
 
     public func enterMultiSelect() {

@@ -168,25 +168,42 @@ pub(crate) fn load_export_assets(
             return Err(anyhow!("VAULT_LOCKED"));
         }
 
-        let files = fstmt
+        let raw_files = fstmt
             .query_map([&asset.asset_id], |r| {
-                let watch_root_id: String = r.get(0)?;
-                let rel_path: String = r.get(1)?;
-                let root_abs: String = r.get(8)?;
-                Ok(ExportFile {
-                    abs_path: Path::new(&root_abs).join(&rel_path),
-                    watch_root_id,
-                    rel_path,
-                    role: r.get(2)?,
-                    mime_type: r.get(3)?,
-                    byte_size: r.get(4)?,
-                    mtime_ns: r.get(5)?,
-                    quick_hash: r.get(6)?,
-                    blake3_hash: r.get(7)?,
-                })
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        asset.files = files.into_iter().filter(|f| f.abs_path.is_file()).collect();
+        let mut files = Vec::with_capacity(raw_files.len());
+        for (watch_root_id, rel_path, role, mime_type, byte_size, mtime_ns, quick_hash, blake3_hash, root_abs) in raw_files {
+            if !crate::vault_ops::is_safe_rel_path(&rel_path) {
+                return Err(anyhow!("INVALID_PARAMS"));
+            }
+            let abs_path = Path::new(&root_abs).join(&rel_path);
+            if abs_path.is_file() {
+                files.push(ExportFile {
+                    abs_path,
+                    watch_root_id,
+                    rel_path,
+                    role,
+                    mime_type,
+                    byte_size,
+                    mtime_ns,
+                    quick_hash,
+                    blake3_hash,
+                });
+            }
+        }
+        asset.files = files;
         if asset.files.is_empty() {
             return Err(anyhow!("ROOT_OFFLINE"));
         }
@@ -344,6 +361,7 @@ fn restore_from_manifest(
                 tokenize(&tags),
             ],
         )?;
+        crate::db::fts_upsert_rowid(tx, &asset_id, tx.last_insert_rowid())?;
         let _ = crate::semantic_tags::rebuild_asset_tags_fts(tx, &asset_id);
     }
     Ok(manifest.assets.len())

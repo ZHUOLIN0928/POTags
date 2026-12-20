@@ -16,8 +16,13 @@ use serde_json::{json, Value};
 use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+fn unique_archive_tmp(dst: &Path) -> PathBuf {
+    let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("archive");
+    dst.with_file_name(format!(".{fname}.{}.tmp", uuid::Uuid::new_v4().simple()))
+}
 
 const ENC_MAGIC_V3: &str = "POTAGSENC3";
 pub(crate) const ENC_STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -164,7 +169,19 @@ pub(crate) fn encrypt_manifest_to_file(
     if total_input_bytes <= ENC_STREAM_CHUNK_BYTES as i64 {
         let tar_bytes = write_tar(Vec::new(), manifest)?;
         let (archive, kdf_params) = encrypt_archive(&tar_bytes, passphrase)?;
-        fs::write(archive_path, &archive)?;
+        let tmp = unique_archive_tmp(archive_path);
+        let res = (|| -> Result<()> {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&archive)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, archive_path)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res?;
         return Ok(kdf_params);
     }
     encrypt_manifest_streaming_v3(manifest, archive_path, passphrase, ENC_STREAM_CHUNK_BYTES)
@@ -183,24 +200,34 @@ pub(crate) fn encrypt_manifest_streaming_v3(
     let salt_hex = hex::encode(salt_raw);
     let header = format!("{ENC_MAGIC_V3}|{ARGON2_M_COST},{ARGON2_T_COST},{ARGON2_P_COST}|{salt_hex}");
     let cipher = derive_cipher(passphrase, salt_hex.as_bytes(), ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST)?;
-    let mut file = BufWriter::new(File::create(archive_path)?);
-    file.write_all(header.as_bytes())?;
-    file.write_all(&[0])?;
-    file.write_all(&base_nonce)?;
-    let writer = ChunkedEncryptWriter {
-        inner: file,
-        cipher,
-        header_bytes: header.into_bytes(),
-        base_nonce,
-        buf: Vec::with_capacity(chunk_size.min(ENC_STREAM_CHUNK_BYTES)),
-        chunk_size: chunk_size.max(1024),
-        chunk_idx: 0,
-        finished: false,
-    };
-    let writer = write_tar(writer, manifest)?;
-    let mut file = writer.finish()?;
-    file.flush()?;
-    file.get_ref().sync_all()?;
+    let tmp = unique_archive_tmp(archive_path);
+    let res = (|| -> Result<()> {
+        let mut file = BufWriter::new(File::create(&tmp)?);
+        file.write_all(header.as_bytes())?;
+        file.write_all(&[0])?;
+        file.write_all(&base_nonce)?;
+        let writer = ChunkedEncryptWriter {
+            inner: file,
+            cipher,
+            header_bytes: header.into_bytes(),
+            base_nonce,
+            buf: Vec::with_capacity(chunk_size.min(ENC_STREAM_CHUNK_BYTES)),
+            chunk_size: chunk_size.max(1024),
+            chunk_idx: 0,
+            finished: false,
+        };
+        let writer = write_tar(writer, manifest)?;
+        let mut file = writer.finish()?;
+        file.flush()?;
+        file.get_ref().sync_all()?;
+        drop(file);
+        fs::rename(&tmp, archive_path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res?;
     Ok(json!({
         "algorithm": "argon2id",
         "version": "0x13",

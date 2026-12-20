@@ -1,6 +1,7 @@
 //! 视频分析结果事务落盘与语义片段定位子模块（由 `video_analysis.rs` 拆分以维持单一职责与模块粒度）。
 use crate::{
     scheduler::{advance_job, upsert_signal},
+    scheduler_writers::ensure_fts_row,
     siglip2, speech_asr,
     text_index::tokenize,
     video_analysis::{AnalyzedVideo, CAP_VIDEO_SIGLIP2, CAP_VIDEO_TIMELINE, VIDEO_SEGMENT_MIN_SEMANTIC_SCORE},
@@ -72,27 +73,14 @@ pub(crate) fn persist_analyzed_video_with_faces(
             }
         }
     }
-    let (fname_tok, loc_tok): (String, String) = tx
-        .query_row(
-            "SELECT primary_filename, coalesce(location_label, '') FROM logical_assets WHERE asset_id = ?1",
-            [asset_id],
-            |r| Ok((tokenize(&r.get::<_, String>(0)?), tokenize(&r.get::<_, String>(1)?))),
-        )
-        .unwrap_or_default();
-    tx.execute(
-        "INSERT INTO fts_asset_search(asset_id, primary_filename, location_label, ocr_text, ai_provenance_text, tags_text)
-         SELECT asset_id, ?2, ?3, '', '', '' FROM logical_assets a
-         WHERE asset_id = ?1 AND a.vault_state = 'none' AND a.is_deleted = 0
-           AND NOT EXISTS (SELECT 1 FROM fts_asset_search f WHERE f.asset_id = a.asset_id)",
-        params![asset_id, fname_tok, loc_tok],
-    )?;
+    ensure_fts_row(tx, asset_id)?;
     if !data.summary_ocr.is_empty() {
         upsert_signal(
             tx, &format!("signal-{asset_id}-video-ocr"), asset_id, "ocr_text", "apple_vision_video",
             "1", Some(0.9), Some(&data.summary_ocr),
             &json!({"extractor": "apple_vision_video", "segments": timeline_json}).to_string(), now,
         )?;
-        tx.execute("UPDATE fts_asset_search SET ocr_text = ?1 WHERE asset_id = ?2", params![tokenize(&data.summary_ocr), asset_id])?;
+        crate::db::fts_update_column(tx, asset_id, "ocr_text", &tokenize(&data.summary_ocr))?;
     }
 
     let avg_sharp = if data.segments.is_empty() {

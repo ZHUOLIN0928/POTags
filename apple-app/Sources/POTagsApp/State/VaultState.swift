@@ -3,9 +3,17 @@ import Security
 import LocalAuthentication
 import POTagsCore
 
+/// 单资产敏感揭示令牌（将单图小眼睛状态从全局集合解耦，避免单次点开引发整屏网格重算）
+@MainActor
+@Observable
+public final class SensitiveRevealToken {
+    public var isRevealed: Bool
+    public init(isRevealed: Bool) { self.isRevealed = isRevealed }
+}
+
 /// 隔离的私密保险箱与敏感媒体保护状态子存储：
 /// - 保险箱解锁/锁定、倒计时、临时预览解密路径与单图“小眼睛”揭示状态绝不污染主照片墙观察粒度；
-/// - 内置 macOS Keychain（`kSecAccessControlBiometryCurrentSet`）与 `LocalAuthentication` Touch ID 双通道存取。
+/// - 仅使用受 `kSecAccessControlBiometryCurrentSet` 保护的 macOS Keychain（无明文 UserDefaults 回退）。
 @MainActor
 @Observable
 public final class VaultState {
@@ -22,14 +30,19 @@ public final class VaultState {
     public var authShakeNonce: Int = 0
 
     /// 敏感内容保护（小眼睛 + 高斯模糊）会话级临时揭示集合（切页或锁库自动清零）
-    public var revealedSensitiveAssetIds: Set<String> = []
-    public var revealAllInPrivacyReview: Bool = false
+    public var revealedSensitiveAssetIds: Set<String> = [] {
+        didSet { syncAllRevealTokens() }
+    }
+    public var revealAllInPrivacyReview: Bool = false {
+        didSet { syncAllRevealTokens() }
+    }
 
     /// 移入保险箱时若保险箱未启用或已锁定，缓存待移入列表并在解锁后自动完成闭环
     public var showAuthSheetForMove: Bool = false
     public var pendingMoveAssetIds: [String] = []
 
     @ObservationIgnored private var autoLockTask: Task<Void, Never>?
+    @ObservationIgnored private var revealTokens: [String: SensitiveRevealToken] = [:]
 
     public init() {}
 
@@ -37,8 +50,27 @@ public final class VaultState {
     public var isLocked: Bool { status.locked }
     public var vaultedCount: Int { status.vaultedAssetCount }
 
+    public func revealToken(for assetId: String) -> SensitiveRevealToken {
+        let revealed = isSensitiveRevealed(assetId)
+        if let existing = revealTokens[assetId] {
+            if existing.isRevealed != revealed { existing.isRevealed = revealed }
+            return existing
+        }
+        let token = SensitiveRevealToken(isRevealed: revealed)
+        revealTokens[assetId] = token
+        return token
+    }
+
     public func isSensitiveRevealed(_ assetId: String) -> Bool {
         revealAllInPrivacyReview || revealedSensitiveAssetIds.contains(assetId)
+    }
+
+    public func revealSensitive(_ assetId: String) {
+        revealedSensitiveAssetIds.insert(assetId)
+    }
+
+    public func hideSensitive(_ assetId: String) {
+        revealedSensitiveAssetIds.remove(assetId)
     }
 
     public func toggleSensitiveReveal(_ assetId: String) {
@@ -52,6 +84,15 @@ public final class VaultState {
     public func clearSensitiveReveals() {
         revealedSensitiveAssetIds.removeAll()
         revealAllInPrivacyReview = false
+        syncAllRevealTokens()
+        revealTokens.removeAll()
+    }
+
+    private func syncAllRevealTokens() {
+        for (assetId, token) in revealTokens {
+            let next = revealAllInPrivacyReview || revealedSensitiveAssetIds.contains(assetId)
+            if token.isRevealed != next { token.isRevealed = next }
+        }
     }
 
     public func triggerAuthErrorShake(_ message: String) {
@@ -70,6 +111,8 @@ public final class VaultState {
         activeVaultLightboxAssetId = nil
         revealedSensitiveAssetIds.removeAll()
         revealAllInPrivacyReview = false
+        syncAllRevealTokens()
+        revealTokens.removeAll()
     }
 
     public func scheduleAutoLock(seconds: Int, onExpire: @escaping @MainActor () async -> Void) {
@@ -91,7 +134,7 @@ public final class VaultState {
 /// macOS 生物识别（Touch ID）探测与 `biometric_secret` Keychain 封装器
 public enum VaultBiometricKeychain {
     private static let serviceName = "com.potags.v2.vault.biometric"
-    private static let fallbackDefaultsPrefix = "potags.vault.biosecret.fallback."
+    private static let legacyFallbackDefaultsPrefix = "potags.vault.biosecret.fallback."
 
     public static func probeBiometry() -> (supported: Bool, typeName: String) {
         let context = LAContext()
@@ -117,34 +160,30 @@ public enum VaultBiometricKeychain {
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// 优先存入受 `kSecAccessControlBiometryCurrentSet` 保护的 macOS Keychain；
-    /// 若无签名 entitlement（开发期 CLI 构建返回 `-34018`），自动回退至受 `LAContext` 系统认证门控的存储。
-    public static func storeSecret(_ secret: String, forLibrary libraryId: String) {
-        guard let data = secret.data(using: .utf8) else { return }
+    /// 仅存入受 `kSecAccessControlBiometryCurrentSet` 保护的 macOS Keychain；
+    /// 绝不回退至明文 UserDefaults（钥匙串不可用时返回 `false`，由上层 fail-closed 至主口令解锁）。
+    @discardableResult
+    public static func storeSecret(_ secret: String, forLibrary libraryId: String) -> Bool {
+        guard let data = secret.data(using: .utf8) else { return false }
         deleteSecret(forLibrary: libraryId)
 
         var accessError: Unmanaged<CFError>?
-        if let access = SecAccessControlCreateWithFlags(
+        guard let access = SecAccessControlCreateWithFlags(
             nil,
             kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             .biometryCurrentSet,
             &accessError
-        ) {
-            let query: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: serviceName,
-                kSecAttrAccount as String: libraryId,
-                kSecAttrAccessControl as String: access,
-                kSecValueData as String: data
-            ]
-            let status = SecItemAdd(query as CFDictionary, nil)
-            if status == errSecSuccess {
-                UserDefaults.standard.removeObject(forKey: fallbackDefaultsPrefix + libraryId)
-                return
-            }
+        ) else {
+            return false
         }
-        // Fallback when running unsigned/ad-hoc local binary: always gated by live LAContext check before read
-        UserDefaults.standard.set(secret, forKey: fallbackDefaultsPrefix + libraryId)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName,
+            kSecAttrAccount as String: libraryId,
+            kSecAttrAccessControl as String: access,
+            kSecValueData as String: data
+        ]
+        return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
     }
 
     public static func deleteSecret(forLibrary libraryId: String) {
@@ -154,16 +193,16 @@ public enum VaultBiometricKeychain {
             kSecAttrAccount as String: libraryId
         ]
         SecItemDelete(query as CFDictionary)
-        UserDefaults.standard.removeObject(forKey: fallbackDefaultsPrefix + libraryId)
+        UserDefaults.standard.removeObject(forKey: legacyFallbackDefaultsPrefix + libraryId)
     }
 
-    /// 触发系统 Touch ID 认证并取出 `biometric_secret`（异步不阻塞主线程）
+    /// 触发系统 Touch ID 认证并取出 `biometric_secret`（异步不阻塞主线程，仅读取硬件保护 Keychain）
     public static func retrieveSecretWithTouchID(
         forLibrary libraryId: String,
         reason: String = "解锁 POTags 私密保险箱"
     ) async -> (secret: String?, usedKeychainBiometry: Bool) {
-        await Task.detached(priority: .userInitiated) {
-            // 1. 优先尝试受硬件生物识别保护的 Keychain 条目
+        UserDefaults.standard.removeObject(forKey: legacyFallbackDefaultsPrefix + libraryId)
+        return await Task.detached(priority: .userInitiated) {
             let context = LAContext()
             context.localizedReason = reason
             let query: [String: Any] = [
@@ -179,23 +218,7 @@ public enum VaultBiometricKeychain {
             if status == errSecSuccess, let data = item as? Data, let secret = String(data: data, encoding: .utf8) {
                 return (secret, true)
             }
-
-            // 2. 回退路径：强制经过真实 macOS LocalAuthentication Touch ID 校验后读取
-            guard let fallback = UserDefaults.standard.string(forKey: fallbackDefaultsPrefix + libraryId),
-                  !fallback.isEmpty else {
-                return (nil, false)
-            }
-            let evalContext = LAContext()
-            var authError: NSError?
-            guard evalContext.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError) else {
-                return (nil, false)
-            }
-            let verified: Bool = await withCheckedContinuation { continuation in
-                evalContext.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { ok, _ in
-                    continuation.resume(returning: ok)
-                }
-            }
-            return verified ? (fallback, false) : (nil, false)
+            return (nil, false)
         }.value
     }
 }

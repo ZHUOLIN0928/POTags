@@ -74,6 +74,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 EOF
 
 # 3. 同步最新可执行文件与后端守护进程 potagsd（拷贝避免跨外置盘卸载失效，且耗时 <0.2s）
+rm -f "$APP_BUNDLE/Contents/MacOS/POTagsApp"
 cp -f "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/POTagsApp"
 chmod +x "$APP_BUNDLE/Contents/MacOS/POTagsApp"
 
@@ -91,6 +92,7 @@ if [[ -z "$DAEMON_BIN" ]]; then
   done
 fi
 if [[ -n "$DAEMON_BIN" && -x "$DAEMON_BIN" ]]; then
+  rm -f "$APP_BUNDLE/Contents/Resources/potagsd"
   cp -f "$DAEMON_BIN" "$APP_BUNDLE/Contents/Resources/potagsd"
   chmod +x "$APP_BUNDLE/Contents/Resources/potagsd"
 else

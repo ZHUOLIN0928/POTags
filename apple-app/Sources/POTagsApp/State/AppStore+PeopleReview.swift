@@ -9,18 +9,20 @@ public extension AppStore {
         showPersonReviewSheet = true
     }
 
-    func fetchPersonReviewCandidates(personId: String) async -> [FaceReviewCandidate] {
+    func fetchPersonReviewCandidates(personId: String) async -> (candidates: [FaceReviewCandidate], errorMessage: String?) {
         guard rpcConnected, let libId = effectiveDaemonLibraryId else {
-            return []
+            return ([], "本地引擎未连接")
         }
-        let targetId = resolveDaemonPersonId(for: personId)
+        guard let targetId = resolveDaemonPersonId(for: personId) else {
+            return ([], "当前人物为本地识别聚类，暂不支持守护进程复核")
+        }
         do {
             let res = try await rpcBackend.peopleReviewCandidates(
                 PeopleReviewCandidatesParams(libraryId: libId, personId: targetId, limit: 30)
             )
-            return res.candidates
+            return (res.candidates, nil)
         } catch {
-            return []
+            return ([], error.localizedDescription)
         }
     }
 
@@ -32,7 +34,10 @@ public extension AppStore {
         guard rpcConnected, let libId = effectiveDaemonLibraryId else {
             return false
         }
-        let targetId = resolveDaemonPersonId(for: personId)
+        guard let targetId = resolveDaemonPersonId(for: personId) else {
+            showToast("当前人物暂不支持提交守护进程标注", isError: true)
+            return false
+        }
         let decision = confirm ? "confirm" : "reject"
         do {
             let res = try await rpcBackend.peopleReviewDecision(
@@ -65,10 +70,8 @@ public extension AppStore {
         await performBatchUnassignFromPerson(assetIds, personId: personId)
     }
 
-    private func resolveDaemonPersonId(for localPersonId: String) -> String {
-        if localPersonId.hasPrefix("person-") {
-            return localPersonId
-        }
+    private func resolveDaemonPersonId(for localPersonId: String) -> String? {
+        guard localPersonId.hasPrefix("person-") else { return nil }
         return localPersonId
     }
 }

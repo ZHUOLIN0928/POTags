@@ -40,10 +40,14 @@ impl Engine {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let db = Database::open(path)?;
         // 启动清理上次崩溃或强杀残留的保险箱临时解密预览目录，防止明文预览滞留磁盘
+        let active_preview = crate::vault_ops::vault_preview_root(&db.path);
+        if active_preview.is_dir() {
+            let _ = std::fs::remove_dir_all(&active_preview);
+        }
         if let Some(base) = db.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let stale_preview = base.join(".potags-vault").join(".unlocked_preview");
-            if stale_preview.is_dir() {
-                let _ = std::fs::remove_dir_all(&stale_preview);
+            let legacy_preview = base.join(".potags-vault").join(".unlocked_preview");
+            if legacy_preview.is_dir() {
+                let _ = std::fs::remove_dir_all(&legacy_preview);
             }
         }
         let now = Database::now();
@@ -141,7 +145,7 @@ impl Engine {
                 SELECT a.* FROM main.albums a
                 WHERE NOT EXISTS (
                     SELECT 1 FROM main.logical_assets v
-                    WHERE v.asset_id = a.cover_asset_id AND v.vault_state = 'encrypted_vault'
+                    WHERE v.asset_id = a.cover_asset_id AND v.vault_state != 'none'
                 ) AND (
                     NOT EXISTS (SELECT 1 FROM main.album_assets WHERE album_id = a.album_id)
                     OR EXISTS (
@@ -188,6 +192,10 @@ impl Engine {
             let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
             f(&db.conn)
         }
+    }
+
+    pub(crate) fn db_lock(&self) -> std::sync::MutexGuard<'_, crate::db::Database> {
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn db_path(&self) -> PathBuf {

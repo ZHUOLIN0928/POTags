@@ -354,14 +354,7 @@ extension AppStore {
                 newDaemonPaths: [(assetId: String, raw: String, std: String)]
             ) in
                 let part = OfflineAssetPartitioner.partition(fetched, isolateOffline: isolateOffline)
-                let rows = part.offline.isEmpty ? [] : part.offline.map { asset in
-                    OfflineAssetPartitioner.makeRowItem(
-                        from: asset,
-                        watchRoots: capturedWatchRoots,
-                        daemonRoots: capturedDaemonRoots,
-                        previewDirectory: previewDirectory
-                    )
-                }
+                let rows = OfflineAssetPartitioner.makeRowItems(from: part.offline, watchRoots: capturedWatchRoots, daemonRoots: capturedDaemonRoots, previewDirectory: previewDirectory)
                 var paths: [String: String] = [:]
                 var deltas: [(assetId: String, raw: String, std: String)] = []
                 if isRPC {
@@ -514,7 +507,7 @@ extension AppStore {
                 totalLibraryAssetCount = newTotal
             }
             if isRPC,
-               fetched.count != cachedAllAssets.count || fetched.first?.assetId != cachedAllAssets.first?.assetId {
+               !fetched.elementsEqual(cachedAllAssets, by: { $0.assetId == $1.assetId && $0.isOnline == $1.isOnline && $0.isFavorite == $1.isFavorite && $0.rating == $1.rating && $0.primaryFilename == $1.primaryFilename && $0.thumbRelPath == $1.thumbRelPath }) {
                 applyAllAssetsSnapshot((assets: fetched, paths: resolvedPaths, albumMembers: [:]))
             }
         }
@@ -524,6 +517,10 @@ extension AppStore {
         lastPrefetchRange = 0..<0
         rebuildSearchHighlights(query: trimmedQuery, assets: visible)
         if let lbId = lightboxAssetId, indexMap[lbId] == nil { lightboxAssetId = nil }
+        if let pendingId = pendingLightboxAssetId {
+            if indexMap[pendingId] != nil { pendingLightboxAssetId = nil; openLightbox(assetId: pendingId) }
+            else if selection != .allPhotos { pendingLightboxAssetId = nil }
+        }
 
         if let validIds {
             selectionState.prune(validIds: validIds)

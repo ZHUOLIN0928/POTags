@@ -11,6 +11,7 @@ struct DbTruthSnapshot {
     sem_done: i64,
     sem_failed: i64,
     hash_done: i64,
+    hash_failed: i64,
     thumb_done: i64,
     thumb_failed: i64,
     core_done: i64,
@@ -42,11 +43,12 @@ fn jobs_signature(jobs: &[Value]) -> String {
 }
 
 fn query_db_truth_snapshot(conn: &Connection, library_id: &str) -> DbTruthSnapshot {
-    let (online_total, hash_done, thumb_done, thumb_failed): (i64, i64, i64, i64) = conn
+    let (online_total, hash_done, hash_failed, thumb_done, thumb_failed): (i64, i64, i64, i64, i64) = conn
         .query_row(
             "SELECT
                 COUNT(DISTINCT a.asset_id),
                 COUNT(DISTINCT CASE WHEN f.hash_state = 'verified' THEN a.asset_id END),
+                COUNT(DISTINCT CASE WHEN f.hash_state = 'missing' THEN a.asset_id END),
                 COUNT(DISTINCT CASE WHEN a.thumb_rel_path IS NOT NULL AND a.thumb_rel_path != '' THEN a.asset_id END),
                 COUNT(DISTINCT CASE WHEN a.thumb_rel_path = '' THEN a.asset_id END)
              FROM logical_assets a
@@ -55,9 +57,9 @@ fn query_db_truth_snapshot(conn: &Connection, library_id: &str) -> DbTruthSnapsh
              WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
                AND a.vault_state = 'none' AND a.is_deleted = 0",
             [library_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .unwrap_or((0, 0, 0, 0));
+        .unwrap_or((0, 0, 0, 0, 0));
 
     if online_total == 0 {
         let has_online_roots: i64 = conn
@@ -73,6 +75,7 @@ fn query_db_truth_snapshot(conn: &Connection, library_id: &str) -> DbTruthSnapsh
             sem_done: 0,
             sem_failed: 0,
             hash_done: 0,
+            hash_failed: 0,
             thumb_done: 0,
             thumb_failed: 0,
             core_done: 0,
@@ -119,6 +122,7 @@ fn query_db_truth_snapshot(conn: &Connection, library_id: &str) -> DbTruthSnapsh
         sem_done,
         sem_failed,
         hash_done,
+        hash_failed,
         thumb_done,
         thumb_failed,
         core_done,
@@ -198,6 +202,7 @@ pub(crate) fn reconcile_jobs_with_db_truth(
         sem_done,
         sem_failed,
         hash_done,
+        hash_failed,
         thumb_done,
         thumb_failed,
         core_done,
@@ -218,7 +223,7 @@ pub(crate) fn reconcile_jobs_with_db_truth(
         let kind = job["job_type"].as_str().unwrap_or("").to_string();
         let (done, failed) = match kind.as_str() {
             "semantic_embed" => (sem_done, sem_failed),
-            "blake3_hash" => (hash_done, job["failed_items"].as_i64().unwrap_or(0)),
+            "blake3_hash" => (hash_done, hash_failed),
             "thumbnail_gen" => (thumb_done, thumb_failed),
             "ocr_extract" | "ai_provenance" => (core_done, core_failed),
             _ => continue,
