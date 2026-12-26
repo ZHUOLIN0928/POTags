@@ -27,6 +27,7 @@ public struct SidebarView: View {
     private var selectionBinding: Binding<SidebarDestination?> {
         Binding(
             get: {
+                if store.storyboardState.isPresented { return nil }
                 if case .person = store.selection {
                     return .people
                 }
@@ -34,6 +35,7 @@ public struct SidebarView: View {
             },
             set: { newValue in
                 guard let newValue else { return }
+                store.storyboardState.isPresented = false
                 store.selectDestination(newValue)
             }
         )
@@ -90,6 +92,12 @@ public struct SidebarView: View {
                     SidebarPlacesCount(placesState: store.placesState)
                 }
                 .tag(SidebarDestination.places)
+
+                Button { store.openStoryboard() } label: {
+                    sidebarItem(title: "故事板", symbol: "rectangle.3.group", count: nil)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(SubtleCardButtonStyle(cornerRadius: 6, isSelected: store.storyboardState.isPresented, fillWhenIdle: false))
 
                 if let recent = smartById["smart-recent"] {
                     sidebarItem(title: recent.title, symbol: recent.systemSymbol, count: recent.assetCount)
@@ -172,6 +180,12 @@ public struct SidebarView: View {
 
                 SidebarVaultRow(vaultState: store.vaultState)
                     .tag(SidebarDestination.vault)
+
+                Button { store.openTriage() } label: {
+                    sidebarItem(title: "极速选片", symbol: "square.stack.3d.up", count: nil)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(SubtleCardButtonStyle(cornerRadius: 6, fillWhenIdle: false))
 
                 HStack(spacing: 10) {
                     Image(systemName: "gauge.with.dots.needle.33percent")

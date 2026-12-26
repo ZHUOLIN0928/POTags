@@ -97,10 +97,13 @@ public extension AppStore {
 
             while cursor < uncached.count {
                 if Task.isCancelled { break }
-                while self.isLightboxOpen
-                    || !self.preferences.enableQualityAndDedup
+                if !self.preferences.enableQualityAndDedup
                     || self.jobsState.status.globalPolicy == .paused
                     || self.jobsState.status.jobs.first(where: { $0.jobId == "job-quality-dedup" })?.status == .paused {
+                    await self.analysisCache.flush()
+                    return
+                }
+                while self.isLightboxOpen {
                     if Task.isCancelled { await self.analysisCache.flush(); return }
                     try? await Task.sleep(for: .milliseconds(400))
                 }
@@ -305,10 +308,13 @@ public extension AppStore {
 
             while cursor < uncached.count {
                 if Task.isCancelled { break }
-                while self.isLightboxOpen
-                    || !self.preferences.enableFaceRecognition
+                if !self.preferences.enableFaceRecognition
                     || self.jobsState.status.globalPolicy == .paused
                     || self.jobsState.status.jobs.contains(where: { ($0.jobId == "job-faces" || $0.jobType == "face_cluster") && $0.status == .paused }) {
+                    await self.analysisCache.flush()
+                    return
+                }
+                while self.isLightboxOpen {
                     if Task.isCancelled { await self.analysisCache.flush(); return }
                     try? await Task.sleep(for: .milliseconds(400))
                 }
@@ -461,15 +467,17 @@ public extension AppStore {
             rpcConnected = true
             daemonBridge.daemonDbPath = ping.dbPath ?? expectedDbPath
             daemonBridge.daemonModelsStatus = ping.modelsStatus
+            daemonBridge.coremlCircuitTrips = ping.coremlCircuitTrips ?? 0
             daemonBridge.lastDaemonError = nil
             rpcPingStatusMessage = "已连接 · v\(ping.engineVersion)"
+            await subscribeToDaemonEvents()
             await syncPerformanceConfigToDaemon()
             return true
         }
 
-        // 若切库或旧进程指向的 DB 已失效，先优雅终止旧 `potagsd` 子进程
+        // 若切库或旧进程指向的 DB 已失效，先异步优雅终止旧 `potagsd` 子进程（绝不阻塞 @MainActor）
         if forceRestart || (daemonProcess.boundDbDir != nil && daemonProcess.boundDbDir != stdDbDir) {
-            daemonProcess.terminateManagedDaemon()
+            await daemonProcess.terminateManagedDaemonAsync()
         }
 
         let modelDir = resolveDaemonModelDir()
@@ -486,7 +494,7 @@ public extension AppStore {
             "POTAGS_ENABLE_SIGLIP2": perf.enableSigLIP2Pack ? "1" : "0",
             "POTAGS_ENABLE_NSFW": perf.enableNSFWPack ? "1" : "0"
         ]
-        switch daemonProcess.launchDaemon(dbDir: stdDbDir, modelDir: modelDir, extraEnv: perfEnv) {
+        switch await daemonProcess.launchDaemonAsync(dbDir: stdDbDir, modelDir: modelDir, extraEnv: perfEnv) {
         case .failure(let error):
             rpcConnected = false
             let msg = error.localizedDescription
@@ -510,8 +518,10 @@ public extension AppStore {
                 rpcConnected = true
                 daemonBridge.daemonDbPath = ping.dbPath ?? expectedDbPath
                 daemonBridge.daemonModelsStatus = ping.modelsStatus
+                daemonBridge.coremlCircuitTrips = ping.coremlCircuitTrips ?? 0
                 daemonBridge.lastDaemonError = nil
                 rpcPingStatusMessage = "已连接 · v\(ping.engineVersion)"
+                await subscribeToDaemonEvents()
                 await syncPerformanceConfigToDaemon()
                 return true
             }

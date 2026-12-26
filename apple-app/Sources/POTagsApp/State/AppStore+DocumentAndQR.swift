@@ -99,7 +99,11 @@ public extension AppStore {
         var scanned = 0
         for item in uncached {
             if Task.isCancelled { break }
-            while isLightboxOpen || jobsState.status.globalPolicy == .paused {
+            if jobsState.status.globalPolicy == .paused {
+                await analysisCache.flush()
+                return
+            }
+            while isLightboxOpen {
                 if Task.isCancelled { await analysisCache.flush(); return }
                 try? await Task.sleep(for: .milliseconds(450))
             }

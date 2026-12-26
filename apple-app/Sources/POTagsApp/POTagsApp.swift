@@ -36,6 +36,12 @@ struct POTagsApp: App {
             SidebarCommands()
 
             CommandMenu("图库") {
+                Button("命令面板与快速搜索...") {
+                    store.toggleCommandPalette()
+                }
+                .keyboardShortcut("k", modifiers: .command)
+                .disabled(store.launchPhase != .workspace || store.triageState.isPresented)
+
                 Button("搜索照片") {
                     guard store.canSearchCurrentView else { return }
                     store.searchFocusTrigger += 1

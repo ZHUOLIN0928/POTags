@@ -366,7 +366,7 @@ public final class AppPreferences {
         self.defaultExportDir = defaults.string(forKey: Key.defaultExportDir) ?? POTagsFormatters.defaultExportDirectory()
         self.defaultExportMode = defaults.string(forKey: Key.defaultExportMode).flatMap(ExportMode.init(rawValue:)) ?? .filesOnly
         self.enableXMPSidecar = defaults.object(forKey: Key.enableXMPSidecar) as? Bool ?? true
-        self.embedNotesToPhotos = defaults.object(forKey: Key.embedNotesToPhotos) as? Bool ?? true
+        self.embedNotesToPhotos = defaults.object(forKey: Key.embedNotesToPhotos) as? Bool ?? false
         self.stripLocationOnExport = defaults.object(forKey: Key.stripLocationOnExport) as? Bool ?? false
 
         self.externalModelDir = defaults.string(forKey: Key.externalModelDir) ?? POTagsFormatters.defaultExtensionsDirectory()

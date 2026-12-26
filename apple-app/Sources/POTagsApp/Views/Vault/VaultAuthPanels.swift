@@ -157,6 +157,7 @@ struct VaultUnlockPanel: View {
     let onCancel: (() -> Void)?
 
     @ViewState private var passphrase: String = ""
+    @ViewState private var isUsingRecoveryMode: Bool = false
     @FocusState private var isPassFocused: Bool
 
     var body: some View {
@@ -167,11 +168,15 @@ struct VaultUnlockPanel: View {
                     .font(POTagsTheme.iconHero)
                     .foregroundStyle(.primary)
 
-                Text("私密保险箱已锁定")
+                Text(isUsingRecoveryMode ? "重置保险箱口令" : "私密保险箱已锁定")
                     .font(POTagsTheme.fontTitle2)
                     .tracking(-0.4)
 
-                Text(subtitle ?? (count > 0 ? "已加密保护 \(count) 项私密媒体 · 解锁后方可浏览" : "输入主口令或使用触控 ID 解锁"))
+                Text(
+                    isUsingRecoveryMode
+                        ? "输入恢复密钥以设置新主口令并解锁"
+                        : (subtitle ?? (count > 0 ? "已加密保护 \(count) 项私密媒体 · 解锁后方可浏览" : "输入主口令或使用触控 ID 解锁"))
+                )
                     .font(POTagsTheme.fontSubheadline)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
@@ -179,52 +184,76 @@ struct VaultUnlockPanel: View {
                     .frame(maxWidth: 380)
             }
 
-            VStack(alignment: .leading, spacing: 12) {
-                if let err = vaultState.errorMessage {
-                    InlineFeedbackBanner(message: err, isError: true) {
+            if isUsingRecoveryMode && store.isUsingRealEncryptedVault {
+                VaultRecoveryResetPanel(store: store, vaultState: vaultState) {
+                    withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                        isUsingRecoveryMode = false
                         vaultState.errorMessage = nil
                     }
                 }
-
-                HStack(spacing: 8) {
-                    SecureField("输入主口令", text: $passphrase)
-                        .textFieldStyle(.plain)
-                        .font(POTagsTheme.fontBody)
-                        .focused($isPassFocused)
-                        .padding(12)
-                        .potagsFieldChrome(isFocused: isPassFocused, cornerRadius: 12)
-                        .onSubmit(submitUnlock)
-
-                    Button {
-                        submitUnlock()
-                    } label: {
-                        Image(systemName: "arrow.right")
-                            .font(POTagsTheme.iconRegular)
-                    }
-                    .buttonStyle(PrimaryActionButtonStyle())
-                    .disabled(vaultState.isBusy || passphrase.isEmpty)
-                    .help("解锁")
-                }
-
-                if vaultState.status.touchIdEnabled && vaultState.status.touchIdSupported {
-                    Button {
-                        Task { await store.unlockVaultWithTouchID() }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "touchid")
-                                .font(POTagsTheme.iconMedium)
-                            Text("使用触控 ID 解锁")
-                                .font(POTagsTheme.fontBodyMedium)
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let err = vaultState.errorMessage {
+                        InlineFeedbackBanner(message: err, isError: true) {
+                            vaultState.errorMessage = nil
                         }
-                        .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(QuietSecondaryButtonStyle())
-                    .disabled(vaultState.isBusy)
+
+                    HStack(spacing: 8) {
+                        SecureField("输入主口令", text: $passphrase)
+                            .textFieldStyle(.plain)
+                            .font(POTagsTheme.fontBody)
+                            .focused($isPassFocused)
+                            .padding(12)
+                            .potagsFieldChrome(isFocused: isPassFocused, cornerRadius: 12)
+                            .onSubmit(submitUnlock)
+
+                        Button {
+                            submitUnlock()
+                        } label: {
+                            Image(systemName: "arrow.right")
+                                .font(POTagsTheme.iconRegular)
+                        }
+                        .buttonStyle(PrimaryActionButtonStyle())
+                        .disabled(vaultState.isBusy || passphrase.isEmpty)
+                        .help("解锁")
+                    }
+
+                    if vaultState.status.touchIdEnabled && vaultState.status.touchIdSupported {
+                        Button {
+                            Task { await store.unlockVaultWithTouchID() }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "touchid")
+                                    .font(POTagsTheme.iconMedium)
+                                Text("使用触控 ID 解锁")
+                                    .font(POTagsTheme.fontBodyMedium)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(QuietSecondaryButtonStyle())
+                        .disabled(vaultState.isBusy)
+                    }
+
+                    if store.isUsingRealEncryptedVault {
+                        HStack {
+                            Spacer()
+                            Button("使用恢复密钥重置口令") {
+                                withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                                    vaultState.errorMessage = nil
+                                    isUsingRecoveryMode = true
+                                }
+                            }
+                            .buttonStyle(InlineTextButtonStyle())
+                            Spacer()
+                        }
+                        .padding(.top, 2)
+                    }
                 }
+                .padding(20)
+                .frame(maxWidth: 380)
+                .quietSurfaceCard(cornerRadius: 18)
             }
-            .padding(20)
-            .frame(maxWidth: 380)
-            .quietSurfaceCard(cornerRadius: 18)
 
             if let onCancel {
                 Button("取消", action: onCancel)

@@ -117,18 +117,21 @@ public extension AppStore {
 
     private func applyVerifiedUpdateArchive(_ archiveURL: URL) {
         cloudState.updatePhase = .installing
+        let managedPID = daemonProcess.managedPID
         do {
             try AppUpdateService.installVerifiedArchiveAndRelaunch(
                 archiveURL: archiveURL,
-                currentBundleURL: Bundle.main.bundleURL
+                currentBundleURL: Bundle.main.bundleURL,
+                managedDaemonPID: managedPID
             ) { [weak self] in
                 self?.cloudState.showUpdateSheet = false
                 self?.cancelBackgroundWorkersForShutdown()
                 LibraryWindowRegistry.shared.terminateSecondaryDaemons()
-                self?.daemonProcess.terminateManagedDaemon()
                 BackgroundResidencyController.shared.markExplicitQuitForSelfUpdate()
-                NSApp.terminate(nil)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                Task { @MainActor [weak self] in
+                    await self?.daemonProcess.terminateManagedDaemonAsync()
+                    NSApp.terminate(nil)
+                    try? await Task.sleep(for: .milliseconds(350))
                     Darwin.exit(0)
                 }
             }
@@ -184,13 +187,28 @@ public extension AppStore {
         TelemetryService.recordFeatureUse(key)
     }
 
+    private func collectTelemetryErrorCodes() -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for job in jobsState.status.jobs where job.failedItems > 0 {
+            let safeType = job.jobType
+                .lowercased()
+                .replacingOccurrences(of: "-", with: "_")
+            counts["\(safeType)_failed", default: 0] += job.failedItems
+        }
+        return TelemetryService.sanitizeErrorCodes(counts)
+    }
+
+    private func collectCoreMLCircuitTrips() -> Int {
+        daemonBridge.coremlCircuitTrips
+    }
+
     func refreshTelemetryPreviewJSON() {
         let payload = TelemetryService.buildPayload(
             jobsStatus: jobsState.status,
             totalOnlineAssets: max(totalLibraryAssetCount, cachedAllAssets.count),
             eventType: "heartbeat",
-            errorCodes: [:],
-            coremlCircuitTrips: 0,
+            errorCodes: collectTelemetryErrorCodes(),
+            coremlCircuitTrips: collectCoreMLCircuitTrips(),
             channel: preferences.updateChannel,
             consent: preferences.effectiveTelemetryConsent
         )
@@ -216,8 +234,8 @@ public extension AppStore {
             jobsStatus: jobsState.status,
             totalOnlineAssets: max(totalLibraryAssetCount, cachedAllAssets.count),
             eventType: "heartbeat",
-            errorCodes: [:],
-            coremlCircuitTrips: 0,
+            errorCodes: collectTelemetryErrorCodes(),
+            coremlCircuitTrips: collectCoreMLCircuitTrips(),
             force: force
         )
         if let sentAt = result.sentAt {

@@ -117,11 +117,17 @@ public enum JobPolicy: String, Codable, Sendable, CaseIterable, Hashable {
 }
 
 public enum JobStatus: String, Codable, Sendable, CaseIterable, Hashable {
-    case queued
-    case running
-    case paused
-    case completed
-    case failed
+    case queued, running, paused, completed, failed
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        let raw = try c.decode(String.self)
+        if raw == "cancelled" || raw == "canceled" { self = .paused; return }
+        guard let value = JobStatus(rawValue: raw) else {
+            throw DecodingError.dataCorruptedError(in: c, debugDescription: "Unknown JobStatus: \(raw)")
+        }
+        self = value
+    }
 
     public var displayName: String {
         switch self {
@@ -618,27 +624,28 @@ public struct BackgroundJob: Codable, Sendable, Identifiable, Hashable {
     }
 
     public init(
-        jobId: String,
-        jobType: String,
-        title: String,
-        status: JobStatus,
-        schedulePolicy: JobPolicy,
-        totalItems: Int,
-        processedItems: Int,
-        failedItems: Int,
-        currentItemLabel: String,
-        updatedAt: String
+        jobId: String, jobType: String, title: String, status: JobStatus,
+        schedulePolicy: JobPolicy, totalItems: Int, processedItems: Int,
+        failedItems: Int, currentItemLabel: String, updatedAt: String
     ) {
-        self.jobId = jobId
-        self.jobType = jobType
-        self.title = title
-        self.status = status
-        self.schedulePolicy = schedulePolicy
-        self.totalItems = totalItems
-        self.processedItems = processedItems
-        self.failedItems = failedItems
-        self.currentItemLabel = currentItemLabel
-        self.updatedAt = updatedAt
+        self.jobId = jobId; self.jobType = jobType; self.title = title; self.status = status
+        self.schedulePolicy = schedulePolicy; self.totalItems = totalItems
+        self.processedItems = processedItems; self.failedItems = failedItems
+        self.currentItemLabel = currentItemLabel; self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.jobId = try c.decode(String.self, forKey: .jobId)
+        self.jobType = try c.decode(String.self, forKey: .jobType)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.status = try c.decode(JobStatus.self, forKey: .status)
+        self.schedulePolicy = try c.decode(JobPolicy.self, forKey: .schedulePolicy)
+        self.totalItems = try c.decode(Int.self, forKey: .totalItems)
+        self.processedItems = try c.decode(Int.self, forKey: .processedItems)
+        self.failedItems = try c.decode(Int.self, forKey: .failedItems)
+        self.currentItemLabel = try c.decodeIfPresent(String.self, forKey: .currentItemLabel) ?? ""
+        self.updatedAt = try c.decode(String.self, forKey: .updatedAt)
     }
 }
 

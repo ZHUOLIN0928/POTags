@@ -346,4 +346,176 @@ struct CloudUpdateAndTelemetryTests {
         #expect(decoded.channel == "beta")
         #expect(decoded.featureCounts == ["quicklook_open": 5, "semantic_search": 3])
     }
+
+    @Test("BackgroundJob decodes null/omitted current_item_label and cancelled status safely")
+    func backgroundJobDecodingHandlesNullAndCancelled() throws {
+        let nullLabelJSON = Data("""
+        {
+            "job_id": "job-null",
+            "job_type": "ocr_extract",
+            "title": "OCR",
+            "status": "cancelled",
+            "schedule_policy": "idle_only",
+            "total_items": 10,
+            "processed_items": 3,
+            "failed_items": 0,
+            "current_item_label": null,
+            "updated_at": "2026-12-26T00:00:00Z"
+        }
+        """.utf8)
+        let decodedNull = try JSONDecoder().decode(BackgroundJob.self, from: nullLabelJSON)
+        #expect(decodedNull.currentItemLabel == "")
+        #expect(decodedNull.status == .paused)
+
+        let omittedLabelJSON = Data("""
+        {
+            "job_id": "job-omitted",
+            "job_type": "semantic_embed",
+            "title": "Embed",
+            "status": "canceled",
+            "schedule_policy": "auto",
+            "total_items": 5,
+            "processed_items": 1,
+            "failed_items": 0,
+            "updated_at": "2026-12-26T00:00:00Z"
+        }
+        """.utf8)
+        let decodedOmitted = try JSONDecoder().decode(BackgroundJob.self, from: omittedLabelJSON)
+        #expect(decodedOmitted.currentItemLabel == "")
+        #expect(decodedOmitted.status == .paused)
+    }
+
+    @Test("Self-update script avoids global pkill and scopes daemon termination")
+    func selfUpdateScriptScopingAndCleanup() {
+        let withPID = AppUpdateService.buildSelfUpdateScript(
+            pid: 1234,
+            managedDaemonPID: 5678,
+            stagedAppPath: "/tmp/stage/POTags.app",
+            targetAppPath: "/Applications/POTags.app",
+            backupAppPath: "/Applications/POTags.app.bak",
+            archivePath: "/tmp/update.zip",
+            stagingDirPath: "/tmp/stage",
+            scriptDirPath: "/tmp/potags-update-abc"
+        )
+        #expect(!withPID.contains("pkill -TERM -x potagsd"))
+        #expect(withPID.contains("MANAGED_DAEMON_PID=5678"))
+        #expect(withPID.contains("kill -TERM \"$MANAGED_DAEMON_PID\""))
+        #expect(withPID.contains("rm -rf \"$SCRIPT_DIR\""))
+
+        let withoutPID = AppUpdateService.buildSelfUpdateScript(
+            pid: 1234,
+            managedDaemonPID: nil,
+            stagedAppPath: "/tmp/stage/POTags.app",
+            targetAppPath: "/Applications/POTags.app",
+            backupAppPath: "/Applications/POTags.app.bak",
+            archivePath: "/tmp/update.zip",
+            stagingDirPath: "/tmp/stage",
+            scriptDirPath: "/tmp/potags-update-def"
+        )
+        #expect(!withoutPID.contains("pkill -TERM -x potagsd"))
+        #expect(withoutPID.contains("/usr/bin/pkill -TERM -f \"$TARGET_APP/Contents/Resources/potagsd\""))
+    }
+
+    @Test("GitHub fallback rejects unsigned releases and accepts valid signed metadata")
+    func githubFallbackRejectsUnsignedReleases() async throws {
+        final class StubProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var responder: ((URLRequest) -> (Int, Data))?
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let handler = Self.lock.withLock { Self.responder }
+                let (code, body) = handler?(request) ?? (500, Data())
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: code,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: body)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+
+            static func setResponder(_ fn: @escaping (URLRequest) -> (Int, Data)) {
+                lock.withLock { responder = fn }
+            }
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        // 1. No POTags-release-meta.json asset -> unsigned release rejected (nil).
+        StubProtocol.setResponder { req in
+            if req.url?.path.contains("manifest.json") == true {
+                return (503, Data())
+            }
+            let gh = """
+            {"tag_name":"v2.2.0","assets":[{"name":"POTags-2.2.0.zip","size":100,"browser_download_url":"https://example.com/POTags-2.2.0.zip"}]}
+            """
+            return (200, Data(gh.utf8))
+        }
+        let noMeta = try await AppUpdateService.fetchManifest(endpointURL: "https://worker.invalid", session: session)
+        #expect(noMeta.latestRelease == nil)
+
+        // 2. POTags-release-meta.json with empty signature -> rejected (nil).
+        StubProtocol.setResponder { req in
+            if req.url?.path.contains("manifest.json") == true { return (503, Data()) }
+            if req.url?.lastPathComponent == "POTags-release-meta.json" {
+                let meta = """
+                {"version":"2.2.0","download_url":"https://example.com/POTags-2.2.0.zip","sha256":"\(String(repeating: "a", count: 64))","byte_size":100,"ed25519_sig":""}
+                """
+                return (200, Data(meta.utf8))
+            }
+            let gh = """
+            {"tag_name":"v2.2.0","assets":[{"name":"POTags-release-meta.json","size":200,"browser_download_url":"https://example.com/POTags-release-meta.json"}]}
+            """
+            return (200, Data(gh.utf8))
+        }
+        let emptySig = try await AppUpdateService.fetchManifest(endpointURL: "https://worker.invalid", session: session)
+        #expect(emptySig.latestRelease == nil)
+
+        // 3. POTags-release-meta.json with invalid sha256 (not 64 hex) -> rejected (nil).
+        StubProtocol.setResponder { req in
+            if req.url?.path.contains("manifest.json") == true { return (503, Data()) }
+            if req.url?.lastPathComponent == "POTags-release-meta.json" {
+                let meta = """
+                {"version":"2.2.0","download_url":"https://example.com/POTags-2.2.0.zip","sha256":"not-hex","byte_size":100,"ed25519_sig":"validSigBase64=="}
+                """
+                return (200, Data(meta.utf8))
+            }
+            let gh = """
+            {"tag_name":"v2.2.0","assets":[{"name":"POTags-release-meta.json","size":200,"browser_download_url":"https://example.com/POTags-release-meta.json"}]}
+            """
+            return (200, Data(gh.utf8))
+        }
+        let badSha = try await AppUpdateService.fetchManifest(endpointURL: "https://worker.invalid", session: session)
+        #expect(badSha.latestRelease == nil)
+
+        // 4. Valid 64-hex sha256 + non-empty signature -> accepted.
+        let validHex = String(repeating: "0123456789abcdef", count: 4)
+        StubProtocol.setResponder { req in
+            if req.url?.path.contains("manifest.json") == true { return (503, Data()) }
+            if req.url?.lastPathComponent == "POTags-release-meta.json" {
+                let meta = """
+                {"version":"2.2.0","download_url":"https://example.com/POTags-2.2.0.zip","sha256":"\(validHex)","byte_size":100,"ed25519_sig":"validSigBase64=="}
+                """
+                return (200, Data(meta.utf8))
+            }
+            let gh = """
+            {"tag_name":"v2.2.0","assets":[{"name":"POTags-release-meta.json","size":200,"browser_download_url":"https://example.com/POTags-release-meta.json"}]}
+            """
+            return (200, Data(gh.utf8))
+        }
+        let valid = try await AppUpdateService.fetchManifest(endpointURL: "https://worker.invalid", session: session)
+        #expect(valid.latestRelease?.version == "2.2.0")
+        #expect(valid.latestRelease?.sha256 == validHex)
+        #expect(valid.latestRelease?.ed25519Sig == "validSigBase64==")
+    }
 }

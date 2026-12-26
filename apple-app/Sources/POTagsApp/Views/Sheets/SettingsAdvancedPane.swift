@@ -45,22 +45,11 @@ struct SettingsExportPane: View {
                 SettingsRowDivider()
                 SettingsToggleRow(title: "附带元数据文件", isOn: $prefs.enableXMPSidecar)
                 SettingsRowDivider()
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("备注同步写入照片原片")
-                            .font(POTagsTheme.fontBody)
-                        Text("保存手写备注时自动写入 JPEG / PNG / HEIC 的标准 EXIF 与 XMP（Windows 与访达可读，不改动视频与 RAW，不影响去重指纹）")
-                            .font(POTagsTheme.fontCaption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer()
-                    Toggle("", isOn: $prefs.embedNotesToPhotos)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 11)
+                SettingsToggleRow(
+                    title: "备注同步写入照片原片",
+                    infoHint: "保存手写备注时自动写入 JPEG / PNG / HEIC 的标准 EXIF 与 XMP（Windows 与访达可读，不改动视频与 RAW，不影响去重指纹）。",
+                    isOn: $prefs.embedNotesToPhotos
+                )
                 SettingsRowDivider()
                 SettingsToggleRow(title: "导出时移除位置信息", isOn: $prefs.stripLocationOnExport)
             }

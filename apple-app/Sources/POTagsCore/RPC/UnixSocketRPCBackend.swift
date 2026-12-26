@@ -180,8 +180,12 @@ public struct POSIXUnixSocketTransport: RPCFrameTransport {
             var totalSent = 0
             while totalSent < frame.count {
                 let sent = Darwin.send(fd, base.advanced(by: totalSent), frame.count - totalSent, 0)
-                if sent <= 0 {
+                if sent < 0 {
+                    if errno == EINTR { continue }
                     throw POTagsBackendError.transportError("写入失败：\(String(cString: strerror(errno)))")
+                }
+                if sent == 0 {
+                    throw POTagsBackendError.transportError("写入失败：对端已关闭连接")
                 }
                 totalSent += sent
             }
@@ -194,6 +198,7 @@ public struct POSIXUnixSocketTransport: RPCFrameTransport {
         while true {
             let received = Darwin.recv(fd, &chunk, chunk.count, 0)
             if received < 0 {
+                if errno == EINTR { continue }
                 throw POTagsBackendError.transportError("读取响应失败：\(String(cString: strerror(errno)))")
             }
             if received == 0 {
@@ -234,12 +239,34 @@ public actor UnixSocketRPCBackend: POTagsBackendClient {
 
     public init(socketPath: String = UnixSocketRPCBackend.defaultSocketPath, timeoutSeconds: TimeInterval = 15.0) {
         self.boundSocketPath = socketPath
-        self.transport = POSIXUnixSocketTransport(socketPath: socketPath, timeoutSeconds: timeoutSeconds)
+        self.transport = MultiplexedUnixSocketTransport(socketPath: socketPath, timeoutSeconds: timeoutSeconds)
     }
 
     public init(transport: any RPCFrameTransport) {
-        self.boundSocketPath = (transport as? POSIXUnixSocketTransport)?.socketPath
+        if let multiplexed = transport as? MultiplexedUnixSocketTransport {
+            self.boundSocketPath = multiplexed.socketPath
+        } else if let posix = transport as? POSIXUnixSocketTransport {
+            self.boundSocketPath = posix.socketPath
+        } else {
+            self.boundSocketPath = nil
+        }
         self.transport = transport
+    }
+
+    deinit {
+        (transport as? MultiplexedUnixSocketTransport)?.close()
+    }
+
+    public nonisolated func setEventNotificationHandler(_ handler: (@Sendable (Data) -> Void)?) {
+        (transport as? MultiplexedUnixSocketTransport)?.setNotificationHandler(handler)
+    }
+
+    public func eventsSubscribe() async throws -> EventsSubscribeResult {
+        try await callRaw(methodName: "events.subscribe", params: EmptyParams())
+    }
+
+    public nonisolated func closeTransport() {
+        (transport as? MultiplexedUnixSocketTransport)?.close()
     }
 
     private func call<Params: Encodable & Sendable, Result: Decodable & Sendable>(

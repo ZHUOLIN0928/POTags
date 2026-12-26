@@ -20,6 +20,8 @@ public struct LibraryManagerSheetView: View {
     @ViewState private var isCreatingNew: Bool = false
     @ViewState private var draftNewName: String = "我的资源库"
     @ViewState private var pendingClearRecord: KnownLibraryRecord?
+    @ViewState private var showRenamePopover: Bool = false
+    @ViewState private var draftRename: String = ""
     @ViewState private var toastMessage: String?
     @ViewState private var toastIsError: Bool = false
     @ViewState private var toastDismissTask: Task<Void, Never>?
@@ -89,14 +91,8 @@ public struct LibraryManagerSheetView: View {
         } message: {
             Text("将清空该资源库的索引记录并重置后台任务，绝不会删除或改动磁盘原图。")
         }
-        .frame(
-            minWidth: isStartupRecovery ? 820 : 860,
-            minHeight: isStartupRecovery ? 540 : 580
-        )
-        .frame(
-            width: isStartupRecovery ? nil : 900,
-            height: isStartupRecovery ? nil : 600
-        )
+        .frame(minWidth: isStartupRecovery ? 820 : 860, minHeight: isStartupRecovery ? 540 : 580)
+        .frame(width: isStartupRecovery ? nil : 900, height: isStartupRecovery ? nil : 600)
         .task(id: request) { await health.refresh(request) }
         .onReceive(workspace.publisher(for: NSWorkspace.didMountNotification)) { _ in refreshID &+= 1 }
         .onReceive(workspace.publisher(for: NSWorkspace.didUnmountNotification)) { _ in refreshID &+= 1 }
@@ -124,6 +120,17 @@ public struct LibraryManagerSheetView: View {
                 .buttonStyle(GhostIconButtonStyle(size: 26))
                 .accessibilityLabel("刷新资源库状态")
                 .help("刷新资源库状态")
+                Button {
+                    draftRename = selectedRecord?.name ?? store.activeLibraryName
+                    showRenamePopover = true
+                } label: {
+                    Image(systemName: "pencil").font(POTagsTheme.iconSmall)
+                }
+                .buttonStyle(GhostIconButtonStyle(size: 26))
+                .disabled(!isSelectedRecordActive)
+                .accessibilityLabel("重命名当前资源库")
+                .help("重命名当前资源库")
+                .popover(isPresented: $showRenamePopover, arrowEdge: .bottom) { renamePopoverContent }
                 if !isStartupRecovery {
                     Button {
                         dismiss()
@@ -202,6 +209,45 @@ public struct LibraryManagerSheetView: View {
                 .buttonStyle(QuietSecondaryButtonStyle())
             }
             .padding(12)
+        }
+    }
+
+    private var isSelectedRecordActive: Bool {
+        selectedRecord.map {
+            store.launchPhase == .workspace
+                && POTagsDaemonPaths.standardizeDirectory($0.dbDir) == POTagsDaemonPaths.standardizeDirectory(store.activeLibraryDbDir)
+        } ?? false
+    }
+
+    private var renamePopoverContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("重命名资源库").font(POTagsTheme.fontBodyStrong)
+            TextField("输入资源库名称", text: $draftRename).textFieldStyle(.roundedBorder).onSubmit { performRenameActiveLibrary() }
+            HStack {
+                Spacer()
+                Button("取消") { showRenamePopover = false }.buttonStyle(QuietSecondaryButtonStyle())
+                Button("保存") { performRenameActiveLibrary() }.buttonStyle(PrimaryActionButtonStyle())
+            }
+        }
+        .padding(14).frame(width: 260)
+    }
+
+    private func performRenameActiveLibrary() {
+        let trimmed = draftRename.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 128 else {
+            return presentSheetToast("资源库名称不能为空且不超过 128 个字符", isError: true)
+        }
+        showRenamePopover = false
+        Task {
+            guard store.dataSourceMode == .unixSocketRPC || (store.rpcConnected && store.daemonBridge.daemonLibraryId != nil) else {
+                store.activeLibraryName = trimmed; store.persistActiveLibrarySnapshotToRegistry()
+                return presentSheetToast("已重命名为「\(trimmed)」", isError: false)
+            }
+            do {
+                let renamed = try await store.rpcBackend.libraryRename(LibraryRenameParams(libraryId: store.effectiveDaemonLibraryId ?? store.activeLibraryId, name: trimmed))
+                store.activeLibraryName = renamed.name; store.persistActiveLibrarySnapshotToRegistry(); refreshID &+= 1
+                presentSheetToast("已重命名为「\(renamed.name)」", isError: false)
+            } catch { presentSheetToast("重命名失败：\(error.localizedDescription)", isError: true) }
         }
     }
 

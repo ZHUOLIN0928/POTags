@@ -82,9 +82,11 @@ public extension AppStore {
             daemonBridge.daemonLibraryId = target.library.libraryId
             daemonBridge.daemonDbPath = target.databasePath
             daemonBridge.daemonSocketPath = path
+            daemonBridge.coremlCircuitTrips = ping.coremlCircuitTrips ?? 0
             dataSourceMode = .unixSocketRPC
             rpcConnected = true
             rpcPingStatusMessage = message
+            await subscribeToDaemonEvents()
             await refreshAll()
             guard rpcBackend === candidate, dataSourceMode == .unixSocketRPC else {
                 return (false, "已切换资源库")
@@ -112,6 +114,8 @@ public extension AppStore {
         detailRefreshTask = nil
         daemonStartTask?.cancel()
         daemonStartTask = nil
+        syncLocalToDaemonTask?.cancel()
+        syncLocalToDaemonTask = nil
         ThumbnailCache.shared.cancelAllPrefetches()
         selection = .allPhotos
         previousNonTaskDestination = .allPhotos

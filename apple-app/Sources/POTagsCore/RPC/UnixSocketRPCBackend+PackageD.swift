@@ -97,6 +97,12 @@ public extension UnixSocketRPCBackend {
     func jobsSetPerformance(_ params: JobsPerformanceConfigParams) async throws -> JobsPerformanceConfigParams {
         try await callRaw(methodName: "jobs.set_performance", params: params)
     }
+
+    // MARK: - Places Points
+
+    func placesPoints(_ params: PlacesPointsParams) async throws -> PlacesPointsResult {
+        try await callRaw(methodName: "places.points", params: params)
+    }
 }
 
 public struct JobsReanalyzeParams: Codable, Sendable, Equatable {

@@ -9,6 +9,7 @@ public struct PrivateVaultView: View {
     let leadingSafeInset: CGFloat
 
     @ViewState private var containerWidth: CGFloat = 1040
+    @ViewState private var showRecoveryKeySheet: Bool = false
 
     public init(store: AppStore, leadingSafeInset: CGFloat = 0) {
         self.store = store
@@ -71,6 +72,14 @@ public struct PrivateVaultView: View {
                 await store.refreshVaultItems()
             }
         }
+        .sheet(isPresented: $showRecoveryKeySheet) {
+            VaultRecoveryKeySheet(store: store) {
+                showRecoveryKeySheet = false
+            }
+        }
+        .onChange(of: vaultState.isLocked) { _, locked in
+            if locked { showRecoveryKeySheet = false }
+        }
     }
 
     private func vaultHeaderBar(vaultState: VaultState) -> some View {
@@ -127,6 +136,22 @@ public struct PrivateVaultView: View {
                                         .padding(.horizontal, 14)
                                 }
                                 .buttonStyle(FloatingGlassControlButtonStyle(size: 40))
+                            }
+
+                            if store.isUsingRealEncryptedVault {
+                                Button {
+                                    showRecoveryKeySheet = true
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "key.fill")
+                                            .font(POTagsTheme.iconSmall)
+                                        Text("恢复密钥")
+                                            .font(POTagsTheme.fontBodyMedium)
+                                    }
+                                    .padding(.horizontal, 14)
+                                }
+                                .buttonStyle(FloatingGlassControlButtonStyle(size: 40))
+                                .help("查看、生成或轮换恢复密钥")
                             }
 
                             Button {

@@ -77,14 +77,19 @@ public extension AppStore {
         }
 
         for path in normalizedRoots where !existingRootPaths.contains(path) {
-            _ = try? await rpcBackend.libraryMountRoot(
-                LibraryMountRootParams(
-                    libraryId: libId,
-                    absPath: path,
-                    displayName: URL(fileURLWithPath: path).lastPathComponent,
-                    autoIngestNew: true
+            do {
+                _ = try await rpcBackend.libraryMountRoot(
+                    LibraryMountRootParams(
+                        libraryId: libId,
+                        absPath: path,
+                        displayName: URL(fileURLWithPath: path).lastPathComponent,
+                        autoIngestNew: true
+                    )
                 )
-            )
+            } catch {
+                NSLog("[POTags] libraryMountRoot failed (%@): %@", path, error.localizedDescription)
+                daemonBridge.lastDaemonError = "挂载目录失败：\(error.localizedDescription)"
+            }
         }
 
         await refreshDaemonRoots(libraryId: libId)
@@ -92,7 +97,11 @@ public extension AppStore {
 
         // 将当前调度策略与性能/闲时规则同步至 Rust 后端
         let desiredPolicy = jobsState.status.globalPolicy
-        _ = try? await rpcBackend.jobsSetPolicy(JobsSetPolicyParams(libraryId: libId, policy: desiredPolicy))
+        do {
+            _ = try await rpcBackend.jobsSetPolicy(JobsSetPolicyParams(libraryId: libId, policy: desiredPolicy))
+        } catch {
+            NSLog("[POTags] jobsSetPolicy sync failed: %@", error.localizedDescription)
+        }
         await syncPerformanceConfigToDaemon()
 
         await refreshDaemonAssetLookup(libraryId: libId, force: true)
@@ -146,7 +155,12 @@ public extension AppStore {
     /// 将用户在界面上切换的调度策略（暂停 / 闲时 / 全力）同步透传给 Rust `potagsd`
     func syncJobPolicyToDaemon(_ policy: JobPolicy) async {
         guard rpcConnected, let libId = daemonBridge.daemonLibraryId else { return }
-        _ = try? await rpcBackend.jobsSetPolicy(JobsSetPolicyParams(libraryId: libId, policy: policy))
+        do {
+            _ = try await rpcBackend.jobsSetPolicy(JobsSetPolicyParams(libraryId: libId, policy: policy))
+        } catch {
+            NSLog("[POTags] syncJobPolicyToDaemon failed: %@", error.localizedDescription)
+            daemonBridge.lastDaemonError = "同步调度策略失败：\(error.localizedDescription)"
+        }
     }
 
     /// 将用户自定义的内存上限、并发度、闲时规则、模型目录与分包启用开关实时同步至 `potagsd`
@@ -166,9 +180,14 @@ public extension AppStore {
             enableSiglip2: perf.enableSigLIP2Pack,
             enableNsfw: perf.enableNSFWPack
         )
-        if let applied = try? await rpcBackend.jobsSetPerformance(params),
-           let modelsStatus = applied.modelsStatus {
-            daemonBridge.daemonModelsStatus = modelsStatus
+        do {
+            let applied = try await rpcBackend.jobsSetPerformance(params)
+            if let modelsStatus = applied.modelsStatus {
+                daemonBridge.daemonModelsStatus = modelsStatus
+            }
+        } catch {
+            NSLog("[POTags] syncPerformanceConfigToDaemon failed: %@", error.localizedDescription)
+            daemonBridge.lastDaemonError = "同步性能配置失败：\(error.localizedDescription)"
         }
     }
 

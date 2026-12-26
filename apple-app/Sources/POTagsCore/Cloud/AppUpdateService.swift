@@ -40,12 +40,19 @@ public enum AppUpdateService {
                 request.timeoutInterval = 12
                 request.cachePolicy = .reloadIgnoringLocalCacheData
                 let (data, response) = try await session.data(for: request)
-                if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
-                    return try JSONDecoder().decode(CloudManifestResponse.self, from: data)
+                if let http = response as? HTTPURLResponse {
+                    if (200...299).contains(http.statusCode) {
+                        return try JSONDecoder().decode(CloudManifestResponse.self, from: data)
+                    }
+                    NSLog("[AppUpdateService] Primary manifest returned HTTP %d; falling back to GitHub Releases", http.statusCode)
+                } else {
+                    NSLog("[AppUpdateService] Primary manifest returned non-HTTP response; falling back to GitHub Releases")
                 }
             } catch {
-                // Fall back to GitHub Releases below.
+                NSLog("[AppUpdateService] Primary manifest failed (%@); falling back to GitHub Releases", error.localizedDescription)
             }
+        } else {
+            NSLog("[AppUpdateService] Invalid primary manifest URL for base %@; falling back to GitHub Releases", base)
         }
         return try await fetchGitHubFallbackManifest(session: session)
     }
@@ -98,25 +105,26 @@ public enum AppUpdateService {
             if let (metaData, metaResp) = try? await session.data(for: metaReq),
                let metaHttp = metaResp as? HTTPURLResponse,
                (200...299).contains(metaHttp.statusCode),
-               let parsed = try? JSONDecoder().decode(ReleaseUpdateInfo.self, from: metaData) {
+               let parsed = try? JSONDecoder().decode(ReleaseUpdateInfo.self, from: metaData),
+               isValidSignedRelease(parsed) {
                 return CloudManifestResponse(schemaVersion: 1, latestRelease: parsed, announcements: [])
             }
         }
-        let normalizedVersion = dto.tagName.hasPrefix("v") || dto.tagName.hasPrefix("V")
-            ? String(dto.tagName.dropFirst())
-            : dto.tagName
-        let zipAsset = dto.assets.first { $0.name.lowercased().hasSuffix(".zip") }
-        let release = ReleaseUpdateInfo(
-            version: normalizedVersion,
-            tag: dto.tagName,
-            publishedAt: dto.publishedAt,
-            notes: dto.body,
-            downloadUrl: zipAsset?.browserDownloadUrl ?? "https://github.com/\(CloudServiceConfig.githubRepo)/releases/latest",
-            sha256: "",
-            byteSize: zipAsset?.size ?? 0,
-            ed25519Sig: ""
-        )
-        return CloudManifestResponse(schemaVersion: 1, latestRelease: release, announcements: [])
+        NSLog("[AppUpdateService] GitHub release %@ lacks valid signed POTags-release-meta.json; ignoring unsigned release", dto.tagName)
+        return CloudManifestResponse(schemaVersion: 1, latestRelease: nil, announcements: [])
+    }
+
+    static func isValidSignedRelease(_ release: ReleaseUpdateInfo) -> Bool {
+        let sig = release.ed25519Sig.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sig.isEmpty else { return false }
+        let hex = release.sha256.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hex.count == 64,
+              hex.unicodeScalars.allSatisfy({
+                  ("0"..."9").contains($0) || ("a"..."f").contains($0) || ("A"..."F").contains($0)
+              }) else {
+            return false
+        }
+        return true
     }
 
     public static func filterAnnouncements(
@@ -225,6 +233,7 @@ public enum AppUpdateService {
     public static func installVerifiedArchiveAndRelaunch(
         archiveURL: URL,
         currentBundleURL: URL = Bundle.main.bundleURL,
+        managedDaemonPID: Int32? = nil,
         onWillTerminate: () -> Void
     ) throws {
         let targetAppURL = currentBundleURL.standardizedFileURL
@@ -235,6 +244,7 @@ public enum AppUpdateService {
         let fm = FileManager.default
         let stagingDir = fm.temporaryDirectory.appendingPathComponent("potags-stage-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        var scriptDir: URL?
 
         do {
             let ditto = try runProcess(
@@ -259,16 +269,21 @@ public enum AppUpdateService {
                 throw AppUpdateError.quarantineStripFailed(xattr.stderr.isEmpty ? "exit \(xattr.status)" : xattr.stderr)
             }
 
-            let scriptURL = URL(fileURLWithPath: "/tmp/potags-self-update-\(UUID().uuidString).sh")
+            let privateScriptDir = fm.temporaryDirectory.appendingPathComponent("potags-update-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: privateScriptDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            scriptDir = privateScriptDir
+            let scriptURL = privateScriptDir.appendingPathComponent("self-update.sh")
             let currentPID = ProcessInfo.processInfo.processIdentifier
             let backupAppURL = URL(fileURLWithPath: targetAppURL.path + ".bak")
             let script = buildSelfUpdateScript(
                 pid: currentPID,
+                managedDaemonPID: managedDaemonPID,
                 stagedAppPath: stagedApp.path,
                 targetAppPath: targetAppURL.path,
                 backupAppPath: backupAppURL.path,
                 archivePath: archiveURL.path,
-                stagingDirPath: stagingDir.path
+                stagingDirPath: stagingDir.path,
+                scriptDirPath: privateScriptDir.path
             )
             try script.write(to: scriptURL, atomically: true, encoding: .utf8)
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
@@ -282,6 +297,7 @@ public enum AppUpdateService {
             try helper.run()
         } catch {
             try? fm.removeItem(at: stagingDir)
+            if let scriptDir { try? fm.removeItem(at: scriptDir) }
             if error is AppUpdateError { throw error }
             throw AppUpdateError.helperLaunchFailed(error.localizedDescription)
         }
@@ -289,15 +305,29 @@ public enum AppUpdateService {
         onWillTerminate()
     }
 
-    private static func buildSelfUpdateScript(
+    static func buildSelfUpdateScript(
         pid: Int32,
+        managedDaemonPID: Int32? = nil,
         stagedAppPath: String,
         targetAppPath: String,
         backupAppPath: String,
         archivePath: String,
-        stagingDirPath: String
+        stagingDirPath: String,
+        scriptDirPath: String = ""
     ) -> String {
-        """
+        let daemonStopCommand: String
+        if let daemonPID = managedDaemonPID, daemonPID > 1 {
+            daemonStopCommand = """
+            MANAGED_DAEMON_PID=\(daemonPID)
+            kill -TERM "$MANAGED_DAEMON_PID" >/dev/null 2>&1 || true
+            """
+        } else {
+            daemonStopCommand = "/usr/bin/pkill -TERM -f \"$TARGET_APP/Contents/Resources/potagsd\" >/dev/null 2>&1 || true"
+        }
+        let resolvedScriptDir = scriptDirPath.isEmpty
+            ? URL(fileURLWithPath: stagingDirPath).deletingLastPathComponent().path
+            : scriptDirPath
+        return """
         #!/bin/sh
         PID=\(pid)
         STAGED_APP=\(shellQuote(stagedAppPath))
@@ -305,6 +335,7 @@ public enum AppUpdateService {
         BACKUP_APP=\(shellQuote(backupAppPath))
         ARCHIVE_FILE=\(shellQuote(archivePath))
         STAGING_DIR=\(shellQuote(stagingDirPath))
+        SCRIPT_DIR=\(shellQuote(resolvedScriptDir))
 
         i=0
         while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 150 ]; do
@@ -315,22 +346,22 @@ public enum AppUpdateService {
             kill -TERM "$PID" >/dev/null 2>&1 || true
             sleep 0.5
         fi
-        /usr/bin/pkill -TERM -x potagsd >/dev/null 2>&1 || true
+        \(daemonStopCommand)
 
         rm -rf "$BACKUP_APP"
         if ! mv "$TARGET_APP" "$BACKUP_APP"; then
-            rm -rf "$ARCHIVE_FILE" "$STAGING_DIR" "$0"
+            rm -rf "$ARCHIVE_FILE" "$STAGING_DIR" "$SCRIPT_DIR"
             exit 1
         fi
         if ! mv "$STAGED_APP" "$TARGET_APP"; then
             mv "$BACKUP_APP" "$TARGET_APP"
-            rm -rf "$ARCHIVE_FILE" "$STAGING_DIR" "$0"
+            rm -rf "$ARCHIVE_FILE" "$STAGING_DIR" "$SCRIPT_DIR"
             exit 1
         fi
 
         rm -rf "$BACKUP_APP" "$ARCHIVE_FILE" "$STAGING_DIR"
         /usr/bin/open -n "$TARGET_APP"
-        rm -f "$0"
+        rm -rf "$SCRIPT_DIR"
         """
     }
 

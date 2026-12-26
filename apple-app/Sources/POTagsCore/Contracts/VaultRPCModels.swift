@@ -37,6 +37,10 @@ public struct VaultStatusResult: Codable, Sendable, Equatable {
     public let touchIdEnabled: Bool
     public let autoLockSecs: Int
     public let vaultedAssetCount: Int
+    public let hasRecoveryKey: Bool?
+    public let recoveryKeyFingerprint: String?
+    public let recoveryKeyUpdatedAt: String?
+    public let recoveryKeyVersion: Int?
 
     enum CodingKeys: String, CodingKey {
         case libraryId = "library_id"
@@ -47,6 +51,10 @@ public struct VaultStatusResult: Codable, Sendable, Equatable {
         case touchIdEnabled = "touch_id_enabled"
         case autoLockSecs = "auto_lock_secs"
         case vaultedAssetCount = "vaulted_asset_count"
+        case hasRecoveryKey = "has_recovery_key"
+        case recoveryKeyFingerprint = "recovery_key_fingerprint"
+        case recoveryKeyUpdatedAt = "recovery_key_updated_at"
+        case recoveryKeyVersion = "recovery_key_version"
     }
 
     public init(
@@ -57,7 +65,11 @@ public struct VaultStatusResult: Codable, Sendable, Equatable {
         biometryType: String = "none",
         touchIdEnabled: Bool = false,
         autoLockSecs: Int = 600,
-        vaultedAssetCount: Int = 0
+        vaultedAssetCount: Int = 0,
+        hasRecoveryKey: Bool? = nil,
+        recoveryKeyFingerprint: String? = nil,
+        recoveryKeyUpdatedAt: String? = nil,
+        recoveryKeyVersion: Int? = nil
     ) {
         self.libraryId = libraryId
         self.configured = configured
@@ -67,6 +79,10 @@ public struct VaultStatusResult: Codable, Sendable, Equatable {
         self.touchIdEnabled = touchIdEnabled
         self.autoLockSecs = autoLockSecs
         self.vaultedAssetCount = vaultedAssetCount
+        self.hasRecoveryKey = hasRecoveryKey
+        self.recoveryKeyFingerprint = recoveryKeyFingerprint
+        self.recoveryKeyUpdatedAt = recoveryKeyUpdatedAt
+        self.recoveryKeyVersion = recoveryKeyVersion
     }
 }
 

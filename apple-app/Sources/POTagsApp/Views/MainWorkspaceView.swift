@@ -14,6 +14,7 @@ public struct MainWorkspaceView: View {
     @ViewState private var scrollActivity = GridScrollActivityState()
 
     private var isGalleryDestination: Bool {
+        if store.triageState.isPresented || store.storyboardState.isPresented { return false }
         switch store.selection ?? .allPhotos {
         case .allPhotos, .album, .person: return true
         case .people, .places, .vault, .backgroundTasks: return false
@@ -92,6 +93,9 @@ public struct MainWorkspaceView: View {
             HeroTransitionOverlayView(heroState: heroState)
                 .zIndex(55)
 
+            TriageOverlayHost(store: store)
+                .zIndex(60)
+
             QuickLookOverlayHost(
                 store: store,
                 heroState: heroState,
@@ -104,6 +108,8 @@ public struct MainWorkspaceView: View {
                 if store.launchPhase == .workspace
                     && store.showInspector
                     && !store.isImmersivePreview
+                    && !store.triageState.isPresented
+                    && !store.storyboardState.isPresented
                     && store.selection != .backgroundTasks
                     && store.selection != .vault {
                     HStack {
@@ -130,6 +136,9 @@ public struct MainWorkspaceView: View {
                 POTagsTheme.motion(store.showInspector ? POTagsTheme.springEmerge : POTagsTheme.springRecede, reduceMotion: reduceMotion),
                 value: store.showInspector
             )
+
+            CommandPaletteOverlayHost(store: store, heroState: heroState)
+                .zIndex(80)
 
             CloudNotificationOverlayHost(store: store)
                 .zIndex(90)
@@ -292,6 +301,7 @@ private struct WorkspaceDetailContentView: View {
     }
 
     private var moduleTransitionKey: String {
+        if store.storyboardState.isPresented { return "storyboard" }
         switch store.selection ?? .allPhotos {
         case .allPhotos, .album: return "grid"
         case .people, .person: return "people"
@@ -304,7 +314,9 @@ private struct WorkspaceDetailContentView: View {
     var body: some View {
         ZStack(alignment: .trailing) {
             ZStack {
-                if store.selection == .backgroundTasks {
+                if store.storyboardState.isPresented {
+                    StoryboardView(store: store, leadingSafeInset: leadingSafeInset)
+                } else if store.selection == .backgroundTasks {
                     BackgroundTasksDetailView(store: store, leadingSafeInset: leadingSafeInset)
                 } else if store.selection == .vault {
                     PrivateVaultView(store: store, leadingSafeInset: leadingSafeInset)

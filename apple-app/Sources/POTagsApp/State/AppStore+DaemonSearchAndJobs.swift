@@ -5,6 +5,43 @@ import POTagsCore
 /// 后端任务进度合并、混合语义搜索与深度信号水合（从 `AppStore+DaemonBridge` 解耦）
 @MainActor
 public extension AppStore {
+    /// 订阅 `potagsd` 持久多路复用 UDS 服务端推送通知（`events.jobs_changed`），大幅降低前台轮询频率
+    func subscribeToDaemonEvents() async {
+        guard rpcConnected else { return }
+        await rpcBackend.setEventNotificationHandler { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleDaemonPushEvent()
+            }
+        }
+        do {
+            let res = try await rpcBackend.eventsSubscribe()
+            daemonBridge.isEventStreamSubscribed = res.subscribed
+        } catch {
+            daemonBridge.isEventStreamSubscribed = false
+        }
+    }
+
+    private func handleDaemonPushEvent() {
+        guard rpcConnected else { return }
+        let now = Date()
+        if now.timeIntervalSince(daemonBridge.lastPushEventRefreshAt) < 0.5 { return }
+        daemonBridge.lastPushEventRefreshAt = now
+        daemonBridge.pushRefreshTask?.cancel()
+        let libraryID = activeLibraryId
+        let mode = dataSourceMode
+        daemonBridge.pushRefreshTask = Task(priority: .utility) { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            await self.refreshJobs()
+            guard !Task.isCancelled, self.activeLibraryId == libraryID, self.dataSourceMode == mode else { return }
+            if mode == .unixSocketRPC,
+               let albumsRes = try? await self.rpcBackend.albumsList(AlbumsListParams(libraryId: libraryID)) {
+                guard !Task.isCancelled, self.activeLibraryId == libraryID else { return }
+                if self.smartAlbums != albumsRes.smartAlbums { self.smartAlbums = albumsRes.smartAlbums }
+                if self.userAlbums != albumsRes.userAlbums { self.userAlbums = albumsRes.userAlbums }
+            }
+        }
+    }
+
     func ensureJobTickerRunning() {
         guard jobTickerTask == nil else { return }
         let hasActiveWork = jobsState.hasRunningOrQueuedJobs || daemonBridge.hasRunningOrQueuedDaemonJobs
@@ -23,7 +60,12 @@ public extension AppStore {
                 (self?.jobsState.status.jobs ?? []).filter(\.isFinishedSuccessfully).map(\.jobId)
             )
             while !Task.isCancelled {
-                let pollIntervalSeconds = (self?.selection != .backgroundTasks) ? 2 : 1
+                let subscribedPush = mode == .unixSocketRPC && (self?.daemonBridge.isEventStreamSubscribed ?? false)
+                let pollIntervalSeconds: Int = if subscribedPush {
+                    (self?.selection == .backgroundTasks) ? 4 : 6
+                } else {
+                    (self?.selection != .backgroundTasks) ? 2 : 1
+                }
                 try? await Task.sleep(for: .seconds(pollIntervalSeconds))
                 guard let self, !Task.isCancelled else { break }
                 let active = self.jobsState.hasRunningOrQueuedJobs || self.daemonBridge.hasRunningOrQueuedDaemonJobs

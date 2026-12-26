@@ -7,20 +7,21 @@ import POTagsCore
 /// - 将 `stdout/stderr` 持久重定向至 `<dbDir>/potagsd.log`，彻底杜绝静默吞错。
 @MainActor
 public final class DaemonProcessController {
+    #if DEBUG
     private static var devReleaseBinaryPath: String {
-        if let env = ProcessInfo.processInfo.environment["POTAGS_DAEMON_BIN"], !env.isEmpty {
-            return env
-        }
-        return URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
             .appendingPathComponent(".dev/cargo-target/release/potagsd").path
     }
     private static var devDebugBinaryPath: String {
         URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
             .appendingPathComponent(".dev/cargo-target/debug/potagsd").path
     }
+    #endif
 
     private var managedProcess: Process?
     private var logFileHandle: FileHandle?
+    private var intentionalStopPIDs: Set<Int32> = []
+    public var onUnexpectedTermination: (@MainActor @Sendable (Int32) -> Void)?
     public private(set) var boundDbDir: String?
     public private(set) var boundSocketPath: String?
     public private(set) var boundLogPath: String?
@@ -36,13 +37,19 @@ public final class DaemonProcessController {
         return proc.processIdentifier
     }
 
-    /// 定位可用的 `potagsd` 二进制（优先 Bundle 内置，其次环境变量与开发工作区外置 Release/Debug 产物）
+    /// 定位可用的 `potagsd` 二进制（优先 Bundle 内置与环境变量；DEBUG 下回退开发工作区构建产物）
     public static func resolveDaemonBinaryPath() -> String? {
         let fm = FileManager.default
         if let bundled = Bundle.main.url(forResource: "potagsd", withExtension: nil)?.path,
            fm.isExecutableFile(atPath: bundled) {
             return bundled
         }
+        if let env = ProcessInfo.processInfo.environment["POTAGS_DAEMON_BIN"],
+           !env.isEmpty,
+           fm.isExecutableFile(atPath: env) {
+            return env
+        }
+        #if DEBUG
         let externalDevRelease = "/Volumes/ZHUOLIN/Project/POTags/POTags-v2/code/.dev/cargo-target/release/potagsd"
         let externalDevDebug = "/Volumes/ZHUOLIN/Project/POTags/POTags-v2/code/.dev/cargo-target/debug/potagsd"
         for cand in [devReleaseBinaryPath, devDebugBinaryPath, externalDevRelease, externalDevDebug] {
@@ -50,10 +57,11 @@ public final class DaemonProcessController {
                 return cand
             }
         }
+        #endif
         return nil
     }
 
-    /// 优雅终止由本客户端拉起的旧 `potagsd` 子进程并清理残留套接字
+    /// 同步优雅终止托管的 `potagsd`（仅用于 `applicationWillTerminate` 等同步收尾路径）
     public func terminateManagedDaemon() {
         let proc = managedProcess
         let oldSocket = boundSocketPath
@@ -67,6 +75,7 @@ public final class DaemonProcessController {
 
         guard let proc else { return }
         if proc.isRunning {
+            intentionalStopPIDs.insert(proc.processIdentifier)
             proc.terminate()
             let deadline = Date().addingTimeInterval(1.2)
             while proc.isRunning && Date() < deadline {
@@ -94,8 +103,9 @@ public final class DaemonProcessController {
         }
 
         if let proc, proc.isRunning {
-            proc.terminate()
             let pid = proc.processIdentifier
+            intentionalStopPIDs.insert(pid)
+            proc.terminate()
             await Task.detached(priority: .utility) {
                 let deadline = Date().addingTimeInterval(1.2)
                 while proc.isRunning && Date() < deadline {
@@ -111,22 +121,52 @@ public final class DaemonProcessController {
         }
     }
 
+    /// 异步拉起指定资源库目录的 `potagsd`（清理旧进程不阻塞 `@MainActor`）
+    public func launchDaemonAsync(
+        dbDir rawDbDir: String,
+        modelDir: String,
+        extraEnv: [String: String] = [:]
+    ) async -> Result<(socketPath: String, dbPath: String, logPath: String), POTagsBackendError> {
+        guard let prepared = prepareLaunchPaths(rawDbDir: rawDbDir) else {
+            return prepareLaunchFailure(rawDbDir: rawDbDir)
+        }
+        await terminateManagedDaemonAsync()
+        return spawnDaemonProcess(prepared: prepared, modelDir: modelDir, extraEnv: extraEnv)
+    }
+
     /// 为指定资源库目录拉起独立 `potagsd` 实例并重定向 stderr/stdout 到 `<dbDir>/potagsd.log`
     public func launchDaemon(
         dbDir rawDbDir: String,
         modelDir: String,
         extraEnv: [String: String] = [:]
     ) -> Result<(socketPath: String, dbPath: String, logPath: String), POTagsBackendError> {
+        guard let prepared = prepareLaunchPaths(rawDbDir: rawDbDir) else {
+            return prepareLaunchFailure(rawDbDir: rawDbDir)
+        }
+        terminateManagedDaemon()
+        return spawnDaemonProcess(prepared: prepared, modelDir: modelDir, extraEnv: extraEnv)
+    }
+
+    private func prepareLaunchPaths(rawDbDir: String) -> (stdDbDir: String, binaryPath: String)? {
         let stdDbDir = POTagsDaemonPaths.standardizeDirectory(rawDbDir)
-        guard !stdDbDir.isEmpty else {
+        guard !stdDbDir.isEmpty, let binaryPath = Self.resolveDaemonBinaryPath() else { return nil }
+        return (stdDbDir, binaryPath)
+    }
+
+    private func prepareLaunchFailure(rawDbDir: String) -> Result<(socketPath: String, dbPath: String, logPath: String), POTagsBackendError> {
+        let stdDbDir = POTagsDaemonPaths.standardizeDirectory(rawDbDir)
+        if stdDbDir.isEmpty {
             return .failure(.invalidState("资源库目录为空，无法启动本地引擎"))
         }
-        guard let binaryPath = Self.resolveDaemonBinaryPath() else {
-            return .failure(.invalidState("未找到可执行的 potagsd 服务程序"))
-        }
+        return .failure(.invalidState("未找到可执行的 potagsd 服务程序"))
+    }
 
-        terminateManagedDaemon()
-
+    private func spawnDaemonProcess(
+        prepared: (stdDbDir: String, binaryPath: String),
+        modelDir: String,
+        extraEnv: [String: String]
+    ) -> Result<(socketPath: String, dbPath: String, logPath: String), POTagsBackendError> {
+        let stdDbDir = prepared.stdDbDir
         let fm = FileManager.default
         do {
             try fm.createDirectory(atPath: stdDbDir, withIntermediateDirectories: true)
@@ -155,7 +195,7 @@ public final class DaemonProcessController {
         }
 
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: binaryPath)
+        process.executableURL = URL(fileURLWithPath: prepared.binaryPath)
         process.arguments = ["--db", dbPath, "--socket", socketPath]
 
         var env = ProcessInfo.processInfo.environment
@@ -176,6 +216,13 @@ public final class DaemonProcessController {
             process.standardOutput = handle
             process.standardError = handle
         }
+        process.terminationHandler = { [weak self] terminated in
+            let pid = terminated.processIdentifier
+            let status = terminated.terminationStatus
+            Task { @MainActor [weak self] in
+                self?.handleProcessTermination(pid: pid, status: status)
+            }
+        }
 
         do {
             try process.run()
@@ -186,10 +233,25 @@ public final class DaemonProcessController {
             self.boundLogPath = logPath
             return .success((socketPath, dbPath, logPath))
         } catch {
+            process.terminationHandler = nil
             if let handle {
                 try? handle.close()
             }
             return .failure(.invalidState("启动 potagsd 失败：\(error.localizedDescription)"))
         }
+    }
+
+    private func handleProcessTermination(pid: Int32, status: Int32) {
+        if intentionalStopPIDs.remove(pid) != nil {
+            return
+        }
+        if managedProcess?.processIdentifier == pid {
+            managedProcess = nil
+            if let handle = logFileHandle {
+                try? handle.close()
+                logFileHandle = nil
+            }
+        }
+        onUnexpectedTermination?(status)
     }
 }

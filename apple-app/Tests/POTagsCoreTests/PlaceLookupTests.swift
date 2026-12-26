@@ -54,4 +54,48 @@ struct PlaceLookupTests {
         #expect(detail.asset.gpsLatitude == 22.25)
         #expect(detail.asset.gpsLongitude == 113.5)
     }
+
+    @Test("Decode PlacesPointsResult and SystemPingResult.coremlCircuitTrips with backward compatibility")
+    func decodePlacesPointsAndPingCircuitTrips() throws {
+        let placesJSON = Data("""
+        {
+          "items": [
+            {
+              "asset_id": "b3:1122",
+              "primary_filename": "IMG_0001.HEIC",
+              "media_kind": "live_photo",
+              "captured_at": "2026-08-15T10:20:30Z",
+              "imported_at": "2026-08-16T01:00:00Z",
+              "location_label": "厦门市思明区",
+              "gps_latitude": 24.4458,
+              "gps_longitude": 118.0819,
+              "thumb_rel_path": "thumbs/0123456789abcdef01234567.jpg",
+              "is_online": true
+            }
+          ],
+          "total_count": 1
+        }
+        """.utf8)
+        let places = try JSONDecoder().decode(PlacesPointsResult.self, from: placesJSON)
+        #expect(places.totalCount == 1)
+        #expect(places.items.count == 1)
+        #expect(places.items[0].id == "b3:1122")
+        #expect(places.items[0].mediaKind == .livePhoto)
+        #expect(places.items[0].gpsLatitude == 24.4458)
+        #expect(places.items[0].gpsLongitude == 118.0819)
+        #expect(places.items[0].locationLabel == "厦门市思明区")
+        #expect(places.items[0].isOnline == true)
+
+        let legacyPingJSON = Data("""
+        {"engine_version":"0.2.0","contract_version":"1.0.0","uptime_sec":12}
+        """.utf8)
+        let legacyPing = try JSONDecoder().decode(SystemPingResult.self, from: legacyPingJSON)
+        #expect(legacyPing.coremlCircuitTrips == nil)
+
+        let modernPingJSON = Data("""
+        {"engine_version":"0.3.0","contract_version":"1.0.0","uptime_sec":99,"coreml_circuit_trips":3}
+        """.utf8)
+        let modernPing = try JSONDecoder().decode(SystemPingResult.self, from: modernPingJSON)
+        #expect(modernPing.coremlCircuitTrips == 3)
+    }
 }

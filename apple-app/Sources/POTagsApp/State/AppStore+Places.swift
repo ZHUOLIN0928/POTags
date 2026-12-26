@@ -239,6 +239,55 @@ public extension AppStore {
         return collected
     }
 
+    /// 轻量级拉取带 GPS 坐标的地点资产列表（走后端 `places.points` RPC，无需把 20 万条全量 AssetSummary 拉进内存）
+    @discardableResult
+    func loadPlacesPointsRPC(libraryId: String) async -> Bool {
+        guard dataSourceMode == .unixSocketRPC, rpcConnected else { return false }
+        let source = currentSource
+        do {
+            let res = try await rpcBackend.placesPoints(PlacesPointsParams(libraryId: libraryId, limit: 50_000))
+            guard !Task.isCancelled, currentSource == source else { return false }
+            let previewDir = activeLibraryDbDir
+            let stubs: [AssetSummary] = res.items.map { item in
+                AssetSummary(
+                    assetId: item.assetId,
+                    originLibraryId: libraryId,
+                    mediaKind: item.mediaKind,
+                    primaryFilename: item.primaryFilename,
+                    capturedAt: item.capturedAt,
+                    importedAt: item.importedAt,
+                    width: nil,
+                    height: nil,
+                    durationMs: nil,
+                    locationLabel: item.locationLabel,
+                    gpsLatitude: item.gpsLatitude,
+                    gpsLongitude: item.gpsLongitude,
+                    cameraMake: nil,
+                    cameraModel: nil,
+                    thumbRelPath: item.thumbRelPath,
+                    isFavorite: false,
+                    rating: 0,
+                    isOnline: item.isOnline,
+                    hashState: .verified,
+                    aiProvenanceKind: .unknown
+                )
+            }
+            var paths = allFilePathMap
+            if !previewDir.isEmpty {
+                let dbURL = URL(fileURLWithPath: previewDir, isDirectory: true)
+                for item in res.items where paths[item.assetId] == nil {
+                    if let rel = item.thumbRelPath, !rel.isEmpty {
+                        paths[item.assetId] = dbURL.appendingPathComponent(rel).path
+                    }
+                }
+            }
+            placesState.rebuild(from: stubs, pathMap: paths)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     func rebuildPlacesIndex() {
         let source = cachedAllAssets.isEmpty ? assets : cachedAllAssets
         let paths = allFilePathMap.isEmpty ? localFilePathMap : allFilePathMap

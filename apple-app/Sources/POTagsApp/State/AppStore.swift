@@ -155,6 +155,7 @@ public final class AppStore {
     @ObservationIgnored var searchDebounceTask: Task<Void, Never>?
     @ObservationIgnored var deepSearchTask: Task<Void, Never>?
     @ObservationIgnored var daemonStartTask: Task<Bool, Never>?
+    @ObservationIgnored var syncLocalToDaemonTask: Task<Void, Never>?
     @ObservationIgnored var lastPrefetchRange: Range<Int> = 0..<0
     @ObservationIgnored var cachedAllAssets: [AssetSummary] = []
     @ObservationIgnored var cachedAllAssetIndexById: [String: Int] = [:]
@@ -171,14 +172,27 @@ public final class AppStore {
                 await self?.handleModelConfigurationChanged()
             }
         }
+        self.daemonProcess.onUnexpectedTermination = { [weak self] exitCode in
+            guard let self else { return }
+            self.rpcConnected = false
+            self.daemonBridge.isEventStreamSubscribed = false
+            self.daemonBridge.lastDaemonError = "本地引擎异常退出（代码 \(exitCode)）"
+            self.showToast("本地引擎异常退出（代码 \(exitCode)），请检查设置或重启服务", isError: true)
+        }
     }
 
     func replaceRPCBackend(socketPath: String) {
+        let previous = self.rpcBackend
+        self.daemonBridge.isEventStreamSubscribed = false
         self.rpcBackend = UnixSocketRPCBackend(socketPath: socketPath)
+        Task { await previous.closeTransport() }
     }
 
     func bindRPCBackend(_ backend: UnixSocketRPCBackend) {
+        let previous = self.rpcBackend
+        self.daemonBridge.isEventStreamSubscribed = false
         rpcBackend = backend
+        if previous !== backend { Task { await previous.closeTransport() } }
     }
 
     public var activeClient: any POTagsBackendClient {
@@ -405,7 +419,8 @@ public final class AppStore {
         await analysisCache.configure(directoryPath: dbDir)
         persistActiveLibrarySnapshotToRegistry()
         ensureJobTickerRunning()
-        Task { await syncLocalLibraryToDaemon(rootPaths: rootPaths) }
+        syncLocalToDaemonTask?.cancel()
+        syncLocalToDaemonTask = Task { await syncLocalLibraryToDaemon(rootPaths: rootPaths) }
         if dataSourceMode == .localFolder && !assets.isEmpty {
             showSuccessToast("导入照片目录已完成 · 共 \(assets.count) 项")
             Task { await restorePersistedUserTags() }

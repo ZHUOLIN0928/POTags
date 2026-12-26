@@ -76,24 +76,21 @@ public extension AppStore {
             VaultBiometricKeychain.deleteSecret(forLibrary: targetKeyId)
         }
 
+        guard let libId = effectiveVaultLibraryId else {
+            vaultState.triggerAuthErrorShake("未连接本地后台引擎，请先启动或重连本地服务后再启用保险箱")
+            return false
+        }
+
         do {
-            if let libId = effectiveVaultLibraryId {
-                _ = try await rpcBackend.vaultSetup(
-                    VaultSetupParams(
-                        libraryId: libId,
-                        passphrase: trimmed,
-                        enableTouchId: bioEnabled,
-                        biometricSecret: bioSecret,
-                        autoLockSecs: autoLockSecs
-                    )
-                )
-            } else {
-                _ = try await localBackend.localVaultSetup(
+            _ = try await rpcBackend.vaultSetup(
+                VaultSetupParams(
+                    libraryId: libId,
                     passphrase: trimmed,
                     enableTouchId: bioEnabled,
+                    biometricSecret: bioSecret,
                     autoLockSecs: autoLockSecs
                 )
-            }
+            )
             await refreshVaultStatus()
             await refreshVaultItems()
             armVaultAutoLockTimer()
@@ -116,14 +113,15 @@ public extension AppStore {
         vaultState.errorMessage = nil
         defer { vaultState.isBusy = false }
 
+        guard let libId = effectiveVaultLibraryId else {
+            vaultState.triggerAuthErrorShake("未连接本地后台引擎，请先启动或重连本地服务后再解锁保险箱")
+            return false
+        }
+
         do {
-            if let libId = effectiveVaultLibraryId {
-                _ = try await rpcBackend.vaultUnlock(
-                    VaultUnlockParams(libraryId: libId, passphrase: passphrase)
-                )
-            } else {
-                _ = try await localBackend.localVaultUnlock(passphrase: passphrase, biometricVerified: false)
-            }
+            _ = try await rpcBackend.vaultUnlock(
+                VaultUnlockParams(libraryId: libId, passphrase: passphrase)
+            )
             await refreshVaultStatus()
             await refreshVaultItems()
             armVaultAutoLockTimer()
@@ -148,18 +146,19 @@ public extension AppStore {
             return false
         }
 
+        guard let libId = effectiveVaultLibraryId else {
+            vaultState.triggerAuthErrorShake("未连接本地后台引擎，请先启动或重连本地服务后再解锁保险箱")
+            return false
+        }
+
         do {
-            if let libId = effectiveVaultLibraryId {
-                _ = try await rpcBackend.vaultUnlock(
-                    VaultUnlockParams(
-                        libraryId: libId,
-                        biometricSecret: secret,
-                        useSystemBiometric: false
-                    )
+            _ = try await rpcBackend.vaultUnlock(
+                VaultUnlockParams(
+                    libraryId: libId,
+                    biometricSecret: secret,
+                    useSystemBiometric: false
                 )
-            } else {
-                _ = try await localBackend.localVaultUnlock(passphrase: nil, biometricVerified: true)
-            }
+            )
             await refreshVaultStatus()
             await refreshVaultItems()
             armVaultAutoLockTimer()
@@ -299,31 +298,35 @@ public extension AppStore {
 
     func performMoveAssetsToVault(_ assetIds: [String]) async {
         guard !assetIds.isEmpty else { return }
+        guard let libId = effectiveVaultLibraryId else {
+            showToast("未连接本地后台引擎，为保护隐私未移入保险箱", isError: true)
+            return
+        }
         vaultState.isBusy = true
         defer { vaultState.isBusy = false }
 
         do {
-            let movedCount: Int
-            var usedRealEncryption = false
             let res: VaultMoveInResult
-            if let libId = effectiveVaultLibraryId, dataSourceMode == .unixSocketRPC {
+            if dataSourceMode == .unixSocketRPC {
                 res = try await rpcBackend.vaultMoveIn(VaultMoveParams(libraryId: libId, assetIds: assetIds))
-                usedRealEncryption = true
-            } else if let libId = effectiveVaultLibraryId {
+            } else {
                 await refreshDaemonAssetLookup(libraryId: libId, force: false)
-                var daemonIds: [String] = []; var mirroredLocalIds: [String] = []
+                var daemonIds: [String] = []
+                daemonIds.reserveCapacity(assetIds.count)
                 for localId in assetIds {
-                    if let asset = lookupAnyAsset(localId), let dId = await resolveDaemonAssetId(for: asset, libraryId: libId) {
-                        daemonIds.append(dId); mirroredLocalIds.append(localId)
+                    if let asset = lookupAnyAsset(localId),
+                       let dId = await resolveDaemonAssetId(for: asset, libraryId: libId) {
+                        daemonIds.append(dId)
                     }
                 }
-                if !daemonIds.isEmpty {
-                    res = try await rpcBackend.vaultMoveIn(VaultMoveParams(libraryId: libId, assetIds: daemonIds))
-                    usedRealEncryption = true
-                    await localBackend.markAssetsVaulted(mirroredLocalIds, vaulted: true)
-                } else { res = try await localBackend.localVaultMoveIn(assetIds: assetIds) }
-            } else { res = try await localBackend.localVaultMoveIn(assetIds: assetIds) }
-            movedCount = res.movedIn
+                guard daemonIds.count == assetIds.count else {
+                    let unsyncedCount = assetIds.count - daemonIds.count
+                    showToast("有 \(unsyncedCount) 项尚未同步至本地后台引擎，为保护隐私未移入保险箱", isError: true)
+                    return
+                }
+                res = try await rpcBackend.vaultMoveIn(VaultMoveParams(libraryId: libId, assetIds: daemonIds))
+                await localBackend.markAssetsVaulted(assetIds, vaulted: true)
+            }
 
             if let lbId = lightboxAssetId, assetIds.contains(lbId) {
                 closeLightbox()
@@ -332,11 +335,7 @@ public extension AppStore {
             await refreshVaultStatus()
             await refreshVaultItems()
             await refreshAll()
-            if usedRealEncryption {
-                showSuccessToast("已加密移入私密保险箱 · \(movedCount) 项")
-            } else {
-                showToast("已隐藏至本地私密列表（未连接守护进程，原件未加密）· \(movedCount) 项", isError: true)
-            }
+            showSuccessToast("已加密移入私密保险箱 · \(res.movedIn) 项")
         } catch {
             showToast("移入保险箱失败：\(friendlyVaultError(error))", isError: true)
         }
@@ -507,7 +506,7 @@ public extension AppStore {
 
     // MARK: - Internal Helpers
 
-    private func flushPendingVaultMoveIfNeeded() async {
+    func flushPendingVaultMoveIfNeeded() async {
         guard vaultState.showAuthSheetForMove, !vaultState.pendingMoveAssetIds.isEmpty else { return }
         let ids = vaultState.pendingMoveAssetIds
         vaultState.pendingMoveAssetIds = []
@@ -515,7 +514,7 @@ public extension AppStore {
         await performMoveAssetsToVault(ids)
     }
 
-    private func armVaultAutoLockTimer() {
+    func armVaultAutoLockTimer() {
         let secs = max(30, vaultState.status.autoLockSecs)
         vaultState.scheduleAutoLock(seconds: secs) { [weak self] in
             await self?.lockVault(silent: false)

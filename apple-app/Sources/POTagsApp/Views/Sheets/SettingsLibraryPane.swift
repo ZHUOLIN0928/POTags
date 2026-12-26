@@ -10,6 +10,7 @@ struct SettingsLibraryPane: View {
     @ViewState private var showClearCacheConfirm: Bool = false
     @ViewState private var showClearIndexConfirm: Bool = false
     @ViewState private var isClearingIndex: Bool = false
+    @ViewState private var isRenamingLibrary: Bool = false
     @ViewState private var pendingRemoveRoot: WatchRootInfo?
     @ViewState private var pendingAddPaths: [String] = []
     @ViewState private var removingRootIds: Set<String> = []
@@ -38,27 +39,20 @@ struct SettingsLibraryPane: View {
                     Text("图库名称")
                         .font(POTagsTheme.fontBody)
                     Spacer()
-                    if store.dataSourceMode == .unixSocketRPC {
-                        Text(store.activeLibraryName)
-                            .font(POTagsTheme.fontSubheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    } else {
-                        TextField("图库名称", text: $libraryNameDraft)
-                            .textFieldStyle(.plain)
-                            .font(POTagsTheme.fontBody)
-                            .multilineTextAlignment(.trailing)
-                            .focused($isNameFocused)
-                            .frame(width: 220)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .potagsFieldChrome(isFocused: isNameFocused, cornerRadius: 8)
-                            .onSubmit { commitLibraryName() }
-                            .onChange(of: isNameFocused) { _, focused in
-                                if !focused { commitLibraryName() }
-                            }
-                    }
+                    TextField("图库名称", text: $libraryNameDraft)
+                        .textFieldStyle(.plain)
+                        .font(POTagsTheme.fontBody)
+                        .multilineTextAlignment(.trailing)
+                        .focused($isNameFocused)
+                        .frame(width: 220)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .potagsFieldChrome(isFocused: isNameFocused, cornerRadius: 8)
+                        .disabled(isRenamingLibrary)
+                        .onSubmit { commitLibraryName() }
+                        .onChange(of: isNameFocused) { _, focused in
+                            if !focused { commitLibraryName() }
+                        }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 9)
@@ -322,19 +316,37 @@ struct SettingsLibraryPane: View {
     }
 
     private func commitLibraryName() {
-        guard store.dataSourceMode != .unixSocketRPC else {
-            libraryNameDraft = store.activeLibraryName
-            return
-        }
+        guard !isRenamingLibrary else { return }
         let trimmed = libraryNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != store.activeLibraryName else {
             libraryNameDraft = store.activeLibraryName
             return
         }
-        store.activeLibraryName = trimmed
-        store.persistActiveLibrarySnapshotToRegistry()
-        feedbackIsError = false
-        feedbackMessage = "已重命名图库为「\(trimmed)」"
+        guard trimmed.count <= 128 else {
+            libraryNameDraft = store.activeLibraryName
+            feedbackIsError = true
+            feedbackMessage = "图库名称不能超过 128 个字符"
+            return
+        }
+        guard store.dataSourceMode == .unixSocketRPC || (store.rpcConnected && store.daemonBridge.daemonLibraryId != nil) else {
+            store.activeLibraryName = trimmed; store.persistActiveLibrarySnapshotToRegistry()
+            feedbackIsError = false; feedbackMessage = "已重命名图库为「\(trimmed)」"
+            return
+        }
+        isRenamingLibrary = true
+        let libId = store.effectiveDaemonLibraryId ?? store.activeLibraryId
+        Task {
+            defer { isRenamingLibrary = false }
+            do {
+                let renamed = try await store.rpcBackend.libraryRename(LibraryRenameParams(libraryId: libId, name: trimmed))
+                store.activeLibraryName = renamed.name; libraryNameDraft = renamed.name
+                store.persistActiveLibrarySnapshotToRegistry()
+                feedbackIsError = false; feedbackMessage = "已重命名图库为「\(renamed.name)」"
+            } catch {
+                libraryNameDraft = store.activeLibraryName
+                feedbackIsError = true; feedbackMessage = "重命名失败：\(error.localizedDescription)"
+            }
+        }
     }
 
     private func watchRootRow(_ root: WatchRootInfo) -> some View {

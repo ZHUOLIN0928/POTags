@@ -22,6 +22,10 @@ public extension AppStore {
         thumbPrewarmTask = nil
         jobTickerTask?.cancel()
         jobTickerTask = nil
+        syncLocalToDaemonTask?.cancel()
+        syncLocalToDaemonTask = nil
+        daemonBridge.pushRefreshTask?.cancel()
+        daemonBridge.pushRefreshTask = nil
     }
 
     func setJobPolicy(_ policy: JobPolicy) async {
@@ -42,6 +46,11 @@ public extension AppStore {
                 jobTickerTask = nil
             } else {
                 ensureJobTickerRunning()
+                if dataSourceMode == .localFolder && !cachedAllAssets.isEmpty {
+                    if preferences.enableAutoOCR && autoOCRTask == nil { startBackgroundAutoOCR() }
+                    if preferences.enableQualityAndDedup && qualityDedupTask == nil { startBackgroundQualityAndDedup() }
+                    if preferences.enableFaceRecognition && faceDetectTask == nil && people.isEmpty { startBackgroundFaceDetection() }
+                }
             }
             showToast("调度模式：\(policy.shortLabel)")
         } catch {
@@ -208,7 +217,7 @@ public extension AppStore {
     /// 全库主动自动 OCR（优先命中外置盘持久化缓存，零重复推理；大图交互期间主动暂停让路）
     func startBackgroundAutoOCR(forceAll: Bool = false) {
         autoOCRTask?.cancel()
-        guard preferences.enableAutoOCR else { return }
+        guard preferences.enableAutoOCR, dataSourceMode != .unixSocketRPC else { return }
         let batch = cachedAllAssets.filter {
             $0.mediaKind != .video && (forceAll || !$0.hasOCRText) && allFilePathMap[$0.assetId] != nil
         }
@@ -282,10 +291,13 @@ public extension AppStore {
 
             while cursor < uncachedAssets.count {
                 if Task.isCancelled { break }
-                while self.isLightboxOpen
-                    || !self.preferences.enableAutoOCR
+                if !self.preferences.enableAutoOCR
                     || self.jobsState.status.globalPolicy == .paused
                     || self.jobsState.status.jobs.first(where: { $0.jobId == "job-ocr" })?.status == .paused {
+                    await self.analysisCache.flush()
+                    return
+                }
+                while self.isLightboxOpen {
                     if Task.isCancelled { await self.analysisCache.flush(); return }
                     try? await Task.sleep(for: .milliseconds(400))
                 }

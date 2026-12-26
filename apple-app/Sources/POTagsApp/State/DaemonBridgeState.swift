@@ -20,6 +20,8 @@ public final class DaemonBridgeState {
     public var lastSyncMessage: String?
     public var daemonJobs: [BackgroundJob] = []
     public var daemonModelsStatus: DaemonModelsStatus?
+    public var coremlCircuitTrips: Int = 0
+    public var isEventStreamSubscribed: Bool = false
     public var videoSeekCommand: VideoSeekCommand = VideoSeekCommand()
     public let videoPlaybackSync = VideoPlaybackSyncState()
     public var suggestedMatchesByAssetId: [String: [SuggestedConceptMatch]] = [:]
@@ -41,6 +43,8 @@ public final class DaemonBridgeState {
     @ObservationIgnored public var lastResourceMetricsSnapshot: SystemResourceMetrics.Snapshot?
     @ObservationIgnored public var announcedCompletedDaemonJobKeys: Set<String> = []
     @ObservationIgnored public var lastIndexedAssetMapRefreshAt: Date = .distantPast
+    @ObservationIgnored public var lastPushEventRefreshAt: Date = .distantPast
+    @ObservationIgnored public var pushRefreshTask: Task<Void, Never>?
 
     public init() {}
 
@@ -113,6 +117,8 @@ public final class DaemonBridgeState {
         daemonRoots = []
         daemonJobs = []
         daemonModelsStatus = nil
+        coremlCircuitTrips = 0
+        isEventStreamSubscribed = false
         lastSyncMessage = nil
         suggestedMatchesByAssetId.removeAll()
         videoSeekCommand.cancel()
@@ -128,5 +134,8 @@ public final class DaemonBridgeState {
         lastResourceMetricsSnapshot = nil
         announcedCompletedDaemonJobKeys.removeAll()
         lastIndexedAssetMapRefreshAt = .distantPast
+        lastPushEventRefreshAt = .distantPast
+        pushRefreshTask?.cancel()
+        pushRefreshTask = nil
     }
 }

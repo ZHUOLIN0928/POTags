@@ -46,6 +46,10 @@ public extension AppStore {
 
         if destination == .places {
             recordFeatureUsage(.mapView)
+            if dataSourceMode == .unixSocketRPC {
+                let libId = activeLibraryId
+                Task { _ = await loadPlacesPointsRPC(libraryId: libId) }
+            }
         } else if destination == .people {
             recordFeatureUsage(.peopleView)
         } else if destination == .vault {
