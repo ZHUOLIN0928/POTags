@@ -47,6 +47,35 @@ impl Engine {
         }))
     }
 
+    pub fn library_rename(&self, p: Value) -> Result<Value> {
+        let library_id = p.get("library_id").and_then(Value::as_str).map(str::trim)
+            .filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("INVALID_PARAMS"))?;
+        let name = p.get("name").and_then(Value::as_str).map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 128 && !s.chars().any(char::is_control))
+            .ok_or_else(|| anyhow!("INVALID_PARAMS"))?;
+        let now = Database::now();
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = db.conn.execute(
+            "UPDATE libraries SET name = ?1, updated_at = ?2 WHERE library_id = ?3",
+            params![name, now, library_id],
+        )?;
+        if changed == 0 { return Err(anyhow!("LIBRARY_NOT_FOUND")); }
+        db.conn.query_row(
+            "SELECT l.library_id, l.name, l.is_primary, l.merge_state, l.created_at, l.updated_at,
+                    (SELECT COUNT(*) FROM logical_assets a
+                     WHERE a.origin_library_id = l.library_id AND a.is_deleted = 0 AND a.vault_state = 'none'),
+                    (SELECT COUNT(*) FROM watch_roots r WHERE r.library_id = l.library_id)
+             FROM libraries l WHERE l.library_id = ?1",
+            [library_id],
+            |r| Ok(json!({
+                "library_id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?,
+                "is_primary": r.get::<_, i64>(2)? != 0, "merge_state": r.get::<_, String>(3)?,
+                "created_at": r.get::<_, String>(4)?, "updated_at": r.get::<_, String>(5)?,
+                "asset_count": r.get::<_, i64>(6)?, "root_count": r.get::<_, i64>(7)?,
+            })),
+        ).map_err(Into::into)
+    }
+
     pub fn mount_root(&self, p: LibraryMountRootParams) -> Result<Value> {
         let root_path = Path::new(&p.abs_path).canonicalize().map_err(|_| anyhow!("ROOT_OFFLINE"))?;
         let effective_abs = root_path.to_str().ok_or_else(|| anyhow!("ROOT_OFFLINE"))?;

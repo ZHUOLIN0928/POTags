@@ -22,10 +22,11 @@ struct CachedTruth {
     signature: String,
     cached_at: Instant,
     snapshot: DbTruthSnapshot,
+    capability_counts: serde_json::Map<String, Value>,
 }
 
 static TRUTH_CACHE: OnceLock<Mutex<HashMap<(String, String), CachedTruth>>> = OnceLock::new();
-const TRUTH_CACHE_TTL: Duration = Duration::from_millis(1500);
+const TRUTH_CACHE_TTL: Duration = Duration::from_millis(3500);
 
 fn jobs_signature(jobs: &[Value]) -> String {
     let mut sig = String::with_capacity(jobs.len() * 32);
@@ -130,6 +131,56 @@ fn query_db_truth_snapshot(conn: &Connection, library_id: &str) -> DbTruthSnapsh
     }
 }
 
+fn query_capability_counts(conn: &Connection, library_id: &str) -> serde_json::Map<String, Value> {
+    let mut counts = serde_json::Map::new();
+    let sql = format!(
+        "SELECT c.capability,
+                COALESCE(SUM(CASE WHEN c.status = 'done' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN c.status = 'failed' THEN 1 ELSE 0 END), 0)
+         FROM analysis_capability_state c
+         WHERE c.asset_id IN (
+             SELECT a.asset_id FROM logical_assets a
+             JOIN file_instances f ON f.asset_id = a.asset_id
+             JOIN watch_roots r ON r.root_id = f.watch_root_id
+             WHERE {scope} AND r.is_online = 1 AND f.role = 'primary'
+               AND a.vault_state = 'none' AND a.is_deleted = 0
+         )
+         GROUP BY c.capability",
+        scope = crate::query_ops::LIBRARY_SCOPE
+    );
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map([library_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        }) {
+            for row in rows.flatten() {
+                counts.insert(row.0, json!({ "done": row.1, "failed": row.2 }));
+            }
+        }
+    }
+    counts
+}
+
+#[allow(dead_code)]
+pub(crate) fn cached_capability_counts(
+    conn: &Connection,
+    library_id: &str,
+) -> serde_json::Map<String, Value> {
+    if let Some(key) = conn
+        .path()
+        .filter(|p| !p.is_empty() && *p != ":memory:")
+        .map(|p| (p.to_string(), library_id.to_string()))
+    {
+        if let Ok(guard) = TRUTH_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            if let Some(entry) = guard.get(&key) {
+                if entry.cached_at.elapsed() <= TRUTH_CACHE_TTL {
+                    return entry.capability_counts.clone();
+                }
+            }
+        }
+    }
+    query_capability_counts(conn, library_id)
+}
+
 /// 用数据库真实资产与向量状态校准 `background_jobs` 展示值，彻底杜绝“未识别却显示已完成”的假绿勾。
 pub(crate) fn reconcile_jobs_with_db_truth(
     conn: &Connection,
@@ -157,6 +208,7 @@ pub(crate) fn reconcile_jobs_with_db_truth(
         Some(s) => s,
         None => {
             let fresh = query_db_truth_snapshot(conn, library_id);
+            let cap_counts = query_capability_counts(conn, library_id);
             if let (Some(key), Some(signature)) = (cache_key, sig) {
                 if let Ok(mut guard) = TRUTH_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
                     if guard.len() >= 32 {
@@ -168,6 +220,7 @@ pub(crate) fn reconcile_jobs_with_db_truth(
                             signature,
                             cached_at: Instant::now(),
                             snapshot: fresh,
+                            capability_counts: cap_counts,
                         },
                     );
                 }

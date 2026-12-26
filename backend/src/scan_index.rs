@@ -1,8 +1,9 @@
 //! One owner per active physical file, not per hash or path. All ownership
 //! operations run in the same SQLite transaction as their file_instances row.
+use crate::payload_hash::PayloadHash;
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension, Transaction};
-use std::collections::HashMap;
+use std::{collections::HashMap, path::PathBuf};
 
 pub(crate) struct Known {
     pub id: String,
@@ -119,6 +120,65 @@ pub(crate) fn transfer_on_detach(tx: &Transaction<'_>, rid: &str) -> Result<()> 
     Ok(())
 }
 
+pub(crate) fn precompute_payload_hashes(
+    files: &[crate::scanner::ScannedFile],
+    existing: &HashMap<String, Known>,
+) -> HashMap<PathBuf, PayloadHash> {
+    let mut out = HashMap::new();
+    for f in files {
+        if existing.get(&f.rel_path).is_some_and(|old| !old.vaulted) {
+            if let Ok(Some(ph)) = crate::payload_hash::payload_blake3_if_invariant(&f.path) {
+                out.insert(f.path.clone(), ph);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn reconcile_changed(
+    tx: &Transaction<'_>,
+    known: &HashMap<String, Known>,
+    changed: &[crate::scanner::ScannedFile],
+    precomputed: Option<&HashMap<PathBuf, PayloadHash>>,
+) -> Result<(usize, usize)> {
+    let (mut recovered, mut modified) = (0, 0);
+    for f in changed {
+        let Some(old) = known.get(&f.rel_path) else {
+            continue;
+        };
+        if old.vaulted {
+            continue;
+        }
+        if old.missing {
+            recovered += 1;
+        }
+        let matched = match precomputed {
+            Some(map) => match map.get(&f.path) {
+                Some(ph) => crate::payload_hash::matches_precomputed_payload_hash(tx, &old.id, ph)?,
+                None => false,
+            },
+            None => crate::payload_hash::matches_existing_payload_hash(tx, &old.id, &f.path)?,
+        };
+        if matched {
+            let now = crate::db::Database::now();
+            tx.prepare_cached(
+                "UPDATE file_instances SET byte_size=?1, mtime_ns=?2, quick_hash=?3,
+                 hash_state='verified', last_verified_at=?4 WHERE file_id=?5",
+            )?
+            .execute(params![f.byte_size, f.mtime_ns, f.quick_hash, now, old.id])?;
+            continue;
+        }
+        modified += tx
+            .prepare_cached(
+                "UPDATE file_instances SET byte_size=?1, mtime_ns=?2, quick_hash=?3,
+             blake3_hash=NULL, last_verified_at=NULL, hash_state='pending' WHERE file_id=?4",
+            )?
+            .execute(params![f.byte_size, f.mtime_ns, f.quick_hash, old.id])?;
+    }
+    Ok((recovered, modified))
+}
+
+#[allow(dead_code)]
 pub(crate) fn reconcile(
     tx: &Transaction<'_>,
     lib: &str,
@@ -127,7 +187,19 @@ pub(crate) fn reconcile(
     seen: &HashMap<String, String>,
     changed: &[crate::scanner::ScannedFile],
 ) -> Result<(usize, usize, usize)> {
-    let (mut missing, mut recovered, mut modified) = (0, 0, 0);
+    reconcile_with_hashes(tx, lib, rid, known, seen, changed, None)
+}
+
+pub(crate) fn reconcile_with_hashes(
+    tx: &Transaction<'_>,
+    lib: &str,
+    rid: &str,
+    known: &HashMap<String, Known>,
+    seen: &HashMap<String, String>,
+    changed: &[crate::scanner::ScannedFile],
+    precomputed: Option<&HashMap<PathBuf, PayloadHash>>,
+) -> Result<(usize, usize, usize)> {
+    let mut missing = 0;
     // Rebuild this root's secondary links when a real traversal runs.
     tx.execute("DELETE FROM scan_aliases WHERE root_id=?1", [rid])?;
     for (rel, old) in known {
@@ -153,32 +225,7 @@ pub(crate) fn reconcile(
             }
         }
     }
-    for f in changed {
-        let Some(old) = known.get(&f.rel_path) else {
-            continue;
-        };
-        if old.vaulted {
-            continue;
-        }
-        if old.missing {
-            recovered += 1;
-        }
-        if crate::payload_hash::matches_existing_payload_hash(tx, &old.id, &f.path)? {
-            let now = crate::db::Database::now();
-            tx.prepare_cached(
-                "UPDATE file_instances SET byte_size=?1, mtime_ns=?2, quick_hash=?3,
-                 hash_state='verified', last_verified_at=?4 WHERE file_id=?5",
-            )?
-            .execute(params![f.byte_size, f.mtime_ns, f.quick_hash, now, old.id])?;
-            continue;
-        }
-        modified += tx
-            .prepare_cached(
-                "UPDATE file_instances SET byte_size=?1, mtime_ns=?2, quick_hash=?3,
-             blake3_hash=NULL, last_verified_at=NULL, hash_state='pending' WHERE file_id=?4",
-            )?
-            .execute(params![f.byte_size, f.mtime_ns, f.quick_hash, old.id])?;
-    }
+    let (recovered, modified) = reconcile_changed(tx, known, changed, precomputed)?;
     Ok((missing, recovered, modified))
 }
 
@@ -195,7 +242,7 @@ pub(crate) fn register(
     key: &str,
 ) -> Result<Mount> {
     use crate::{db::Database, engine::uuid, library_ops::path_name};
-    let mut db = engine.db.lock().unwrap();
+    let mut db = engine.db_lock();
     anyhow::ensure!(db.library_exists(&p.library_id)?, "LIBRARY_NOT_FOUND");
     // Serialize the read-before-insert across independent daemon connections.
     let tx = db

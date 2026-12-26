@@ -24,8 +24,8 @@ async fn main() -> Result<()> {
     let engine = Engine::open(database)?;
     // 独立的目录挂载与增量扫描轮询协程，避免外置盘慢速 IO/重连阻塞分析与缩略图调度
     let root_poller = engine.clone();
-    tokio::spawn(async move {
-        loop {
+    let poller_handle = tokio::spawn(async move {
+        while !root_poller.is_shutting_down() {
             let poller = root_poller.clone();
             if let Err(error) = tokio::task::spawn_blocking(move || poller.run_watch_roots_poll())
                 .await
@@ -34,28 +34,79 @@ async fn main() -> Result<()> {
             {
                 eprintln!("目录监听轮询失败: {error:#}");
             }
-            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            if root_poller.is_shutting_down() {
+                break;
+            }
+            tokio::select! {
+                _ = root_poller.scheduler_notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
+            }
         }
     });
-    let worker = engine.clone();
-    tokio::spawn(async move {
-        loop {
-            let worker = worker.clone();
-            match tokio::task::spawn_blocking(move || worker.run_scheduler_background_tick_adaptive())
+    let fast_worker = engine.clone();
+    let fast_handle = tokio::spawn(async move {
+        while !fast_worker.is_shutting_down() {
+            let worker = fast_worker.clone();
+            let wait_ms = match tokio::task::spawn_blocking(move || worker.run_fast_lane_tick_adaptive())
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r)
             {
                 Ok((processed, sleep_ms)) => {
-                    let wait = if processed == 0 { sleep_ms.max(1000) } else { sleep_ms };
-                    tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                    if processed == 0 { sleep_ms.max(1000) } else { sleep_ms }
                 }
                 Err(error) => {
-                    eprintln!("后台任务失败: {error:#}");
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    eprintln!("快车道后台任务失败: {error:#}");
+                    2000
                 }
+            };
+            if fast_worker.is_shutting_down() {
+                break;
+            }
+            tokio::select! {
+                _ = fast_worker.scheduler_notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
             }
         }
     });
-    if stdio { rpc::serve_stdio(engine).await } else { rpc::serve_unix(engine,&socket).await }
+    let heavy_worker = engine.clone();
+    let heavy_handle = tokio::spawn(async move {
+        while !heavy_worker.is_shutting_down() {
+            let worker = heavy_worker.clone();
+            let wait_ms = match tokio::task::spawn_blocking(move || worker.run_heavy_lane_tick_adaptive())
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+            {
+                Ok((processed, sleep_ms)) => {
+                    if processed == 0 { sleep_ms.max(1000) } else { sleep_ms }
+                }
+                Err(error) => {
+                    eprintln!("重分析后台任务失败: {error:#}");
+                    2000
+                }
+            };
+            if heavy_worker.is_shutting_down() {
+                break;
+            }
+            tokio::select! {
+                _ = heavy_worker.scheduler_notified() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
+            }
+        }
+    });
+    let rpc_res = if stdio {
+        rpc::serve_stdio(engine.clone()).await
+    } else {
+        rpc::serve_unix(engine.clone(), &socket).await
+    };
+    engine.request_shutdown();
+    engine.notify_scheduler();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), async {
+        let _ = tokio::join!(poller_handle, fast_handle, heavy_handle);
+    })
+    .await;
+    let cleanup_engine = engine.clone();
+    let _ = tokio::task::spawn_blocking(move || cleanup_engine.cleanup_on_shutdown()).await;
+    rpc_res
 }

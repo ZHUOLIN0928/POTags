@@ -5,7 +5,7 @@ use super::{
 use crate::{engine::uuid, scanner, Engine};
 use anyhow::{anyhow, ensure, Result};
 use rustix::{
-    fs::{mkdirat, openat, renameat_with, unlinkat, AtFlags, Mode, OFlags, RenameFlags},
+    fs::{mkdirat, openat, renameat, renameat_with, statat, unlinkat, AtFlags, Mode, OFlags, RenameFlags},
     io::Errno,
 };
 use std::{
@@ -54,7 +54,7 @@ impl Destination {
 
     pub fn check_roots(&self, engine: &Engine) -> Result<()> {
         let roots = {
-            let db = engine.db.lock().unwrap();
+            let db = engine.db_lock();
             let mut stmt = db.conn.prepare("SELECT abs_path FROM watch_roots")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -82,7 +82,7 @@ impl Destination {
             leaf(&snapshot.folder) && snapshot.parts.iter().all(|p| leaf(&p.name)),
             "INVALID_PARAMS"
         );
-        let sources = snapshot.resolve(&engine.db.lock().unwrap().conn, &task.library_id, id);
+        let sources = snapshot.resolve(&engine.db_lock().conn, &task.library_id, id);
         let Ok(candidates) = sources else {
             return Ok("changed");
         };
@@ -141,7 +141,7 @@ impl Destination {
         if let Some(stage) = stage {
             // Recheck privacy and group membership immediately before publishing.
             // The digest checkpoint must commit *before* exposing any filenames.
-            let db = engine.db.lock().unwrap();
+            let db = engine.db_lock();
             if snapshot.resolve(&db.conn, &task.library_id, id).is_err() {
                 return Ok("changed");
             }
@@ -274,13 +274,24 @@ impl<'a> Stage<'a> {
     }
 
     fn commit(mut self, folder: &str) -> rustix::io::Result<()> {
-        renameat_with(
+        match renameat_with(
             self.target,
             &self.name,
             self.target,
             folder,
             RenameFlags::NOREPLACE,
-        )?;
+        ) {
+            Ok(()) => {}
+            // ExFAT/FAT32/SMB 等文件系统不支持 RENAME_EXCL，退化为存在性检查后原子 rename
+            Err(e) if e == Errno::NOTSUP || e == Errno::OPNOTSUPP => {
+                match statat(self.target, folder, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(_) => return Err(Errno::EXIST),
+                    Err(Errno::NOENT) => renameat(self.target, &self.name, self.target, folder)?,
+                    Err(se) => return Err(se),
+                }
+            }
+            Err(e) => return Err(e),
+        }
         self.published = true;
         Ok(())
     }

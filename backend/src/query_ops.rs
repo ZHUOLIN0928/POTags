@@ -1,3 +1,4 @@
+mod places;
 mod review;
 
 use crate::{
@@ -61,7 +62,7 @@ pub(crate) const ONLINE_SQL: &str = "EXISTS (SELECT 1 FROM file_instances fi JOI
 pub(crate) const OCR_SQL: &str = "EXISTS (SELECT 1 FROM asset_signals s WHERE s.asset_id = a.asset_id \
     AND s.signal_type = 'ocr_text' AND length(trim(coalesce(s.text_summary, ''))) > 0)";
 
-pub(crate) const SMART_ALBUMS: [(&str, &str, &str, &str); 12] = [
+pub(crate) const SMART_ALBUMS: [(&str, &str, &str, &str); 13] = [
     ("smart-photos", "照片", "photo", "a.media_kind IN ('photo', 'live_photo')"),
     ("smart-videos", "视频", "video", "a.media_kind = 'video'"),
     ("smart-recent", "最近导入", "clock", "1 = 1"),
@@ -74,6 +75,7 @@ pub(crate) const SMART_ALBUMS: [(&str, &str, &str, &str); 12] = [
     ("smart-blurry", "模糊照片", "aqi.medium", "EXISTS (SELECT 1 FROM asset_signals s WHERE s.asset_id = a.asset_id AND s.signal_type = 'quality_score' AND json_extract(s.payload_json, '$.is_blurry') = 1)"),
     ("smart-documents-receipts", "票据与证件", "doc.text.viewfinder", "EXISTS (SELECT 1 FROM asset_signals s WHERE s.asset_id = a.asset_id AND s.extractor_name = 'potags_privacy_guard' AND json_extract(s.payload_json, '$.is_document_or_receipt') = 1)"),
     ("smart-privacy-review", "待检私密建议", "lock.shield", "EXISTS (SELECT 1 FROM asset_signals s WHERE s.asset_id = a.asset_id AND s.extractor_name = 'potags_privacy_guard' AND json_extract(s.payload_json, '$.suggest_vault') = 1)"),
+    ("smart-qrcodes", "二维码", "qrcode", "EXISTS (SELECT 1 FROM asset_signals s WHERE s.asset_id = a.asset_id AND s.extractor_name = 'apple_vision_qr' AND json_extract(s.payload_json, '$.has_qr_code') = 1)"),
 ];
 
 pub(crate) fn ensure_library(db: &Database, library_id: &str) -> Result<()> {
@@ -337,15 +339,18 @@ impl Engine {
             )?;
             let mut signals = collect_json(
                 conn,
-                "SELECT signal_type, extractor_name, extractor_version, confidence, text_summary, payload_json
+                "SELECT signal_id, signal_type, extractor_name, extractor_version, confidence, text_summary, payload_json
                  FROM asset_signals WHERE asset_id = ?1 ORDER BY signal_type ASC, extractor_name ASC",
                 [&asset_id],
                 |r| {
-                    let raw: String = r.get(5)?;
+                    let raw: String = r.get(6)?;
                     Ok(json!({
-                        "signal_type": r.get::<_, String>(0)?, "extractor_name": r.get::<_, String>(1)?,
-                        "extractor_version": r.get::<_, String>(2)?, "confidence": r.get::<_, Option<f64>>(3)?,
-                        "text_summary": r.get::<_, Option<String>>(4)?,
+                        "signal_id": r.get::<_, String>(0)?,
+                        "signal_type": r.get::<_, String>(1)?,
+                        "extractor_name": r.get::<_, String>(2)?,
+                        "extractor_version": r.get::<_, String>(3)?,
+                        "confidence": r.get::<_, Option<f64>>(4)?,
+                        "text_summary": r.get::<_, Option<String>>(5)?,
                         "payload_json": serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}))
                     }))
                 },

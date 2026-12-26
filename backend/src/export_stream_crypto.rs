@@ -1,22 +1,21 @@
-//! 4 MiB 分块流式加密归档（`POTAGSENC3`），支持多 GB 4K 视频与大批量原片恒定内存（~8MB）导出与恢复。
+//! 4 MiB 分块流式加密归档（`POTAGSENC3` 兼容解包与 `POTAGSENC4` 默认导出），支持多 GB 4K 视频与大批量原片恒定内存（~8MB）导出与恢复。
 use crate::{
     export_crypto::{
         decrypt_archive, derive_cipher, parse_kdf_costs, safe_unpack_tar, safe_unpack_tar_reader,
-        write_tar, ARGON2_M_COST, ARGON2_P_COST, ARGON2_T_COST,
     },
     export_ops::ExportManifest,
     export_pq_crypto::{encrypt_manifest_pq_v4, unpack_pq_v4_archive, PQ_MAGIC_V4, PQ_V4_CHUNK_BYTES},
+    vault_crypto::ZeroizingVec,
 };
 use anyhow::{anyhow, Result};
 use chacha20poly1305::{
     aead::{Aead, Payload},
     XChaCha20Poly1305, XNonce,
 };
-use rand::{rngs::OsRng, RngCore};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     fs::{self, File},
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -27,6 +26,7 @@ pub(crate) fn unique_archive_tmp(dst: &Path) -> PathBuf {
 
 const ENC_MAGIC_V3: &str = "POTAGSENC3";
 pub(crate) const ENC_STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INMEM_LEGACY_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
 pub(crate) fn enc_chunk_nonce(base: &[u8; 24], index: u64) -> [u8; 24] {
     let mut n = *base;
@@ -50,7 +50,7 @@ pub(crate) struct ChunkedEncryptWriter<W: Write> {
     cipher: XChaCha20Poly1305,
     header_bytes: Vec<u8>,
     base_nonce: [u8; 24],
-    buf: Vec<u8>,
+    buf: ZeroizingVec,
     chunk_size: usize,
     chunk_idx: u64,
     finished: bool,
@@ -70,7 +70,7 @@ impl<W: Write> ChunkedEncryptWriter<W> {
             cipher,
             header_bytes,
             base_nonce,
-            buf: Vec::with_capacity(cs.min(ENC_STREAM_CHUNK_BYTES)),
+            buf: ZeroizingVec(Vec::with_capacity(cs.min(ENC_STREAM_CHUNK_BYTES))),
             chunk_size: cs,
             chunk_idx: 0,
             finished: false,
@@ -93,7 +93,7 @@ impl<W: Write> ChunkedEncryptWriter<W> {
 
     pub(crate) fn finish(mut self) -> io::Result<W> {
         if !self.finished {
-            let tail = std::mem::take(&mut self.buf);
+            let tail = ZeroizingVec(std::mem::take(&mut self.buf.0));
             self.emit_chunk(&tail, true)?;
             self.inner.flush()?;
             self.finished = true;
@@ -103,13 +103,27 @@ impl<W: Write> ChunkedEncryptWriter<W> {
 }
 
 impl<W: Write> Write for ChunkedEncryptWriter<W> {
-    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-        self.buf.extend_from_slice(input);
-        while self.buf.len() > self.chunk_size {
-            let chunk: Vec<u8> = self.buf.drain(..self.chunk_size).collect();
-            self.emit_chunk(&chunk, false)?;
+    fn write(&mut self, mut input: &[u8]) -> io::Result<usize> {
+        let total = input.len();
+        while !input.is_empty() {
+            if self.buf.len() == self.chunk_size {
+                let nonce = enc_chunk_nonce(&self.base_nonce, self.chunk_idx);
+                let aad = enc_chunk_aad(&self.header_bytes, self.chunk_idx, false);
+                let ct = self
+                    .cipher
+                    .encrypt(XNonce::from_slice(&nonce), Payload { msg: &self.buf, aad: &aad })
+                    .map_err(|_| io::Error::other("CRYPTO_AUTH_FAILED"))?;
+                self.inner.write_all(&[0u8])?;
+                self.inner.write_all(&(ct.len() as u32).to_le_bytes())?;
+                self.inner.write_all(&ct)?;
+                self.chunk_idx += 1;
+                self.buf.0.clear();
+            }
+            let take = (self.chunk_size - self.buf.len()).min(input.len());
+            self.buf.0.extend_from_slice(&input[..take]);
+            input = &input[take..];
         }
-        Ok(input.len())
+        Ok(total)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -125,7 +139,8 @@ pub(crate) struct ChunkedDecryptReader<R: Read> {
     max_ct_len: usize,
     chunk_idx: u64,
     eof: bool,
-    plain_buf: Vec<u8>,
+    ct_buf: Vec<u8>,
+    plain_buf: ZeroizingVec,
     plain_pos: usize,
 }
 
@@ -145,7 +160,8 @@ impl<R: Read> ChunkedDecryptReader<R> {
             max_ct_len,
             chunk_idx: 0,
             eof: false,
-            plain_buf: Vec::new(),
+            ct_buf: Vec::new(),
+            plain_buf: ZeroizingVec(Vec::new()),
             plain_pos: 0,
         }
     }
@@ -170,16 +186,16 @@ impl<R: Read> Read for ChunkedDecryptReader<R> {
             if ct_len < 16 || ct_len > self.max_ct_len {
                 return Err(io::Error::other("CRYPTO_AUTH_FAILED"));
             }
-            let mut ct = vec![0u8; ct_len];
+            self.ct_buf.resize(ct_len, 0);
             self.inner
-                .read_exact(&mut ct)
+                .read_exact(&mut self.ct_buf)
                 .map_err(|_| io::Error::other("CRYPTO_AUTH_FAILED"))?;
             let nonce = enc_chunk_nonce(&self.base_nonce, self.chunk_idx);
             let aad = enc_chunk_aad(&self.header_bytes, self.chunk_idx, is_final);
-            self.plain_buf = self
+            self.plain_buf = ZeroizingVec(self
                 .cipher
-                .decrypt(XNonce::from_slice(&nonce), Payload { msg: &ct, aad: &aad })
-                .map_err(|_| io::Error::other("CRYPTO_AUTH_FAILED"))?;
+                .decrypt(XNonce::from_slice(&nonce), Payload { msg: &self.ct_buf, aad: &aad })
+                .map_err(|_| io::Error::other("CRYPTO_AUTH_FAILED"))?);
             self.plain_pos = 0;
             self.chunk_idx += 1;
             if is_final {
@@ -204,55 +220,6 @@ pub(crate) fn encrypt_manifest_to_file(
     passphrase: &str,
 ) -> Result<(Value, String)> {
     encrypt_manifest_pq_v4(manifest, archive_path, passphrase, PQ_V4_CHUNK_BYTES)
-}
-
-pub(crate) fn encrypt_manifest_streaming_v3(
-    manifest: &ExportManifest,
-    archive_path: &Path,
-    passphrase: &str,
-    chunk_size: usize,
-) -> Result<Value> {
-    let mut salt_raw = [0u8; 16];
-    let mut base_nonce = [0u8; 24];
-    OsRng.fill_bytes(&mut salt_raw);
-    OsRng.fill_bytes(&mut base_nonce);
-    let salt_hex = hex::encode(salt_raw);
-    let header = format!("{ENC_MAGIC_V3}|{ARGON2_M_COST},{ARGON2_T_COST},{ARGON2_P_COST}|{salt_hex}");
-    let cipher = derive_cipher(passphrase, salt_hex.as_bytes(), ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST)?;
-    let tmp = unique_archive_tmp(archive_path);
-    let res = (|| -> Result<()> {
-        let mut file = BufWriter::new(File::create(&tmp)?);
-        file.write_all(header.as_bytes())?;
-        file.write_all(&[0])?;
-        file.write_all(&base_nonce)?;
-        let writer = ChunkedEncryptWriter::new(
-            file,
-            cipher,
-            header.into_bytes(),
-            base_nonce,
-            chunk_size,
-        );
-        let writer = write_tar(writer, manifest)?;
-        let mut file = writer.finish()?;
-        file.flush()?;
-        file.get_ref().sync_all()?;
-        drop(file);
-        fs::rename(&tmp, archive_path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res?;
-    Ok(json!({
-        "algorithm": "argon2id",
-        "version": "0x13",
-        "m_cost": ARGON2_M_COST,
-        "t_cost": ARGON2_T_COST,
-        "p_cost": ARGON2_P_COST,
-        "salt": salt_hex,
-        "streaming": true,
-    }))
 }
 
 pub(crate) fn unpack_encrypted_archive_file(
@@ -301,6 +268,17 @@ pub(crate) fn unpack_encrypted_archive_file(
         );
         return safe_unpack_tar_reader(dec_reader, restore_dir);
     }
+    let is_legacy_v2 = n == 11 && &peek == b"POTAGSENC2|";
+    let is_legacy_v1 = n >= 10 && &peek[..10] == b"POTAGSENC1";
+    if !is_legacy_v2 && !is_legacy_v1 {
+        return Err(anyhow!("CRYPTO_AUTH_FAILED"));
+    }
+    let file_len = fs::metadata(archive_path)
+        .map_err(|_| anyhow!("INVALID_PARAMS"))?
+        .len();
+    if file_len > MAX_INMEM_LEGACY_ARCHIVE_BYTES {
+        return Err(anyhow!("CRYPTO_AUTH_FAILED"));
+    }
     let raw = fs::read(archive_path).map_err(|_| anyhow!("INVALID_PARAMS"))?;
     safe_unpack_tar(&decrypt_archive(&raw, passphrase)?, restore_dir)
 }
@@ -308,8 +286,54 @@ pub(crate) fn unpack_encrypted_archive_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export_crypto::write_tar;
     use crate::export_ops::{ExportAsset, ExportFile};
+    use rand::{rngs::OsRng, RngCore};
+    use std::io::BufWriter;
     use tempfile::tempdir;
+
+    fn encrypt_manifest_streaming_v3(
+        manifest: &ExportManifest,
+        archive_path: &Path,
+        passphrase: &str,
+        chunk_size: usize,
+    ) -> Result<()> {
+        const M_COST: u32 = 19_456;
+        const T_COST: u32 = 2;
+        const P_COST: u32 = 1;
+        let mut salt_raw = [0u8; 16];
+        let mut base_nonce = [0u8; 24];
+        OsRng.fill_bytes(&mut salt_raw);
+        OsRng.fill_bytes(&mut base_nonce);
+        let salt_hex = hex::encode(salt_raw);
+        let header = format!("{ENC_MAGIC_V3}|{M_COST},{T_COST},{P_COST}|{salt_hex}");
+        let cipher = derive_cipher(passphrase, salt_hex.as_bytes(), M_COST, T_COST, P_COST)?;
+        let tmp = unique_archive_tmp(archive_path);
+        let res = (|| -> Result<()> {
+            let mut file = BufWriter::new(File::create(&tmp)?);
+            file.write_all(header.as_bytes())?;
+            file.write_all(&[0])?;
+            file.write_all(&base_nonce)?;
+            let writer = ChunkedEncryptWriter::new(
+                file,
+                cipher,
+                header.into_bytes(),
+                base_nonce,
+                chunk_size,
+            );
+            let writer = write_tar(writer, manifest)?;
+            let mut file = writer.finish()?;
+            file.flush()?;
+            file.get_ref().sync_all()?;
+            drop(file);
+            fs::rename(&tmp, archive_path)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
+    }
 
     #[test]
     fn streaming_v3_archive_roundtrip_and_tamper_rejected() {

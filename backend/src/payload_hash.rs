@@ -2,7 +2,7 @@ use anyhow::Result;
 use blake3::Hasher;
 use rusqlite::{params, OptionalExtension, Transaction};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::Path;
 
 const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -13,27 +13,96 @@ const COPY_BUF_LEN: usize = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PayloadHash { pub hex: String, pub kind: &'static str }
 
-/// 计算跳过 EXIF/IPTC/XMP 等元数据段后的媒体主体 BLAKE3 指纹；异常结构回退全文件哈希。
-pub fn payload_blake3(path: &Path) -> Result<PayloadHash> {
+struct TeeReader<'a, R> {
+    inner: R,
+    hasher: Option<&'a mut Hasher>,
+}
+
+impl<R: Read> Read for TeeReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            if let Some(h) = self.hasher.as_deref_mut() {
+                h.update(&buf[..n]);
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// 单遍流式计算整文件 `full_blake3` 与去元数据 `PayloadHash`，避免对视频/HEIC/RAW 重复读盘两次。
+pub fn hash_file_both(path: &Path) -> Result<(String, Option<PayloadHash>)> {
     let mut file = File::open(path)?;
-    let (file_len, mut magic) = (file.metadata()?.len(), [0u8; 8]);
+    let mut magic = [0u8; 8];
+    let n = file.read(&mut magic)?;
+    let mut full_hasher = Hasher::new();
+    full_hasher.update(&magic[..n]);
+    if n >= 2 && magic[0] == 0xFF && magic[1] == 0xD8 {
+        let parsed = {
+            let chain = Cursor::new(&magic[2..n]).chain(TeeReader { inner: &mut file, hasher: Some(&mut full_hasher) });
+            let mut r = BufReader::with_capacity(COPY_BUF_LEN, chain);
+            hash_jpeg_payload(&mut r)?
+        };
+        drain_eof(&mut TeeReader { inner: &mut file, hasher: Some(&mut full_hasher) })?;
+        let full_hex = full_hasher.finalize().to_hex().to_string();
+        return Ok(match parsed {
+            Some(hex) => (full_hex, Some(PayloadHash { hex, kind: "jpeg_payload" })),
+            None => (full_hex.clone(), Some(PayloadHash { hex: full_hex, kind: "full" })),
+        });
+    }
+    if n == 8 && &magic == PNG_SIG {
+        let parsed = {
+            let mut r = BufReader::with_capacity(COPY_BUF_LEN, TeeReader { inner: &mut file, hasher: Some(&mut full_hasher) });
+            hash_png_payload(&mut r)?
+        };
+        drain_eof(&mut TeeReader { inner: &mut file, hasher: Some(&mut full_hasher) })?;
+        let full_hex = full_hasher.finalize().to_hex().to_string();
+        return Ok(match parsed {
+            Some(hex) => (full_hex, Some(PayloadHash { hex, kind: "png_payload" })),
+            None => (full_hex.clone(), Some(PayloadHash { hex: full_hex, kind: "full" })),
+        });
+    }
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let count = file.read(&mut buf)?;
+        if count == 0 { break; }
+        full_hasher.update(&buf[..count]);
+    }
+    let full_hex = full_hasher.finalize().to_hex().to_string();
+    Ok((full_hex.clone(), Some(PayloadHash { hex: full_hex, kind: "full" })))
+}
+
+/// 仅对 JPEG/PNG 计算元数据无关 PayloadHash；其余格式直接返回 `Ok(None)`，避免在增量扫盘中读大文件。
+pub fn payload_blake3_if_invariant(path: &Path) -> Result<Option<PayloadHash>> {
+    let mut file = File::open(path)?;
+    let mut magic = [0u8; 8];
     let n = file.read(&mut magic)?;
     if n >= 2 && magic[0] == 0xFF && magic[1] == 0xD8 {
-        if let Some(hex) = hash_jpeg_payload(&mut file, file_len)? { return Ok(PayloadHash { hex, kind: "jpeg_payload" }); }
-    } else if n == 8 && &magic == PNG_SIG {
-        if let Some(hex) = hash_png_payload(&mut file, file_len)? { return Ok(PayloadHash { hex, kind: "png_payload" }); }
+        let mut r = BufReader::with_capacity(COPY_BUF_LEN, Cursor::new(&magic[2..n]).chain(file));
+        return Ok(hash_jpeg_payload(&mut r)?.map(|hex| PayloadHash { hex, kind: "jpeg_payload" }));
+    }
+    if n == 8 && &magic == PNG_SIG {
+        let mut r = BufReader::with_capacity(COPY_BUF_LEN, file);
+        return Ok(hash_png_payload(&mut r)?.map(|hex| PayloadHash { hex, kind: "png_payload" }));
+    }
+    Ok(None)
+}
+
+/// 计算跳过 EXIF/IPTC/XMP 等元数据段后的媒体主体 BLAKE3 指纹；异常结构回退全文件哈希。
+pub fn payload_blake3(path: &Path) -> Result<PayloadHash> {
+    if let Some(ph) = payload_blake3_if_invariant(path)? {
+        return Ok(ph);
     }
     Ok(PayloadHash { hex: crate::scanner::full_blake3(path)?, kind: "full" })
 }
 
-fn hash_jpeg_payload(file: &mut File, file_len: u64) -> Result<Option<String>> {
-    file.seek(SeekFrom::Start(2))?;
-    let (mut r, mut hasher, mut pending): (_, _, Option<u8>) = (BufReader::with_capacity(COPY_BUF_LEN, file), Hasher::new(), None);
+fn hash_jpeg_payload(r: &mut impl BufRead) -> Result<Option<String>> {
+    let (mut hasher, mut pending): (_, Option<u8>) = (Hasher::new(), None);
     hasher.update(&[0xFF, 0xD8]);
     loop {
         let marker = match pending.take() {
             Some(m) => m,
-            None => match read_next_jpeg_marker(&mut r)? {
+            None => match read_next_jpeg_marker(r)? {
                 Some(m) => m,
                 None => return Ok(None),
             },
@@ -43,13 +112,16 @@ fn hash_jpeg_payload(file: &mut File, file_len: u64) -> Result<Option<String>> {
         let mut len_buf = [0u8; 2];
         if r.read_exact(&mut len_buf).is_err() { return Ok(None); }
         let seg_len = u16::from_be_bytes(len_buf) as u64;
-        if seg_len < 2 || r.stream_position()?.saturating_add(seg_len - 2) > file_len { return Ok(None); }
+        if seg_len < 2 { return Ok(None); }
         let payload_len = seg_len - 2;
-        if matches!(marker, 0xE1 | 0xED | 0xFE) { r.seek(SeekFrom::Current(payload_len as i64))?; continue; }
+        if matches!(marker, 0xE1 | 0xED | 0xFE) {
+            if !skip_exact(r, payload_len)? { return Ok(None); }
+            continue;
+        }
         hasher.update(&[0xFF, marker, len_buf[0], len_buf[1]]);
-        if !stream_hash_exact(&mut r, &mut hasher, payload_len)? { return Ok(None); }
+        if !stream_hash_exact(r, &mut hasher, payload_len)? { return Ok(None); }
         if marker == 0xDA {
-            pending = hash_jpeg_scan(&mut r, &mut hasher)?;
+            pending = hash_jpeg_scan(r, &mut hasher)?;
             if pending.is_none() { return Ok(None); }
         }
     }
@@ -65,10 +137,11 @@ fn read_next_jpeg_marker(r: &mut impl Read) -> Result<Option<u8>> {
     Ok(None)
 }
 
-fn hash_jpeg_scan(r: &mut BufReader<&mut File>, hasher: &mut Hasher) -> Result<Option<u8>> {
-    let (mut buf, mut pending_ff) = (vec![0u8; COPY_BUF_LEN], false);
+fn hash_jpeg_scan(r: &mut impl BufRead, hasher: &mut Hasher) -> Result<Option<u8>> {
+    let mut pending_ff = false;
     loop {
-        let n = r.read(&mut buf)?;
+        let buf = r.fill_buf()?;
+        let n = buf.len();
         if n == 0 { return Ok(None); }
         let (mut start, mut i) = (0usize, 0usize);
         while i < n {
@@ -76,8 +149,11 @@ fn hash_jpeg_scan(r: &mut BufReader<&mut File>, hasher: &mut Hasher) -> Result<O
             if pending_ff {
                 if byte == 0xFF { hasher.update(&[0xFF]); i += 1; continue; }
                 pending_ff = false;
-                if byte == 0x00 || (0xD0..=0xD7).contains(&byte) { hasher.update(&[0xFF, byte]); start = i + 1; } else {
-                    if n - i - 1 > 0 { r.seek(SeekFrom::Current(-((n - i - 1) as i64)))?; }
+                if byte == 0x00 || (0xD0..=0xD7).contains(&byte) {
+                    hasher.update(&[0xFF, byte]);
+                    start = i + 1;
+                } else {
+                    r.consume(i + 1);
                     return Ok(Some(byte));
                 }
             } else if byte == 0xFF {
@@ -87,24 +163,44 @@ fn hash_jpeg_scan(r: &mut BufReader<&mut File>, hasher: &mut Hasher) -> Result<O
             i += 1;
         }
         if !pending_ff && start < n { hasher.update(&buf[start..n]); }
+        r.consume(n);
     }
 }
 
-fn hash_png_payload(file: &mut File, file_len: u64) -> Result<Option<String>> {
-    file.seek(SeekFrom::Start(8))?;
-    let (mut r, mut hasher, mut hdr) = (BufReader::with_capacity(COPY_BUF_LEN, file), Hasher::new(), [0u8; 8]);
+fn hash_png_payload(r: &mut impl BufRead) -> Result<Option<String>> {
+    let (mut hasher, mut hdr) = (Hasher::new(), [0u8; 8]);
     hasher.update(PNG_SIG);
     while r.read_exact(&mut hdr).is_ok() {
         let chunk_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
         let total = chunk_len.saturating_add(4);
-        if chunk_len > MAX_CHUNK_BYTES || r.stream_position()?.saturating_add(total) > file_len { return Ok(None); }
+        if chunk_len > MAX_CHUNK_BYTES { return Ok(None); }
         let kind = &hdr[4..8];
-        if matches!(kind, b"tEXt" | b"zTXt" | b"iTXt" | b"eXIf" | b"tIME") { r.seek(SeekFrom::Current(total as i64))?; continue; }
+        if matches!(kind, b"tEXt" | b"zTXt" | b"iTXt" | b"eXIf" | b"tIME") {
+            if !skip_exact(r, total)? { return Ok(None); }
+            continue;
+        }
         hasher.update(&hdr);
-        if !stream_hash_exact(&mut r, &mut hasher, total)? { return Ok(None); }
+        if !stream_hash_exact(r, &mut hasher, total)? { return Ok(None); }
         if kind == b"IEND" { return Ok(Some(hasher.finalize().to_hex().to_string())); }
     }
     Ok(None)
+}
+
+fn skip_exact(r: &mut impl Read, mut rem: u64) -> Result<bool> {
+    let mut buf = [0u8; 8192];
+    while rem > 0 {
+        let take = rem.min(buf.len() as u64) as usize;
+        let n = r.read(&mut buf[..take])?;
+        if n == 0 { return Ok(false); }
+        rem -= n as u64;
+    }
+    Ok(true)
+}
+
+fn drain_eof(r: &mut impl Read) -> Result<()> {
+    let mut buf = [0u8; COPY_BUF_LEN];
+    while r.read(&mut buf)? != 0 {}
+    Ok(())
 }
 
 fn stream_hash_exact(r: &mut impl Read, hasher: &mut Hasher, mut rem: u64) -> Result<bool> {
@@ -157,6 +253,16 @@ pub fn pick_canonical_id(tx: &Transaction<'_>, library_id: &str, full_hash: &str
     Ok(format!("b3:{full_hash}"))
 }
 
+pub fn matches_precomputed_payload_hash(tx: &Transaction<'_>, file_id: &str, actual: &PayloadHash) -> Result<bool> {
+    if actual.kind == "full" { return Ok(false); }
+    let stored: Option<(String, String, Option<String>)> = tx.prepare_cached(
+        "SELECT ph.payload_hash, ph.hash_kind, f.blake3_hash FROM analysis_payload_hashes ph
+         JOIN file_instances f ON f.file_id = ph.file_id WHERE ph.file_id = ?1",
+    )?.query_row([file_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    let Some((expected, kind, Some(_))) = stored else { return Ok(false); };
+    Ok(actual.kind == kind && actual.hex == expected)
+}
+
 pub fn matches_existing_payload_hash(tx: &Transaction<'_>, file_id: &str, path: &Path) -> Result<bool> {
     let stored: Option<(String, String, Option<String>)> = tx.prepare_cached(
         "SELECT ph.payload_hash, ph.hash_kind, f.blake3_hash FROM analysis_payload_hashes ph
@@ -175,15 +281,24 @@ pub fn supports_in_place_note_embed(path: &Path) -> bool {
 
 /// 原子写回备注到照片元数据（PNG 无损重写 iTXt XMP；其余支持格式在 macOS 走 ImageIO 零重编码拷贝）。
 pub fn embed_note_into_image(path: &Path, note: &str) -> Result<bool> {
-    if !supports_in_place_note_embed(path) || !path.is_file() { return Ok(false); }
+    if !supports_in_place_note_embed(path) { return Ok(false); }
+    let Ok(meta) = fs::symlink_metadata(path) else { return Ok(false); };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.permissions().readonly() {
+        return Ok(false);
+    }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
     let is_png = ext.eq_ignore_ascii_case("png");
     if !is_png && !cfg!(target_os = "macos") { return Ok(false); }
     let tmp = path.parent().unwrap_or_else(|| Path::new(".")).join(format!(".potags-note.{}.tmp.{ext}", crate::engine::uuid()));
     let res = if is_png { write_png_note(path, &tmp, note) } else { write_imageio_note(path, &tmp, note) };
     if !matches!(res, Ok(true)) { let _ = fs::remove_file(&tmp); return res; }
-    if let Err(err) = File::open(&tmp).and_then(|f| f.sync_all()).and_then(|_| fs::rename(&tmp, path)) {
-        let _ = fs::remove_file(&tmp); return Err(err.into());
+    if let Err(err) = fs::set_permissions(&tmp, meta.permissions())
+        .and_then(|_| File::open(&tmp))
+        .and_then(|f| f.sync_all())
+        .and_then(|_| fs::rename(&tmp, path))
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
     }
     Ok(true)
 }
@@ -258,25 +373,50 @@ fn png_crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
 }
 
 pub fn sync_note_to_primary_photo(tx: &Transaction<'_>, asset_id: &str, note: &str, now: &str) -> Result<bool> {
-    let row: Option<(String, String, String)> = tx.prepare_cached(
-        "SELECT f.file_id, r.abs_path, f.rel_path FROM file_instances f
+    let row: Option<(String, String, String, Option<String>, String)> = tx.prepare_cached(
+        "SELECT f.file_id, r.abs_path, f.rel_path, f.blake3_hash, f.hash_state FROM file_instances f
          JOIN watch_roots r ON r.root_id = f.watch_root_id
          JOIN logical_assets a ON a.asset_id = f.asset_id
          WHERE f.asset_id = ?1 AND f.role = 'primary' AND f.hash_state != 'missing'
-           AND r.is_online = 1 AND a.vault_state = 'none' AND a.is_deleted = 0 LIMIT 1",
-    )?.query_row([asset_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
-    let Some((file_id, root_abs, rel_path)) = row else { return Ok(false); };
+           AND r.is_online = 1 AND a.vault_state = 'none' AND a.is_deleted = 0
+           AND COALESCE(a.ai_provenance_kind, '') != 'c2pa_verified'
+           AND NOT EXISTS (SELECT 1 FROM asset_signals s WHERE s.asset_id = a.asset_id AND s.signal_type = 'c2pa_manifest')
+         LIMIT 1",
+    )?.query_row([asset_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?;
+    let Some((file_id, root_abs, rel_path, old_blake3, hash_state)) = row else { return Ok(false); };
+    if !crate::vault_ops::is_safe_rel_path(&rel_path) { return Ok(false); }
     let abs_path = Path::new(&root_abs).join(rel_path);
     if !supports_in_place_note_embed(&abs_path) || !abs_path.is_file() { return Ok(false); }
-    let has_ph: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM analysis_payload_hashes WHERE file_id = ?1)", [&file_id], |r| r.get(0))?;
-    if !has_ph { upsert_payload_hash(tx, &file_id, asset_id, &abs_path, now)?; }
+    let existing_kind: Option<String> = tx.prepare_cached(
+        "SELECT hash_kind FROM analysis_payload_hashes WHERE file_id = ?1",
+    )?.query_row([&file_id], |r| r.get(0)).optional()?;
+    let ph_kind = match existing_kind {
+        Some(k) => k,
+        None => upsert_payload_hash(tx, &file_id, asset_id, &abs_path, now)?
+            .map(|h| h.kind.to_string())
+            .unwrap_or_default(),
+    };
+    if ph_kind != "jpeg_payload" && ph_kind != "png_payload" { return Ok(false); }
     if !embed_note_into_image(&abs_path, note)? { return Ok(false); }
     let meta = fs::metadata(&abs_path)?;
     let (size, mtime) = (meta.len() as i64, crate::scanner::mtime_ns(&meta));
     let (quick, _) = crate::scanner::quick_hash(&abs_path, meta.len())?;
     let new_id = crate::scan_cache::identity(&abs_path, &meta);
-    tx.prepare_cached("UPDATE file_instances SET byte_size = ?1, mtime_ns = ?2, quick_hash = ?3, last_verified_at = ?4 WHERE file_id = ?5")?
-        .execute(params![size, mtime, quick, now, file_id])?;
+    let need_full_rehash = old_blake3.is_some() || hash_state == "verified";
+    let new_blake3 = if need_full_rehash {
+        Some(crate::scanner::full_blake3(&abs_path)?)
+    } else {
+        None
+    };
+    if need_full_rehash {
+        tx.prepare_cached(
+            "UPDATE file_instances SET byte_size = ?1, mtime_ns = ?2, quick_hash = ?3, blake3_hash = ?4, last_verified_at = ?5 WHERE file_id = ?6",
+        )?.execute(params![size, mtime, quick, new_blake3, now, file_id])?;
+    } else {
+        tx.prepare_cached(
+            "UPDATE file_instances SET byte_size = ?1, mtime_ns = ?2, quick_hash = ?3, last_verified_at = ?4 WHERE file_id = ?5",
+        )?.execute(params![size, mtime, quick, now, file_id])?;
+    }
     tx.prepare_cached("UPDATE OR IGNORE scan_files SET identity = ?1 WHERE file_id = ?2")?
         .execute(params![new_id, file_id])?;
     Ok(true)
@@ -339,5 +479,115 @@ mod tests {
             assert!(clr && !xmp_after.contains(note), "clear failed for {name}: clr={clr}, xmp={xmp_after}");
             assert_eq!(payload_blake3(&p).unwrap(), before, "payload hash drifted after clear on {name}");
         }
+    }
+
+    #[test]
+    fn hash_file_both_matches_full_and_payload_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = image::RgbImage::from_fn(20, 12, |x, y| image::Rgb([(x * 11) as u8, (y * 17) as u8, 80]));
+        let jpg_path = dir.path().join("both.jpg");
+        let png_path = dir.path().join("both.png");
+        let raw_path = dir.path().join("clip.mp4");
+        let bad_jpg = dir.path().join("trunc.jpg");
+        img.save(&jpg_path).unwrap();
+        img.save(&png_path).unwrap();
+        fs::write(&raw_path, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom").unwrap();
+        fs::write(&bad_jpg, b"\xFF\xD8\xFF\xE0\x00\x10JFIF").unwrap();
+
+        for (p, expected_kind) in [(&jpg_path, "jpeg_payload"), (&png_path, "png_payload"), (&raw_path, "full"), (&bad_jpg, "full")] {
+            let (full, payload) = hash_file_both(p).unwrap();
+            assert_eq!(full, crate::scanner::full_blake3(p).unwrap());
+            let payload = payload.unwrap();
+            assert_eq!(payload.kind, expected_kind);
+            assert_eq!(payload, payload_blake3(p).unwrap());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sync_note_recomputes_blake3_hash_for_full_hash_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let tiff_path = dir.path().join("sample.tiff");
+        let jpg_c2pa_path = dir.path().join("c2pa.jpg");
+        let jpg_c2pa_sig_path = dir.path().join("c2pa_sig.jpg");
+        let jpg_ro_path = dir.path().join("readonly.jpg");
+        let jpg_ok_path = dir.path().join("editable.jpg");
+        let png_ok_path = dir.path().join("editable.png");
+        let jpg_sym_path = dir.path().join("link.jpg");
+        let img = image::RgbImage::from_fn(24, 16, |x, y| image::Rgb([(x * 9) as u8, (y * 14) as u8, 90]));
+        img.save(&tiff_path).unwrap();
+        img.save(&jpg_c2pa_path).unwrap();
+        img.save(&jpg_c2pa_sig_path).unwrap();
+        img.save(&jpg_ro_path).unwrap();
+        img.save(&jpg_ok_path).unwrap();
+        img.save(&png_ok_path).unwrap();
+        std::os::unix::fs::symlink(&jpg_ok_path, &jpg_sym_path).unwrap();
+        let mut ro_perm = fs::metadata(&jpg_ro_path).unwrap().permissions();
+        ro_perm.set_readonly(true);
+        fs::set_permissions(&jpg_ro_path, ro_perm).unwrap();
+
+        let tiff_before = crate::scanner::full_blake3(&tiff_path).unwrap();
+        let c2pa_before = crate::scanner::full_blake3(&jpg_c2pa_path).unwrap();
+        let c2pa_sig_before = crate::scanner::full_blake3(&jpg_c2pa_sig_path).unwrap();
+        let ro_before = crate::scanner::full_blake3(&jpg_ro_path).unwrap();
+        let ok_payload_before = payload_blake3(&jpg_ok_path).unwrap();
+        let png_payload_before = payload_blake3(&png_ok_path).unwrap();
+
+        let mut db = crate::db::Database::memory().unwrap();
+        let now = "2026-12-26T00:00:00Z";
+        db.conn.execute(
+            "INSERT INTO libraries(library_id, name, is_primary, created_at, updated_at) VALUES('lib-1', '主库', 1, ?1, ?1)",
+            [now],
+        ).unwrap();
+        db.conn.execute(
+            "INSERT INTO watch_roots(root_id, library_id, display_name, abs_path, is_online, auto_ingest_new, created_at)
+             VALUES('root-1', 'lib-1', '测试', ?1, 1, 1, ?2)",
+            params![dir.path().to_string_lossy().as_ref(), now],
+        ).unwrap();
+        for (aid, fid, name, mime, hash, prov) in [
+            ("a-tiff", "f-tiff", "sample.tiff", "image/tiff", &tiff_before, "unknown"),
+            ("a-c2pa", "f-c2pa", "c2pa.jpg", "image/jpeg", &c2pa_before, "c2pa_verified"),
+            ("a-c2pa-sig", "f-c2pa-sig", "c2pa_sig.jpg", "image/jpeg", &c2pa_sig_before, "unknown"),
+            ("a-ro", "f-ro", "readonly.jpg", "image/jpeg", &ro_before, "unknown"),
+            ("a-sym", "f-sym", "link.jpg", "image/jpeg", &ok_payload_before.hex, "unknown"),
+            ("a-ok", "f-ok", "editable.jpg", "image/jpeg", &ok_payload_before.hex, "unknown"),
+            ("a-png", "f-png", "editable.png", "image/png", &png_payload_before.hex, "unknown"),
+        ] {
+            db.conn.execute(
+                "INSERT INTO logical_assets(asset_id, origin_library_id, media_kind, primary_filename, ai_provenance_kind, imported_at, updated_at)
+                 VALUES(?1, 'lib-1', 'photo', ?2, ?3, ?4, ?4)",
+                params![aid, name, prov, now],
+            ).unwrap();
+            db.conn.execute(
+                "INSERT INTO file_instances(file_id, asset_id, watch_root_id, rel_path, role, mime_type, byte_size, mtime_ns, quick_hash, blake3_hash, hash_state, created_at)
+                 VALUES(?1, ?2, 'root-1', ?3, 'primary', ?4, 1, 1, 'q', ?5, 'verified', ?6)",
+                params![fid, aid, name, mime, hash, now],
+            ).unwrap();
+        }
+        db.conn.execute(
+            "INSERT INTO asset_signals(signal_id, asset_id, signal_type, extractor_name, extractor_version, payload_json, created_at, updated_at)
+             VALUES('sig-c2pa', 'a-c2pa-sig', 'c2pa_manifest', 'c2pa-rs', '0.92', '{}', ?1, ?1)",
+            [now],
+        ).unwrap();
+
+        let tx = db.tx().unwrap();
+        assert!(!sync_note_to_primary_photo(&tx, "a-tiff", "TIFF 原片备注", now).unwrap());
+        assert!(!sync_note_to_primary_photo(&tx, "a-c2pa", "C2PA 备注", now).unwrap());
+        assert!(!sync_note_to_primary_photo(&tx, "a-c2pa-sig", "C2PA 信号备注", now).unwrap());
+        assert!(!sync_note_to_primary_photo(&tx, "a-ro", "只读备注", now).unwrap());
+        assert!(!sync_note_to_primary_photo(&tx, "a-sym", "软链备注", now).unwrap());
+        assert!(sync_note_to_primary_photo(&tx, "a-ok", "JPEG 安全备注", now).unwrap());
+        assert!(sync_note_to_primary_photo(&tx, "a-png", "PNG 安全备注", now).unwrap());
+        tx.commit().unwrap();
+
+        assert_eq!(crate::scanner::full_blake3(&tiff_path).unwrap(), tiff_before);
+        assert_eq!(crate::scanner::full_blake3(&jpg_c2pa_path).unwrap(), c2pa_before);
+        assert_eq!(crate::scanner::full_blake3(&jpg_c2pa_sig_path).unwrap(), c2pa_sig_before);
+        assert_eq!(crate::scanner::full_blake3(&jpg_ro_path).unwrap(), ro_before);
+        assert_eq!(payload_blake3(&jpg_ok_path).unwrap(), ok_payload_before);
+        assert_eq!(payload_blake3(&png_ok_path).unwrap(), png_payload_before);
+        let mut restore_perm = fs::metadata(&jpg_ro_path).unwrap().permissions();
+        restore_perm.set_readonly(false);
+        let _ = fs::set_permissions(&jpg_ro_path, restore_perm);
     }
 }

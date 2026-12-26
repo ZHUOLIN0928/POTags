@@ -20,12 +20,15 @@
   },
   "methods": {
     "system.ping": {
-      "description": "健康检查，返回引擎版本、契约版本与外置盘存储状态",
+      "description": "健康检查，返回引擎版本、契约版本、数据库路径、运行时间与本地推理模型状态",
       "params": {},
       "result": {
         "engine_version": "string",
         "contract_version": "string",
-        "uptime_sec": "integer"
+        "uptime_sec": "integer",
+        "db_path": "string",
+        "models_status": "object",
+        "coreml_circuit_trips": "integer?"
       }
     },
     "library.create": {
@@ -39,6 +42,23 @@
         "library_id": "string",
         "watch_root_ids": ["string"],
         "initial_scan_job_id": "string"
+      }
+    },
+    "library.rename": {
+      "description": "重命名资源库（校验非空与长度上限）并更新 updated_at",
+      "params": {
+        "library_id": "string",
+        "name": "string"
+      },
+      "result": {
+        "library_id": "string",
+        "name": "string",
+        "is_primary": "boolean",
+        "merge_state": "string",
+        "asset_count": "integer",
+        "root_count": "integer",
+        "created_at": "string",
+        "updated_at": "string"
       }
     },
     "library.mount_root": {
@@ -128,7 +148,17 @@
       "result": {
         "asset": "AssetSummary",
         "files": ["FileInstance"],
-        "signals": ["AssetSignal"]
+        "signals": [
+          {
+            "signal_id": "string",
+            "signal_type": "string",
+            "extractor_name": "string",
+            "extractor_version": "string",
+            "confidence": "number?",
+            "text_summary": "string?",
+            "payload_json": "object"
+          }
+        ]
       }
     },
     "assets.upsert_signal": {
@@ -147,20 +177,26 @@
       }
     },
     "search.query": {
-      "description": "统一多维搜索（文件名 / OCR 文字 / 地点 / AI 来源 / 语义关键词）",
+      "description": "统一多维搜索（文件名 / OCR 文字 / 地点 / AI 来源 / 语义关键词；支持 fast/deep/all 分阶段返回）",
       "params": {
         "library_id": "string",
         "query": "string",
+        "phase": "fast | deep | all?",
         "filters": {
           "ai_provenance_kind": "string?",
           "media_kind": "string?",
-          "has_ocr": "boolean?"
+          "has_ocr": "boolean?",
+          "date_from": "string?",
+          "date_to": "string?"
         },
         "limit": "integer"
       },
       "result": {
         "items": ["AssetSummary"],
-        "total_matched": "integer"
+        "total_matched": "integer",
+        "search_stage": "fast | deep | all",
+        "has_more_phases": "boolean",
+        "query_intent": "string?"
       }
     },
     "albums.list": {
@@ -182,6 +218,24 @@
         "global_policy": "paused | idle_only | auto | immediate",
         "overall_progress": "number",
         "active_summary": "string",
+        "capability_counts": "object",
+        "checkpoints": [
+          {
+            "job_type": "string",
+            "phase": "string",
+            "processed_items": "integer",
+            "total_items": "integer",
+            "updated_at": "string"
+          }
+        ],
+        "models_status": "object",
+        "resource_budget": {
+          "memory_footprint_mb": "integer",
+          "on_ac_power": "boolean",
+          "cpu_usage_pct": "number",
+          "available_memory_pct": "number",
+          "auto_tier_label": "string"
+        },
         "jobs": ["BackgroundJob"]
       }
     },
@@ -195,6 +249,21 @@
         "applied_policy": "string"
       }
     },
+    "jobs.prioritize": {
+      "description": "将指定相簿或资产列表中待分析的资产提权至后台队列最前（持久化至 SQLite）",
+      "params": {
+        "library_id": "string?",
+        "album_id": "string?",
+        "asset_ids": ["string"]
+      },
+      "result": {
+        "library_id": "string",
+        "prioritized_count": "integer",
+        "pending_count": "integer",
+        "queue_size": "integer",
+        "asset_ids": ["string"]
+      }
+    },
     "export.create": {
       "description": "执行 4 种导出模式之一（仅原片 / 写回元数据 / 原片+索引打包 / 云盘加密归档包）",
       "params": {
@@ -206,7 +275,9 @@
       },
       "result": {
         "job_id": "string",
-        "export_id": "string"
+        "export_id": "string",
+        "recovery_key": "string?",
+        "archive_path": "string?"
       }
     },
     "export.restore_encrypted": {
@@ -219,6 +290,69 @@
       "result": {
         "job_id": "string",
         "restored_library_id": "string"
+      }
+    },
+    "vault.status": {
+      "description": "查询私密保险箱状态（含恢复密钥配置与指纹元数据）",
+      "params": {
+        "library_id": "string"
+      },
+      "result": {
+        "library_id": "string",
+        "configured": "boolean",
+        "locked": "boolean",
+        "touch_id_supported": "boolean",
+        "biometry_type": "string",
+        "touch_id_enabled": "boolean",
+        "auto_lock_secs": "integer",
+        "vaulted_asset_count": "integer",
+        "has_recovery_key": "boolean",
+        "recovery_key_fingerprint": "string?",
+        "recovery_key_updated_at": "string?",
+        "recovery_key_version": "integer?"
+      }
+    },
+    "vault.generate_recovery_key": {
+      "description": "为已解锁的私密保险箱生成恢复密钥（明文仅本次响应返回一次，已存在时等效轮换并作废旧密钥）",
+      "params": {
+        "library_id": "string"
+      },
+      "result": {
+        "library_id": "string",
+        "recovery_key": "string",
+        "fingerprint": "string",
+        "updated_at": "string",
+        "key_version": "integer",
+        "rotated": "boolean"
+      }
+    },
+    "vault.rotate_recovery_key": {
+      "description": "轮换已解锁私密保险箱的恢复密钥（递增 key_version 并立即作废旧密钥）",
+      "params": {
+        "library_id": "string"
+      },
+      "result": {
+        "library_id": "string",
+        "recovery_key": "string",
+        "fingerprint": "string",
+        "updated_at": "string",
+        "key_version": "integer",
+        "rotated": "boolean"
+      }
+    },
+    "vault.recover_passphrase": {
+      "description": "使用恢复密钥重设保险箱主口令并自动解锁当前会话（不重加密已有媒体密文）",
+      "params": {
+        "library_id": "string",
+        "recovery_key": "string",
+        "new_passphrase": "string"
+      },
+      "result": {
+        "library_id": "string",
+        "recovered": "boolean",
+        "locked": "boolean",
+        "auto_lock_secs": "integer",
+        "key_version": "integer"
       }
     }
   }

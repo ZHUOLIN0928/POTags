@@ -185,6 +185,7 @@ fn add_visual_matches(
 
 pub(crate) struct VideoMatches {
     pub primary: Value,
+    #[allow(dead_code)]
     pub jumps: Vec<Value>,
 }
 

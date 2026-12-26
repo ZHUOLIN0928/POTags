@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Speech/Speech.h>
 #import <dispatch/dispatch.h>
+#import <os/lock.h>
 #import <math.h>
 #import <string.h>
 
@@ -44,6 +45,7 @@ int64_t potags_speech_transcribe_file_json(
             return -1;
         }
         NSString *lid = [NSString stringWithUTF8String:locale_id];
+        if (!lid) return -3;
         SFSpeechRecognizer *rec = [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:lid]];
         if (!rec || !rec.isAvailable || !rec.supportsOnDeviceRecognition) {
             return -2;
@@ -59,37 +61,54 @@ int64_t potags_speech_transcribe_file_json(
             req.addsPunctuation = YES;
         }
 
+        __block os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
         __block SFSpeechRecognitionResult *finalResult = nil;
         __block NSError *finalError = nil;
         __block BOOL finished = NO;
+        __block BOOL timedOut = NO;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
         SFSpeechRecognitionTask *task = [rec recognitionTaskWithRequest:req
                                                           resultHandler:^(SFSpeechRecognitionResult * _Nullable result, NSError * _Nullable error) {
-            if (result && result.isFinal) {
-                finalResult = result;
-                if (!finished) { finished = YES; dispatch_semaphore_signal(sem); }
-            } else if (error) {
-                finalError = error;
-                if (!finished) { finished = YES; dispatch_semaphore_signal(sem); }
+            BOOL shouldSignal = NO;
+            os_unfair_lock_lock(&lock);
+            if (!timedOut && !finished) {
+                if (result && result.isFinal) {
+                    finalResult = result;
+                    finished = YES;
+                    shouldSignal = YES;
+                } else if (error) {
+                    finalError = error;
+                    finished = YES;
+                    shouldSignal = YES;
+                }
             }
+            os_unfair_lock_unlock(&lock);
+            if (shouldSignal) dispatch_semaphore_signal(sem);
         }];
         if (!task) return -3;
 
         uint32_t wait_s = timeout_sec > 0 ? timeout_sec : 30;
         long timed_out = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_s * NSEC_PER_SEC));
         if (timed_out != 0) {
+            os_unfair_lock_lock(&lock);
+            timedOut = YES;
+            os_unfair_lock_unlock(&lock);
             [task cancel];
             return -4;
         }
-        if (finalError) {
+        os_unfair_lock_lock(&lock);
+        SFSpeechRecognitionResult *resCopy = finalResult;
+        NSError *errCopy = finalError;
+        os_unfair_lock_unlock(&lock);
+        if (errCopy) {
             return -3;
         }
-        if (!finalResult) {
+        if (!resCopy) {
             return 0;
         }
 
-        SFTranscription *trans = finalResult.bestTranscription;
+        SFTranscription *trans = resCopy.bestTranscription;
         NSString *fullText = trans.formattedString ?: @"";
         if (fullText.length == 0) return 0;
 

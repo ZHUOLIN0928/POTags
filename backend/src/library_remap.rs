@@ -216,17 +216,14 @@ impl Engine {
                     remapped += 1;
                     let (ridx, ref sf) = cands[idx];
                     local_files.push((sf.identity.clone(), str_val(&file, "file_id").to_string()));
-                    let hs = match str_val(&file, "hash_state") {
-                        "" | "missing" => "pending",
-                        s => s,
-                    }
-                    .to_string();
+                    // remap_keys 仅匹配路径/quick_hash/文件名+大小，并非完整 BLAKE3 校验；统一置 pending 等待后台核验
                     file.insert("watch_root_id".into(), json!(roots[ridx].0));
                     file.insert("rel_path".into(), json!(sf.rel_path));
                     file.insert("byte_size".into(), json!(sf.byte_size));
                     file.insert("mtime_ns".into(), json!(sf.mtime_ns));
                     file.insert("quick_hash".into(), json!(sf.quick_hash));
-                    file.insert("hash_state".into(), json!(hs));
+                    file.insert("blake3_hash".into(), Value::Null);
+                    file.insert("hash_state".into(), json!("pending"));
                 } else {
                     missing += 1;
                     file.insert("watch_root_id".into(), json!(roots[0].0));
@@ -246,6 +243,9 @@ impl Engine {
             )?.execute(params![library_id,identity,file_id])?;
         }
         insert_rows(&tx, "asset_signals", sig_rows, None)?;
+        for aid in &used_assets {
+            crate::semantic_tags::rebuild_asset_tags_fts(&tx, aid)?;
+        }
         restore_albums(
             &tx,
             &library_id,

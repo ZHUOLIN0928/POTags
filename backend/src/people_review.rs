@@ -33,6 +33,9 @@ impl Engine {
         let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(24).clamp(1, 100) as usize;
         let min_sim = p.get("min_similarity").and_then(Value::as_f64).unwrap_or(0.32) as f32;
         let max_sim = p.get("max_similarity").and_then(Value::as_f64).unwrap_or(0.88) as f32;
+        if !min_sim.is_finite() || !max_sim.is_finite() || min_sim > max_sim {
+            return Err(anyhow!("INVALID_PARAMS"));
+        }
 
         self.with_read_conn(|conn| {
             ensure_library_conn(conn, lib_id)?;
@@ -210,7 +213,7 @@ impl Engine {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("INVALID_PARAMS"))?;
 
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         ensure_library(&db, lib_id)?;
         let tx = db.tx()?;
         let asset_id = resolve_alias(&tx, raw_asset_id)?;
@@ -248,7 +251,7 @@ impl Engine {
                     )?;
                 }
                 recompute_identity_prototype(&tx, person_id, &now)?;
-                let _ = crate::semantic_tags::rebuild_asset_tags_fts(&tx, &asset_id);
+                crate::semantic_tags::rebuild_asset_tags_fts(&tx, &asset_id)?;
             }
             "reject" => {
                 if old_identity == person_id {

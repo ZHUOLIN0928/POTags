@@ -17,7 +17,7 @@ impl Engine {
         let rating = p.get("rating").and_then(Value::as_i64).map(|r| r.clamp(0, 5));
         ensure!(is_fav.is_some() || rating.is_some(), "INVALID_PARAMS");
 
-        let db = self.db.lock().unwrap();
+        let db = self.db_lock();
         let asset_id = resolve_alias(&db.conn, raw_id)?;
         let exists = db
             .conn
@@ -49,7 +49,7 @@ impl Engine {
     /// 软删除（仅从资源库移入废纸篓，绝不删除磁盘物理原图）。
     pub fn assets_trash(&self, p: Value) -> Result<Value> {
         let raw_ids = req_str_array(&p, "asset_ids")?;
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let tx = db.tx()?;
         let now = Database::now();
         let mut count = 0usize;
@@ -74,7 +74,7 @@ impl Engine {
     /// 从废纸篓恢复软删除的资产并重建 FTS5 索引。
     pub fn assets_restore(&self, p: Value) -> Result<Value> {
         let raw_ids = req_str_array(&p, "asset_ids")?;
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let tx = db.tx()?;
         let now = Database::now();
         let mut count = 0usize;
@@ -104,13 +104,16 @@ impl Engine {
             }
         }
         tx.commit()?;
+        if count > 0 {
+            crate::siglip2_vectors::clear_vector_cache();
+        }
         Ok(json!({ "restored": count }))
     }
 
     pub fn albums_create(&self, p: Value) -> Result<Value> {
         let lib_id = req_str(&p, "library_id")?;
         let title = req_str(&p, "title")?;
-        let db = self.db.lock().unwrap();
+        let db = self.db_lock();
         ensure_library(&db, lib_id)?;
         let album_id = format!("album-{}", uuid());
         let now = Database::now();
@@ -128,7 +131,7 @@ impl Engine {
     pub fn albums_rename(&self, p: Value) -> Result<Value> {
         let album_id = req_str(&p, "album_id")?;
         let title = req_str(&p, "title")?;
-        let db = self.db.lock().unwrap();
+        let db = self.db_lock();
         let changed = db.conn.execute(
             "UPDATE albums SET title = ?1, updated_at = ?2 WHERE album_id = ?3",
             params![title, Database::now(), album_id],
@@ -139,7 +142,7 @@ impl Engine {
 
     pub fn albums_delete(&self, p: Value) -> Result<Value> {
         let album_id = req_str(&p, "album_id")?;
-        let db = self.db.lock().unwrap();
+        let db = self.db_lock();
         let changed = db.conn.execute("DELETE FROM albums WHERE album_id = ?1", [album_id])?;
         ensure!(changed > 0, "ASSET_NOT_FOUND");
         Ok(json!({ "deleted": true, "album_id": album_id }))
@@ -148,7 +151,7 @@ impl Engine {
     pub fn albums_add_assets(&self, p: Value) -> Result<Value> {
         let album_id = req_str(&p, "album_id")?;
         let raw_ids = req_str_array(&p, "asset_ids")?;
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let tx = db.tx()?;
         let exists = tx
             .query_row("SELECT 1 FROM albums WHERE album_id = ?1", [album_id], |_| Ok(()))
@@ -179,7 +182,7 @@ impl Engine {
     pub fn albums_remove_assets(&self, p: Value) -> Result<Value> {
         let album_id = req_str(&p, "album_id")?;
         let raw_ids = req_str_array(&p, "asset_ids")?;
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let tx = db.tx()?;
         let mut removed = 0usize;
         for raw in raw_ids {
@@ -197,8 +200,12 @@ impl Engine {
     /// 单任务级别暂停/恢复（匹配前端左下角任务卡片单条控制按钮）。
     pub fn jobs_toggle_pause(&self, p: Value) -> Result<Value> {
         let job_id = req_str(&p, "job_id")?;
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let tx = db.tx()?;
+        if let Some(next) = crate::video_pending::toggle_video_timeline_pause(&tx, job_id)? {
+            tx.commit()?;
+            return Ok(json!({ "job_id": job_id, "status": next }));
+        }
         let (status, library_id, job_type): (String, String, String) = tx
             .query_row(
                 "SELECT status, library_id, job_type FROM background_jobs WHERE job_id = ?1",
@@ -235,8 +242,15 @@ impl Engine {
     pub fn jobs_retry(&self, p: Value) -> Result<Value> {
         let job_id = req_str(&p, "job_id")?;
         let force_all = p.get("force_all").and_then(Value::as_bool).unwrap_or(false);
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let tx = db.tx()?;
+        if let Some(lib_id) = job_id.strip_prefix(crate::video_pending::VIDEO_TIMELINE_JOB_PREFIX) {
+            let exists = tx.query_row("SELECT 1 FROM libraries WHERE library_id = ?1", [lib_id], |_| Ok(())).optional()?.is_some();
+            ensure!(exists, "ASSET_NOT_FOUND");
+            let result = Self::requeue_library_job(&tx, lib_id, "video_timeline", Some(job_id), force_all)?;
+            tx.commit()?;
+            return Ok(result);
+        }
         let (library_id, job_type): (String, String) = tx
             .query_row(
                 "SELECT library_id, job_type FROM background_jobs WHERE job_id = ?1",
@@ -260,9 +274,17 @@ impl Engine {
             .filter(|s| !s.is_empty())
             .unwrap_or("semantic_embed");
         let force_all = p.get("force_all").and_then(Value::as_bool).unwrap_or(true);
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let tx = db.tx()?;
         let result = Self::requeue_library_job(&tx, library_id, job_type, None, force_all)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn jobs_prioritize(&self, p: Value) -> Result<Value> {
+        let mut db = self.db_lock();
+        let tx = db.tx()?;
+        let result = crate::video_pending::jobs_prioritize_in_tx(&tx, &p)?;
         tx.commit()?;
         Ok(result)
     }
@@ -328,6 +350,9 @@ impl Engine {
             [library_id],
             |r| r.get(0),
         )?;
+        if job_type == "video_timeline" {
+            return crate::video_pending::requeue_video_timeline_in_tx(tx, library_id, target_job_id, force_all, status, &now);
+        }
         if job_type == "quick_scan" {
             let job_id = target_job_id.ok_or_else(|| anyhow!("INVALID_PARAMS"))?;
             ensure!(!force_all, "INVALID_PARAMS");

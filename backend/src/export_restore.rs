@@ -48,7 +48,7 @@ impl Engine {
             .map(|n| format!("{n} (Restored)"))
             .unwrap_or_else(|| "Restored Archive".to_string());
 
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         db.insert_library(&lib_id, &lib_name)?;
         db.conn.execute(
             "UPDATE libraries SET source_manifest_blake3 = ?1 WHERE library_id = ?2",
@@ -245,7 +245,7 @@ fn restore_from_manifest(
             .optional()?
             .is_some();
         let asset_id = if exists {
-            format!("{}#{}", asset.asset_id, &uuid()[..8])
+            format!("remap-{}", uuid())
         } else {
             asset.asset_id.clone()
         };
@@ -362,7 +362,7 @@ fn restore_from_manifest(
             ],
         )?;
         crate::db::fts_upsert_rowid(tx, &asset_id, tx.last_insert_rowid())?;
-        let _ = crate::semantic_tags::rebuild_asset_tags_fts(tx, &asset_id);
+        crate::semantic_tags::rebuild_asset_tags_fts(tx, &asset_id)?;
     }
     Ok(manifest.assets.len())
 }

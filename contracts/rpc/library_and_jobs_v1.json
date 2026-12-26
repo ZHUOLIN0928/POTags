@@ -1,0 +1,163 @@
+{
+  "extends": "protocol_v1.json",
+  "description": "多资源库枚举与监听根目录管理、索引清理、后台任务单条控制/重算/性能配置及事件订阅 RPC 契约（library.rename 与 jobs.prioritize 定义于 protocol_v1.json）。",
+  "methods": {
+    "library.list": {
+      "description": "列出当前数据库包含的全部资源库及其资产/目录统计与默认主库 ID",
+      "params": {},
+      "result": {
+        "db_path": "string",
+        "default_library_id": "string?",
+        "libraries": [
+          {
+            "library_id": "string",
+            "name": "string",
+            "is_primary": "boolean",
+            "merge_state": "string",
+            "created_at": "string",
+            "updated_at": "string",
+            "asset_count": "integer",
+            "root_count": "integer"
+          }
+        ]
+      }
+    },
+    "library.list_roots": {
+      "description": "列出指定资源库挂载的全部监听目录及其磁盘在线状态与资产计数",
+      "params": {
+        "library_id": "string"
+      },
+      "result": {
+        "roots": [
+          {
+            "root_id": "string",
+            "origin_library_id": "string",
+            "display_name": "string",
+            "abs_path": "string",
+            "is_online": "boolean",
+            "auto_ingest_new": "boolean",
+            "last_seen_at": "string?",
+            "asset_count": "integer"
+          }
+        ]
+      }
+    },
+    "library.remove_root": {
+      "description": "解绑并移除指定监听目录的索引记录（绝不删除磁盘物理原图）",
+      "params": {
+        "library_id": "string",
+        "root_id": "string"
+      },
+      "result": {
+        "removed_root_id": "string",
+        "removed_assets": "integer"
+      }
+    },
+    "library.clear_index": {
+      "description": "清空指定资源库的全部非加密索引、扫描缓存与后台任务状态（保留保险箱加密条目与物理原图）",
+      "params": {
+        "library_id": "string"
+      },
+      "result": {
+        "library_id": "string",
+        "removed_roots": "integer",
+        "removed_assets": "integer",
+        "cleared_jobs": "integer"
+      }
+    },
+    "library.rescan_root": {
+      "description": "对指定或全部在线监听目录执行增量扫盘（新增入库 / 缺失标 missing / 重现恢复）",
+      "params": {
+        "library_id": "string",
+        "root_id": "string?"
+      },
+      "result": {
+        "library_id": "string",
+        "added_assets": "integer",
+        "marked_missing": "integer",
+        "recovered_files": "integer"
+      }
+    },
+    "jobs.toggle_pause": {
+      "description": "切换单个后台任务的暂停/入队恢复状态",
+      "params": {
+        "job_id": "string"
+      },
+      "result": {
+        "job_id": "string",
+        "status": "string"
+      }
+    },
+    "jobs.retry": {
+      "description": "清零单个任务的失败计数并按断点或全量重新入队",
+      "params": {
+        "job_id": "string",
+        "force_all": "boolean?"
+      },
+      "result": {
+        "job_id": "string",
+        "job_type": "string",
+        "force_all": "boolean",
+        "online_total": "integer",
+        "cleared_capabilities": "integer",
+        "status": "string"
+      }
+    },
+    "jobs.reanalyze": {
+      "description": "按能力类型手动触发全库或待补齐资产重新分析（默认 semantic_embed 且 force_all=true）",
+      "params": {
+        "library_id": "string",
+        "job_type": "string?",
+        "force_all": "boolean?"
+      },
+      "result": {
+        "job_id": "string",
+        "job_type": "string",
+        "force_all": "boolean",
+        "online_total": "integer",
+        "cleared_capabilities": "integer",
+        "status": "string"
+      }
+    },
+    "jobs.set_performance": {
+      "description": "动态更新后台推理内存上限、并发数、闲时阈值、模型 TTL 与各模型开关/路径配置",
+      "params": {
+        "max_memory_mb": "integer?",
+        "worker_concurrency": "integer?",
+        "idle_threshold_secs": "number?",
+        "idle_require_ac_power": "boolean?",
+        "idle_max_cpu_pct": "number?",
+        "model_ttl_secs": "integer?",
+        "enable_yolox": "boolean?",
+        "enable_faces": "boolean?",
+        "enable_siglip2": "boolean?",
+        "enable_nsfw": "boolean?",
+        "model_dir": "string?"
+      },
+      "result": {
+        "max_memory_mb": "integer",
+        "worker_concurrency": "integer",
+        "idle_threshold_secs": "number",
+        "idle_require_ac_power": "boolean",
+        "idle_max_cpu_pct": "number",
+        "model_ttl_secs": "integer",
+        "enable_yolox": "boolean",
+        "enable_faces": "boolean",
+        "enable_siglip2": "boolean",
+        "enable_nsfw": "boolean",
+        "models_status": "object"
+      }
+    },
+    "events.subscribe": {
+      "description": "订阅当前 RPC 连接上的后端事件通知流（任务状态变更、根目录上下线、索引更新等）",
+      "params": {
+        "library_id": "string?",
+        "topics": ["string"]
+      },
+      "result": {
+        "subscribed": "boolean",
+        "topics": ["string"]
+      }
+    }
+  }
+}

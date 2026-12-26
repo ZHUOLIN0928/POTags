@@ -294,7 +294,14 @@ fn export_encrypted_archive_and_restore_roundtrip() {
     let export_id = exported["export_id"].as_str().unwrap();
     let archive_path = out_dir.path().join("archive.potagsenc");
     assert!(archive_path.is_file());
-    assert!(fs::read(&archive_path).unwrap().starts_with(b"POTAGSENC2"));
+    assert!(fs::read(&archive_path).unwrap().starts_with(b"POTAGSENC4\n"));
+    assert!(exported["recovery_key"]
+        .as_str()
+        .is_some_and(|k| k.starts_with("POTAGS-REC-")));
+    assert_eq!(
+        exported["archive_path"].as_str(),
+        Some(archive_path.to_string_lossy().as_ref())
+    );
 
     // Verify export_manifests stores cipher + salt metadata and NEVER the plaintext passphrase.
     let src_conn = Connection::open(&fx.db_path).unwrap();
@@ -305,7 +312,7 @@ fn export_encrypted_archive_and_restore_roundtrip() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(cipher.as_deref(), Some("xchacha20-poly1305"));
+    assert_eq!(cipher.as_deref(), Some("xchacha20-poly1305-pq4"));
     let kdf_text = kdf_json.unwrap();
     assert!(kdf_text.contains("argon2id"));
     assert!(kdf_text.contains("salt"));
@@ -412,4 +419,95 @@ fn generate_offline_thumbnail_creates_resized_jpeg_and_handles_edge_cases() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn export_rejects_short_passphrase_non_archive_and_oversized_legacy_without_oom() {
+    let fx = setup_fixture();
+    let out_dir = tempdir().unwrap();
+
+    for bad_pass in ["   ", "ab", "123"] {
+        let err = fx
+            .engine
+            .export_create(ExportCreateParams {
+                library_id: fx.library_id.clone(),
+                asset_ids: vec![fx.asset_id.clone()],
+                mode: "encrypted_archive".into(),
+                target_path: out_dir.path().to_string_lossy().into(),
+                passphrase_ref: Some(bad_pass.into()),
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "CRYPTO_AUTH_FAILED");
+    }
+
+    // 非法魔数文件直接拒绝
+    let garbage = out_dir.path().join("garbage.bin");
+    fs::write(&garbage, b"NOT_AN_ARCHIVE_AT_ALL").unwrap();
+    let err = fx
+        .engine
+        .restore(RestoreParams {
+            archive_path: garbage.to_string_lossy().into(),
+            restore_dir: out_dir.path().join("out_g").to_string_lossy().into(),
+            passphrase_ref: "valid-pass".into(),
+        })
+        .unwrap_err();
+    assert_eq!(err.to_string(), "CRYPTO_AUTH_FAILED");
+
+    // 稀疏 > 512 MiB 的旧格式文件必须在整文件读入前被拒绝（避免 OOM）
+    let huge = out_dir.path().join("huge_v1.potagsenc");
+    {
+        use std::io::Write;
+        let mut f = File::create(&huge).unwrap();
+        f.write_all(b"POTAGSENC1salt\0").unwrap();
+        f.set_len(513 * 1024 * 1024).unwrap();
+    }
+    let err = fx
+        .engine
+        .restore(RestoreParams {
+            archive_path: huge.to_string_lossy().into(),
+            restore_dir: out_dir.path().join("out_h").to_string_lossy().into(),
+            passphrase_ref: "valid-pass".into(),
+        })
+        .unwrap_err();
+    assert_eq!(err.to_string(), "CRYPTO_AUTH_FAILED");
+}
+
+#[test]
+fn restore_collision_mints_remap_id_instead_of_mutating_b3_prefix() {
+    let fx = setup_fixture();
+    let out_dir = tempdir().unwrap();
+    let secret = "collision-pass-2026";
+    let exported = fx
+        .engine
+        .export_create(ExportCreateParams {
+            library_id: fx.library_id.clone(),
+            asset_ids: vec![fx.asset_id.clone()],
+            mode: "encrypted_archive".into(),
+            target_path: out_dir.path().to_string_lossy().into(),
+            passphrase_ref: Some(secret.into()),
+        })
+        .unwrap();
+    let archive_path = exported["archive_path"].as_str().unwrap().to_string();
+
+    // 恢复到同一个数据库以触发 asset_id 冲突
+    let restored = fx
+        .engine
+        .restore(RestoreParams {
+            archive_path,
+            restore_dir: out_dir.path().join("collided").to_string_lossy().into(),
+            passphrase_ref: secret.into(),
+        })
+        .unwrap();
+    let restored_lib_id = restored["restored_library_id"].as_str().unwrap();
+
+    let conn = Connection::open(&fx.db_path).unwrap();
+    let new_id: String = conn
+        .query_row(
+            "SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1",
+            [restored_lib_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(new_id.starts_with("remap-"), "expected remap- prefix, got {new_id}");
+    assert!(!new_id.contains('#'));
 }

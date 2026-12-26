@@ -38,7 +38,7 @@ pub fn apply_user_tag_action(
         })
         .unwrap_or_default();
     let note = payload.get("note").and_then(Value::as_str).map(str::trim);
-    let embed_exif = payload.get("embed_exif").and_then(Value::as_bool).unwrap_or(true);
+    let embed_exif = payload.get("embed_exif").and_then(Value::as_bool).unwrap_or(false);
     let mut note_to_embed: Option<&str> = None;
     let library_id: String = tx.query_row(
         "SELECT origin_library_id FROM logical_assets WHERE asset_id = ?1",

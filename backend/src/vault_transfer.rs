@@ -3,7 +3,7 @@ use crate::{
     engine::{uuid, Engine},
     query_ops::{ensure_library, resolve_alias, LIBRARY_SCOPE},
     semantic_tags::rebuild_asset_tags_fts,
-    vault_crypto::{active_master_key, decrypt_file_atomic, encrypt_file_atomic, set_private_dir_mode},
+    vault_crypto::{active_master_key, decrypt_file_atomic_mode, encrypt_file_atomic, set_private_dir_mode},
     vault_ops::{ensure_vault_entry_columns, is_safe_rel_path, req_str, req_str_array},
 };
 use anyhow::{anyhow, ensure, Result};
@@ -21,7 +21,7 @@ impl Engine {
         let raw_ids = req_str_array(&p, "asset_ids")?;
         let master = active_master_key(&self.vault_sess_key(lib_id))?;
         let vault_dir = self.vault_root_dir();
-        let db_base = { self.db_lock().path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf() };
+        let db_base = self.db_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         fs::create_dir_all(&vault_dir)?;
         set_private_dir_mode(&vault_dir);
         let mut moved = 0usize;
@@ -62,7 +62,7 @@ impl Engine {
             if let Some(ref tr) = thumb_rel {
                 ensure!(is_safe_rel_path(tr), "INVALID_PARAMS");
                 let src_thumb = db_base.join(tr);
-                if src_thumb.is_file() {
+                if ensure_regular_non_symlink(&src_thumb)? {
                     let rel = format!("thumbs/{asset_id}.pthumb");
                     let aad = format!("thumb|{asset_id}|{tr}");
                     encrypt_file_atomic(&master, &src_thumb, &vault_dir.join(&rel), &aad)?;
@@ -76,7 +76,7 @@ impl Engine {
                 ensure!(is_online != 0, "ROOT_OFFLINE");
                 ensure!(is_safe_rel_path(&rel_path), "INVALID_PARAMS");
                 let src = Path::new(&root_abs).join(&rel_path);
-                ensure!(src.is_file(), "ROOT_OFFLINE");
+                ensure!(ensure_regular_non_symlink(&src)?, "ROOT_OFFLINE");
                 let vault_rel = format!("files/{file_id}.pvault");
                 let aad = format!("file|{asset_id}|{file_id}|{rel_path}");
                 let bytes = encrypt_file_atomic(&master, &src, &vault_dir.join(&vault_rel), &aad)?;
@@ -137,7 +137,7 @@ impl Engine {
         let raw_ids = req_str_array(&p, "asset_ids")?;
         let master = active_master_key(&self.vault_sess_key(lib_id))?;
         let vault_dir = self.vault_root_dir();
-        let db_base = { self.db_lock().path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf() };
+        let db_base = self.db_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         let mut restored = 0usize;
 
         for raw_id in raw_ids {
@@ -165,56 +165,59 @@ impl Engine {
                 continue;
             }
             let mut cleanup_paths = Vec::new();
+            let mut written_paths: Vec<PathBuf> = Vec::new();
             let mut rel_updates: Vec<(String, String)> = Vec::new();
             let mut restored_thumb_rel: Option<String> = None;
             let mut thumb_attempted = false;
-            for (file_id, root_abs, orig_rel, vault_rel, _, thumb_vrel, is_online, aad_id, orig_thumb_rel) in &entries {
-                ensure!(*is_online != 0 && Path::new(root_abs).is_dir(), "ROOT_OFFLINE");
-                ensure!(is_safe_rel_path(orig_rel) && is_safe_rel_path(vault_rel), "INVALID_PARAMS");
-                let dst = unique_restore_path(Path::new(root_abs), orig_rel)?;
-                let aad = format!("file|{aad_id}|{file_id}|{orig_rel}");
-                let src_vault = vault_dir.join(vault_rel);
-                if let Err(err) = decrypt_file_atomic(&master, &src_vault, &dst, &aad) {
-                    if *aad_id != asset_id {
-                        let fallback_aad = format!("file|{asset_id}|{file_id}|{orig_rel}");
-                        decrypt_file_atomic(&master, &src_vault, &dst, &fallback_aad)?;
-                    } else {
-                        return Err(err);
+            let restore_res: Result<()> = (|| {
+                for (file_id, root_abs, orig_rel, vault_rel, _, thumb_vrel, is_online, aad_id, orig_thumb_rel) in &entries {
+                    ensure!(*is_online != 0 && Path::new(root_abs).is_dir(), "ROOT_OFFLINE");
+                    ensure!(is_safe_rel_path(orig_rel) && is_safe_rel_path(vault_rel), "INVALID_PARAMS");
+                    let dst = unique_restore_path(Path::new(root_abs), orig_rel)?;
+                    let aad = format!("file|{aad_id}|{file_id}|{orig_rel}");
+                    let src_vault = vault_dir.join(vault_rel);
+                    if let Err(err) = decrypt_file_atomic_mode(&master, &src_vault, &dst, &aad, false) {
+                        if *aad_id != asset_id {
+                            let fallback_aad = format!("file|{asset_id}|{file_id}|{orig_rel}");
+                            decrypt_file_atomic_mode(&master, &src_vault, &dst, &fallback_aad, false)?;
+                        } else {
+                            return Err(err);
+                        }
                     }
-                }
-                let final_rel = dst.strip_prefix(root_abs).unwrap_or(&dst).to_string_lossy().to_string();
-                if final_rel != *orig_rel {
-                    rel_updates.push((file_id.clone(), final_rel));
-                }
-                cleanup_paths.push(src_vault);
-                if !thumb_attempted {
-                    if let (Some(tv), Some(tr)) = (thumb_vrel, orig_thumb_rel) {
-                        thumb_attempted = true;
-                        let thumb_src = vault_dir.join(tv);
-                        if is_safe_rel_path(tv) && is_safe_rel_path(tr) && thumb_src.is_file() {
-                            let thumb_dst = db_base.join(tr);
-                            let t_aad = format!("thumb|{aad_id}|{tr}");
-                            let t_res = decrypt_file_atomic(&master, &thumb_src, &thumb_dst, &t_aad).or_else(|e| {
-                                if *aad_id != asset_id {
-                                    decrypt_file_atomic(&master, &thumb_src, &thumb_dst, &format!("thumb|{asset_id}|{tr}"))
-                                } else {
-                                    Err(e)
-                                }
-                            });
-                            match t_res {
-                                Ok(_) => {
-                                    restored_thumb_rel = Some(tr.clone());
-                                    cleanup_paths.push(thumb_src);
-                                }
-                                Err(err) => {
-                                    eprintln!("[vault] warning: failed to restore thumb {tr} for {asset_id}: {err}");
+                    written_paths.push(dst.clone());
+                    let final_rel = dst.strip_prefix(root_abs).unwrap_or(&dst).to_string_lossy().to_string();
+                    if final_rel != *orig_rel {
+                        rel_updates.push((file_id.clone(), final_rel));
+                    }
+                    cleanup_paths.push(src_vault);
+                    if !thumb_attempted {
+                        if let (Some(tv), Some(tr)) = (thumb_vrel, orig_thumb_rel) {
+                            thumb_attempted = true;
+                            let thumb_src = vault_dir.join(tv);
+                            if is_safe_rel_path(tv) && is_safe_rel_path(tr) && thumb_src.is_file() {
+                                let thumb_dst = db_base.join(tr);
+                                let t_aad = format!("thumb|{aad_id}|{tr}");
+                                let t_res = decrypt_file_atomic_mode(&master, &thumb_src, &thumb_dst, &t_aad, false).or_else(|e| {
+                                    if *aad_id != asset_id {
+                                        decrypt_file_atomic_mode(&master, &thumb_src, &thumb_dst, &format!("thumb|{asset_id}|{tr}"), false)
+                                    } else {
+                                        Err(e)
+                                    }
+                                });
+                                match t_res {
+                                    Ok(_) => {
+                                        written_paths.push(thumb_dst);
+                                        restored_thumb_rel = Some(tr.clone());
+                                        cleanup_paths.push(thumb_src);
+                                    }
+                                    Err(err) => {
+                                        eprintln!("[vault] warning: failed to restore thumb {tr} for {asset_id}: {err}");
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            {
                 let mut db = self.db_lock();
                 let tx = db.tx()?;
                 let now = Database::now();
@@ -237,6 +240,13 @@ impl Engine {
                     crate::db::fts_update_column(&tx, &asset_id, "ocr_text", &crate::text_index::tokenize(&ocr))?;
                 }
                 tx.commit()?;
+                Ok(())
+            })();
+            if let Err(err) = restore_res {
+                for wp in written_paths {
+                    let _ = fs::remove_file(&wp);
+                }
+                return Err(err);
             }
             for p in cleanup_paths {
                 if let Err(err) = fs::remove_file(&p) {
@@ -249,6 +259,17 @@ impl Engine {
             crate::siglip2_vectors::clear_vector_cache();
         }
         Ok(json!({ "moved_out": restored }))
+    }
+}
+
+fn ensure_regular_non_symlink(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(!meta.file_type().is_symlink(), "INVALID_PARAMS");
+            Ok(meta.file_type().is_file())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 

@@ -105,7 +105,7 @@ impl Engine {
         {
             return Err(anyhow!("INVALID_PARAMS"));
         }
-        let secret = p.passphrase_ref.as_deref().filter(|s| !s.is_empty());
+        let secret = p.passphrase_ref.as_deref().filter(|s| s.trim().len() >= 4);
         if mode == "encrypted_archive" && secret.is_none() {
             return Err(anyhow!("CRYPTO_AUTH_FAILED"));
         }
@@ -162,7 +162,7 @@ impl Engine {
             }
         };
 
-        let db = self.db.lock().unwrap();
+        let db = self.db_lock();
         db.conn.execute(
             "INSERT INTO export_manifests(
                 export_id, library_id, mode, target_path, cipher_suite,
@@ -248,6 +248,25 @@ pub(crate) fn assign_unique_export_paths(assets: &mut [ExportAsset]) {
     }
 }
 
+fn ensure_no_symlink_under(root: &Path, dest: &Path) -> Result<()> {
+    let rel = dest.strip_prefix(root).map_err(|_| anyhow!("INVALID_PARAMS"))?;
+    let mut cur = root.to_path_buf();
+    if let Ok(meta) = fs::symlink_metadata(&cur) {
+        if meta.file_type().is_symlink() {
+            return Err(anyhow!("INVALID_PARAMS"));
+        }
+    }
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(anyhow!("INVALID_PARAMS"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn export_to_dir(assets: &[ExportAsset], target_dir: &Path, write_xmp: bool) -> Result<()> {
     let mut occupied: HashSet<String> = assets
         .iter()
@@ -259,6 +278,7 @@ fn export_to_dir(assets: &[ExportAsset], target_dir: &Path, write_xmp: bool) -> 
     for asset in assets {
         for file in asset.files.iter().filter(|f| f.abs_path.is_file()) {
             let dest = target_dir.join(safe_rel_path(&file.rel_path));
+            ensure_no_symlink_under(target_dir, &dest)?;
             fs::create_dir_all(dest.parent().unwrap_or(target_dir))?;
             fs::copy(&file.abs_path, &dest)?;
         }
@@ -273,11 +293,15 @@ fn export_to_dir(assets: &[ExportAsset], target_dir: &Path, write_xmp: bool) -> 
                 let primary_dest = target_dir.join(&primary_rel);
                 if let Some(note) = extract_asset_user_note(asset) {
                     if primary_dest.is_file() {
-                        let _ = crate::payload_hash::embed_note_into_image(&primary_dest, &note);
+                        ensure_no_symlink_under(target_dir, &primary_dest)?;
+                        if let Err(err) = crate::payload_hash::embed_note_into_image(&primary_dest, &note) {
+                            eprintln!("[export] warning: failed to embed note into {}: {err}", primary_dest.display());
+                        }
                     }
                 }
                 let xmp_rel = choose_xmp_path(&primary_rel, &asset.asset_id, &mut occupied);
                 let xmp_dest = target_dir.join(xmp_rel);
+                ensure_no_symlink_under(target_dir, &xmp_dest)?;
                 fs::create_dir_all(xmp_dest.parent().unwrap_or(target_dir))?;
                 fs::write(xmp_dest, build_xmp(asset))?;
             }

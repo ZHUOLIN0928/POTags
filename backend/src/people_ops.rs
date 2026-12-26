@@ -272,7 +272,7 @@ impl Engine {
                         db.conn
                             .query_row(
                                 "SELECT face_ordinal FROM analysis_face_observations
-                                 WHERE asset_id = ?1 AND identity_id = ?2 LIMIT 1",
+                                 WHERE asset_id = ?1 AND identity_id = ?2 ORDER BY face_ordinal ASC LIMIT 1",
                                 params![aid, person_id],
                                 |r| r.get::<_, i64>(0),
                             )

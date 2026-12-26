@@ -16,8 +16,6 @@ CREATE TABLE IF NOT EXISTS analysis_face_identities (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_analysis_face_identities_library
-    ON analysis_face_identities(library_id);
 
 CREATE TABLE IF NOT EXISTS analysis_face_observations (
     asset_id TEXT NOT NULL,
@@ -30,8 +28,6 @@ CREATE TABLE IF NOT EXISTS analysis_face_observations (
     created_at TEXT NOT NULL,
     PRIMARY KEY(asset_id, face_ordinal)
 );
-CREATE INDEX IF NOT EXISTS idx_analysis_face_observations_identity
-    ON analysis_face_observations(identity_id);
 
 -- 紧致二进制语义向量索引（小端 f32 BLOB，比 JSON 体积小 5x、检索快 20x）
 CREATE TABLE IF NOT EXISTS analysis_semantic_vectors (
@@ -43,8 +39,6 @@ CREATE TABLE IF NOT EXISTS analysis_semantic_vectors (
     updated_at TEXT NOT NULL,
     PRIMARY KEY(asset_id, model_name)
 );
-CREATE INDEX IF NOT EXISTS idx_semantic_vectors_lib_model
-    ON analysis_semantic_vectors(library_id, model_name);
 
 -- 感知哈希与清晰度快速索引表（支持近似重复聚类与快速模糊筛选）
 CREATE TABLE IF NOT EXISTS analysis_media_fingerprints (
@@ -194,8 +188,6 @@ CREATE INDEX IF NOT EXISTS idx_personal_concepts_lib
     ON analysis_personal_concepts(library_id, model_name);
 
 -- 查询热点复合覆盖索引（加速照片墙分页、相簿计数、离线筛选与调度队列扫描）
-CREATE INDEX IF NOT EXISTS idx_assets_lib_del_cap
-    ON logical_assets(origin_library_id, is_deleted, captured_at DESC, imported_at DESC);
 CREATE INDEX IF NOT EXISTS idx_assets_lib_del_fav
     ON logical_assets(origin_library_id, is_deleted, is_favorite);
 CREATE INDEX IF NOT EXISTS idx_assets_lib_del_kind
@@ -208,8 +200,6 @@ CREATE INDEX IF NOT EXISTS idx_files_asset_state_root
     ON file_instances(asset_id, hash_state, watch_root_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_lib_type_status
     ON background_jobs(library_id, job_type, status);
-CREATE INDEX IF NOT EXISTS idx_assets_lib_vault_ts
-    ON logical_assets(origin_library_id, is_deleted, vault_state, COALESCE(captured_at, imported_at) DESC, asset_id DESC);
 CREATE INDEX IF NOT EXISTS idx_assets_lib_vault_imp
     ON logical_assets(origin_library_id, is_deleted, vault_state, imported_at DESC, asset_id DESC);
 CREATE INDEX IF NOT EXISTS idx_signals_ocr_nonempty
@@ -374,9 +364,19 @@ pub fn init_connection(conn: &Connection, on_disk: bool) -> Result<()> {
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "cache_size", -32000)?;
     if on_disk {
+        let page_count: i64 = conn
+            .query_row("SELECT page_count FROM pragma_page_count()", [], |r| r.get(0))
+            .unwrap_or(1);
+        if page_count == 0 {
+            conn.pragma_update(None, "page_size", 8192)?;
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "journal_size_limit", 67_108_864i64)?;
         conn.pragma_update(None, "mmap_size", 268_435_456i64)?;
+    }
+    if is_internal_schema_current(conn) {
+        return Ok(());
     }
     conn.execute_batch(SCHEMA_V1)
         .context("执行 schema_v1.sql 失败")?;
@@ -389,6 +389,24 @@ pub fn init_connection(conn: &Connection, on_disk: bool) -> Result<()> {
     crate::db_migrations::apply_migrations(conn)?;
     backfill_fts_rowid(conn)?;
     Ok(())
+}
+
+fn is_internal_schema_current(conn: &Connection) -> bool {
+    let rev_ok = conn
+        .query_row(
+            "SELECT value = '3' FROM schema_meta WHERE key = 'backend_internal_schema_rev'",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    rev_ok
+        && conn
+            .query_row(
+                "SELECT COUNT(*) = 4 FROM sqlite_master WHERE type='table' AND name IN ('job_checkpoints', 'scan_roots', 'scan_files', 'manual_batches')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
 }
 
 fn backfill_fts_rowid(conn: &Connection) -> Result<()> {

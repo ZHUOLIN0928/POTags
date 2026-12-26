@@ -29,6 +29,7 @@ fn main() {
             "Speech",
             "LocalAuthentication",
             "IOKit",
+            "Accelerate",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

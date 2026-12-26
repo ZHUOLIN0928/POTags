@@ -5,6 +5,7 @@ use crate::{
     export_crypto::{safe_unpack_tar_reader, write_tar},
     export_ops::ExportManifest,
     export_stream_crypto::{unique_archive_tmp, ChunkedDecryptReader, ChunkedEncryptWriter},
+    vault_crypto::{zeroize_bytes, ZeroizingKey, ZeroizingVec},
 };
 use anyhow::{anyhow, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -52,15 +53,10 @@ struct PqSlot {
     wrapped_key_hex: String,
 }
 
-fn zeroize(buf: &mut [u8]) {
-    buf.fill(0);
-    std::hint::black_box(buf);
-}
-
 fn recovery_checksum(raw: &[u8; 32]) -> [u8; 2] {
-    let mut input = Vec::with_capacity(REC_CHK_DOMAIN.len() + 32);
-    input.extend_from_slice(REC_CHK_DOMAIN);
-    input.extend_from_slice(raw);
+    let mut input = ZeroizingVec(Vec::with_capacity(REC_CHK_DOMAIN.len() + 32));
+    input.0.extend_from_slice(REC_CHK_DOMAIN);
+    input.0.extend_from_slice(raw);
     let b = *blake3::hash(&input).as_bytes();
     [b[0], b[1]]
 }
@@ -72,17 +68,23 @@ pub(crate) fn format_recovery_key(raw: &[u8; 32]) -> String {
     format!("POTAGS-REC-{}-{chk}", groups.join("-"))
 }
 
-pub(crate) fn parse_recovery_key(input: &str) -> Option<[u8; 32]> {
-    let cleaned: String = input.chars()
-        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
-        .map(|c| c.to_ascii_uppercase()).collect();
-    let hex_part = cleaned.strip_prefix("POTAGSREC")?;
-    if hex_part.len() != 68 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-    let decoded = hex::decode(hex_part).ok()?;
-    let mut raw = [0u8; 32];
-    raw.copy_from_slice(&decoded[..32]);
+fn normalize_secret_compact(input: &str) -> ZeroizingVec {
+    let mut out = ZeroizingVec(Vec::with_capacity(input.len()));
+    for c in input.chars().filter(|c| !c.is_ascii_whitespace() && *c != '-') {
+        let mut buf = [0u8; 4];
+        out.0.extend_from_slice(c.to_ascii_uppercase().encode_utf8(&mut buf).as_bytes());
+    }
+    out
+}
+
+fn parse_recovery_key_from_compact(cleaned: &[u8]) -> Option<ZeroizingKey> {
+    let hex_part = cleaned.strip_prefix(b"POTAGSREC")?;
+    if hex_part.len() != 68 || !hex_part.iter().all(|b| b.is_ascii_hexdigit()) { return None; }
+    let decoded = ZeroizingVec(hex::decode(hex_part).ok()?);
+    let mut raw = ZeroizingKey([0u8; 32]);
+    raw.0.copy_from_slice(&decoded[..32]);
     let expected = recovery_checksum(&raw);
-    if decoded[32] != expected[0] || decoded[33] != expected[1] { zeroize(&mut raw); return None; }
+    if ((decoded[32] ^ expected[0]) | (decoded[33] ^ expected[1])) != 0 { return None; }
     Some(raw)
 }
 
@@ -90,26 +92,24 @@ fn wrap_aad(slot_type: &str, salt_hex: &str, base_nonce_hex: &str) -> Vec<u8> {
     format!("potags-enc4-wrap:{slot_type}:{salt_hex}:{base_nonce_hex}").into_bytes()
 }
 
-fn derive_argon2_key(pass: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<[u8; 32]> {
+fn derive_argon2_key(pass: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<ZeroizingKey> {
     if !(8..=262_144).contains(&m) || !(1..=16).contains(&t) || !(1..=8).contains(&p) {
         return Err(anyhow!("CRYPTO_AUTH_FAILED"));
     }
     let params = Params::new(m, t, p, Some(32)).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
-    let mut key = [0u8; 32];
+    let mut key = ZeroizingKey([0u8; 32]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(pass.as_bytes(), salt, &mut key)
+        .hash_password_into(pass.as_bytes(), salt, &mut key.0)
         .map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
     Ok(key)
 }
 
-fn derive_recovery_kek(raw_key: &[u8; 32], salt: &[u8]) -> [u8; 32] {
-    let mut input = Vec::with_capacity(REC_KDF_DOMAIN.len() + 32 + salt.len());
-    input.extend_from_slice(REC_KDF_DOMAIN);
-    input.extend_from_slice(raw_key);
-    input.extend_from_slice(salt);
-    let res = *blake3::hash(&input).as_bytes();
-    zeroize(&mut input);
-    res
+fn derive_recovery_kek(raw_key: &[u8; 32], salt: &[u8]) -> ZeroizingKey {
+    let mut input = ZeroizingVec(Vec::with_capacity(REC_KDF_DOMAIN.len() + 32 + salt.len()));
+    input.0.extend_from_slice(REC_KDF_DOMAIN);
+    input.0.extend_from_slice(raw_key);
+    input.0.extend_from_slice(salt);
+    ZeroizingKey(*blake3::hash(&input).as_bytes())
 }
 
 fn wrap_mfk(kek: &[u8; 32], mfk: &[u8; 32], stype: &str, salt_h: &str, bn_h: &str) -> Result<(String, String)> {
@@ -122,18 +122,17 @@ fn wrap_mfk(kek: &[u8; 32], mfk: &[u8; 32], stype: &str, salt_h: &str, bn_h: &st
     Ok((hex::encode(wn), hex::encode(ct)))
 }
 
-fn unwrap_mfk(kek: &[u8; 32], slot: &PqSlot, bn_h: &str) -> Result<[u8; 32]> {
+fn unwrap_mfk(kek: &[u8; 32], slot: &PqSlot, bn_h: &str) -> Result<ZeroizingKey> {
     let wn = hex::decode(&slot.wrap_nonce_hex).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
     let ct = hex::decode(&slot.wrapped_key_hex).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
     if wn.len() != 24 || ct.len() != 48 { return Err(anyhow!("CRYPTO_AUTH_FAILED")); }
     let cipher = XChaCha20Poly1305::new_from_slice(kek).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
     let aad = wrap_aad(&slot.slot_type, &slot.salt_hex, bn_h);
-    let mut plain = cipher.decrypt(XNonce::from_slice(&wn), Payload { msg: &ct, aad: &aad })
-        .map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
-    if plain.len() != 32 { zeroize(&mut plain); return Err(anyhow!("CRYPTO_AUTH_FAILED")); }
-    let mut mfk = [0u8; 32];
-    mfk.copy_from_slice(&plain);
-    zeroize(&mut plain);
+    let plain = ZeroizingVec(cipher.decrypt(XNonce::from_slice(&wn), Payload { msg: &ct, aad: &aad })
+        .map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?);
+    if plain.len() != 32 { return Err(anyhow!("CRYPTO_AUTH_FAILED")); }
+    let mut mfk = ZeroizingKey([0u8; 32]);
+    mfk.0.copy_from_slice(&plain);
     Ok(mfk)
 }
 
@@ -144,22 +143,24 @@ pub(crate) fn encrypt_manifest_pq_v4(
     chunk_size: usize,
 ) -> Result<(Value, String)> {
     let cs = chunk_size.clamp(1024, 4_194_304);
-    let (mut mfk, mut base_nonce, mut p_salt, mut r_salt, mut raw_rec) =
-        ([0u8; 32], [0u8; 24], [0u8; 32], [0u8; 32], [0u8; 32]);
-    OsRng.fill_bytes(&mut mfk); OsRng.fill_bytes(&mut base_nonce);
-    OsRng.fill_bytes(&mut p_salt); OsRng.fill_bytes(&mut r_salt); OsRng.fill_bytes(&mut raw_rec);
+    let (mut mfk, mut raw_rec) = (ZeroizingKey([0u8; 32]), ZeroizingKey([0u8; 32]));
+    let (mut base_nonce, mut p_salt, mut r_salt) = ([0u8; 24], [0u8; 32], [0u8; 32]);
+    OsRng.fill_bytes(&mut mfk.0); OsRng.fill_bytes(&mut base_nonce);
+    OsRng.fill_bytes(&mut p_salt); OsRng.fill_bytes(&mut r_salt); OsRng.fill_bytes(&mut raw_rec.0);
 
     let (bn_h, p_salt_h, r_salt_h) = (hex::encode(base_nonce), hex::encode(p_salt), hex::encode(r_salt));
     let recovery_key = format_recovery_key(&raw_rec);
 
-    let mut p_kek = derive_argon2_key(passphrase, &p_salt, PQ_ARGON2_M_COST, PQ_ARGON2_T_COST, PQ_ARGON2_P_COST)?;
+    let p_kek = derive_argon2_key(passphrase, &p_salt, PQ_ARGON2_M_COST, PQ_ARGON2_T_COST, PQ_ARGON2_P_COST)?;
     let (p_wn, p_wk) = wrap_mfk(&p_kek, &mfk, "passphrase", &p_salt_h, &bn_h)?;
-    zeroize(&mut p_kek);
+    drop(p_kek);
 
-    let mut r_kek = derive_recovery_kek(&raw_rec, &r_salt);
+    let r_kek = derive_recovery_kek(&raw_rec, &r_salt);
     let (r_wn, r_wk) = wrap_mfk(&r_kek, &mfk, "recovery_key", &r_salt_h, &bn_h)?;
-    zeroize(&mut r_kek);
-    zeroize(&mut raw_rec);
+    drop(r_kek);
+    drop(raw_rec);
+    zeroize_bytes(&mut p_salt);
+    zeroize_bytes(&mut r_salt);
 
     let header = PqHeader {
         version: 4, format: PQ_FORMAT_V4.into(), pq_tier: PQ_TIER_V4.into(),
@@ -179,8 +180,8 @@ pub(crate) fn encrypt_manifest_pq_v4(
         ],
     };
     let header_bytes = serde_json::to_vec(&header)?;
-    let cipher = XChaCha20Poly1305::new_from_slice(&mfk).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
-    zeroize(&mut mfk);
+    let cipher = XChaCha20Poly1305::new_from_slice(&*mfk).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
+    drop(mfk);
 
     let tmp = unique_archive_tmp(archive_path);
     let res = (|| -> Result<()> {
@@ -231,28 +232,28 @@ fn read_pq_header<R: BufRead>(reader: &mut R) -> Result<(Vec<u8>, PqHeader, [u8;
     Ok((hdr_bytes, header, base_nonce))
 }
 
-fn unlock_mfk(header: &PqHeader, secret: &str) -> Result<[u8; 32]> {
-    if let Some(mut raw_rec) = parse_recovery_key(secret) {
-        let mut found = None;
+fn unlock_mfk(header: &PqHeader, secret: &str) -> Result<ZeroizingKey> {
+    let compact = normalize_secret_compact(secret);
+    if compact.starts_with(b"POTAGSREC") {
+        // 看似恢复密钥但校验和/格式不合法时直接失败，避免误走 64 MiB Argon2id
+        let raw_rec = parse_recovery_key_from_compact(&compact)
+            .ok_or_else(|| anyhow!("CRYPTO_AUTH_FAILED"))?;
+        drop(compact);
         for slot in header.slots.iter().filter(|s| s.slot_type == "recovery_key" && s.kdf == "blake3-kdf-v1") {
             let Ok(salt) = hex::decode(&slot.salt_hex) else { continue };
             if salt.len() != 32 { continue; }
-            let mut kek = derive_recovery_kek(&raw_rec, &salt);
-            let res = unwrap_mfk(&kek, slot, &header.base_nonce_hex);
-            zeroize(&mut kek);
-            if let Ok(mfk) = res { found = Some(mfk); break; }
+            let kek = derive_recovery_kek(&raw_rec, &salt);
+            if let Ok(mfk) = unwrap_mfk(&kek, slot, &header.base_nonce_hex) { return Ok(mfk); }
         }
-        zeroize(&mut raw_rec);
-        return found.ok_or_else(|| anyhow!("CRYPTO_AUTH_FAILED"));
+        return Err(anyhow!("CRYPTO_AUTH_FAILED"));
     }
+    drop(compact);
     for slot in header.slots.iter().filter(|s| s.slot_type == "passphrase" && s.kdf == "argon2id") {
         let (Some(m), Some(t), Some(p)) = (slot.m_cost, slot.t_cost, slot.p_cost) else { continue };
         let Ok(salt) = hex::decode(&slot.salt_hex) else { continue };
         if salt.len() != 32 { continue; }
-        let mut kek = derive_argon2_key(secret, &salt, m, t, p)?;
-        let res = unwrap_mfk(&kek, slot, &header.base_nonce_hex);
-        zeroize(&mut kek);
-        if let Ok(mfk) = res { return Ok(mfk); }
+        let Ok(kek) = derive_argon2_key(secret, &salt, m, t, p) else { continue };
+        if let Ok(mfk) = unwrap_mfk(&kek, slot, &header.base_nonce_hex) { return Ok(mfk); }
     }
     Err(anyhow!("CRYPTO_AUTH_FAILED"))
 }
@@ -260,9 +261,9 @@ fn unlock_mfk(header: &PqHeader, secret: &str) -> Result<[u8; 32]> {
 pub(crate) fn unpack_pq_v4_archive(archive_path: &Path, secret: &str, restore_dir: &Path) -> Result<()> {
     let mut reader = BufReader::new(File::open(archive_path).map_err(|_| anyhow!("INVALID_PARAMS"))?);
     let (hdr_bytes, header, base_nonce) = read_pq_header(&mut reader)?;
-    let mut mfk = unlock_mfk(&header, secret)?;
-    let cipher = XChaCha20Poly1305::new_from_slice(&mfk).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
-    zeroize(&mut mfk);
+    let mfk = unlock_mfk(&header, secret)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&*mfk).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
+    drop(mfk);
     safe_unpack_tar_reader(ChunkedDecryptReader::new(reader, cipher, hdr_bytes, base_nonce, header.chunk_size + 16), restore_dir)
 }
 

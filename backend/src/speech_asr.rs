@@ -357,7 +357,6 @@ pub fn apply_video_asr_signal(
 mod video_matches;
 
 pub use video_matches::{best_matching_transcript_segment, resolve_video_matched_segment};
-pub(crate) use video_matches::resolve_video_matches;
 
 #[cfg(test)]
 mod tests {

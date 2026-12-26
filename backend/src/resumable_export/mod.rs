@@ -41,7 +41,7 @@ struct Lease(String);
 
 impl Lease {
     fn acquire(id: &str) -> Result<Self> {
-        let mut active = RUNNING.lock().unwrap();
+        let mut active = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(!active.iter().any(|s| s == id), "此任务正在导出");
         active.push(id.to_owned());
         Ok(Self(id.to_owned()))
@@ -50,7 +50,7 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        RUNNING.lock().unwrap().retain(|s| s != &self.0);
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| s != &self.0);
     }
 }
 
@@ -68,7 +68,7 @@ impl Engine {
         };
         let lease = Lease::acquire(&task.export_id)?;
         {
-            let mut db = self.db.lock().unwrap();
+            let mut db = self.db_lock();
             ensure!(db.library_exists(&task.library_id)?, "LIBRARY_NOT_FOUND");
             let tx = db.tx()?;
             let mut ids = BTreeSet::new();
@@ -101,7 +101,7 @@ impl Engine {
 
     pub(crate) fn resume_export(&self, task: Task) -> Result<Value> {
         let lease = Lease::acquire(&task.export_id)?;
-        let (path, identity): (String, String) = self.db.lock().unwrap().conn.query_row(
+        let (path, identity): (String, String) = self.db_lock().conn.query_row(
             "SELECT target_path, target_identity FROM resumable_exports WHERE library_id=?1 AND export_id=?2",
             params![task.library_id, task.export_id], |r| Ok((r.get(0)?, r.get(1)?)),
         ).optional()?.ok_or_else(|| anyhow!("INVALID_PARAMS"))?;
@@ -135,9 +135,7 @@ impl Engine {
         let mut last = String::new();
         loop {
             let row: Option<(String, String)> = self
-                .db
-                .lock()
-                .unwrap()
+                .db_lock()
                 .conn
                 .query_row(
                     "SELECT asset_id, snapshot_json FROM resumable_export_items
@@ -156,7 +154,7 @@ impl Engine {
                     .unwrap_or("failed"),
                 Err(_) => "failed",
             };
-            self.db.lock().unwrap().conn.execute(
+            self.db_lock().conn.execute(
                 "UPDATE resumable_export_items SET state=?1 WHERE export_id=?2 AND asset_id=?3",
                 params![state, task.export_id, id],
             )?;
@@ -164,7 +162,7 @@ impl Engine {
     }
 
     pub(crate) fn list_resumable_exports(&self, p: Library) -> Result<Value> {
-        let db = self.db.lock().unwrap();
+        let db = self.db_lock();
         let mut stmt = db.conn.prepare(
             "SELECT e.export_id, e.target_path, COUNT(*), SUM(i.state='done'), SUM(i.state='offline'),
                     SUM(i.state='changed'), SUM(i.state='conflict'), SUM(i.state='failed')
@@ -176,7 +174,7 @@ impl Engine {
                 let id: String = r.get(0)?;
                 Ok(json!({
                     "export_id": id, "target_path": r.get::<_, String>(1)?,
-                    "running": RUNNING.lock().unwrap().contains(&id),
+                    "running": RUNNING.lock().unwrap_or_else(|e| e.into_inner()).contains(&id),
                     "total": r.get::<_, i64>(2)?, "done": r.get::<_, i64>(3)?,
                     "offline": r.get::<_, i64>(4)?, "changed": r.get::<_, i64>(5)?,
                     "conflict": r.get::<_, i64>(6)?, "failed": r.get::<_, i64>(7)?,
@@ -188,7 +186,7 @@ impl Engine {
 
     pub(crate) fn dismiss_export(&self, task: Task) -> Result<Value> {
         let _lease = Lease::acquire(&task.export_id)?;
-        let n = self.db.lock().unwrap().conn.execute(
+        let n = self.db_lock().conn.execute(
             "DELETE FROM resumable_exports WHERE library_id=?1 AND export_id=?2",
             params![task.library_id, task.export_id],
         )?;

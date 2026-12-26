@@ -22,11 +22,14 @@ pub struct FaceEmbedding {
     pub quality_score: f32,
 }
 
-struct FaceModels {
-    detector: Session,
-    detector_input: String,
-    embedder: Session,
-    embedder_input: String,
+struct FaceDetector {
+    session: Session,
+    input: String,
+}
+
+struct FaceEmbedder {
+    session: Session,
+    input: String,
 }
 
 struct DetectedYuNetFace {
@@ -45,7 +48,8 @@ struct LetterboxInfo {
     pad_y: f32,
 }
 
-static FACE_MODELS: ModelSlot<FaceModels> = ModelSlot::new();
+static YUNET_SLOT: ModelSlot<FaceDetector> = ModelSlot::new();
+static SFACE_SLOT: ModelSlot<FaceEmbedder> = ModelSlot::new();
 
 pub fn faces_installed() -> bool {
     model_path(YUNET_MODEL_FILE).is_file() && model_path(SFACE_MODEL_FILE).is_file()
@@ -56,15 +60,15 @@ pub fn faces_available() -> bool {
 }
 
 pub fn is_loaded() -> bool {
-    FACE_MODELS.is_loaded()
+    YUNET_SLOT.is_loaded() || SFACE_SLOT.is_loaded()
 }
 
 pub fn unload_if_idle(ttl: Duration) -> bool {
-    FACE_MODELS.unload_if_idle(ttl)
+    YUNET_SLOT.unload_if_idle(ttl) | SFACE_SLOT.unload_if_idle(ttl)
 }
 
 pub fn force_unload() -> bool {
-    FACE_MODELS.force_unload()
+    YUNET_SLOT.force_unload() | SFACE_SLOT.force_unload()
 }
 
 pub fn detect_faces_and_embed(path: &Path, preview: &RgbImage) -> Result<Vec<FaceEmbedding>> {
@@ -76,15 +80,14 @@ pub fn detect_faces_in_image(image: &RgbImage) -> Result<Vec<FaceEmbedding>> {
     run_yunet_sface(None, image, 0.78)
 }
 
-fn load_face_models() -> Result<FaceModels> {
-    let (detector, detector_input) = load_coreml_session(&model_path(YUNET_MODEL_FILE), "YuNet")?;
-    let (embedder, embedder_input) = load_coreml_session(&model_path(SFACE_MODEL_FILE), "SFace")?;
-    Ok(FaceModels {
-        detector,
-        detector_input,
-        embedder,
-        embedder_input,
-    })
+fn load_yunet() -> Result<FaceDetector> {
+    let (session, input) = load_coreml_session(&model_path(YUNET_MODEL_FILE), "YuNet")?;
+    Ok(FaceDetector { session, input })
+}
+
+fn load_sface() -> Result<FaceEmbedder> {
+    let (session, input) = load_coreml_session(&model_path(SFACE_MODEL_FILE), "SFace")?;
+    Ok(FaceEmbedder { session, input })
 }
 
 fn letterbox_640(image: &RgbImage) -> (RgbImage, LetterboxInfo) {
@@ -121,17 +124,10 @@ fn run_yunet_sface(
     // 锁外完成等比 Letterbox 与 BGR 平面张量构造，避免阻塞同批其他工作线程
     let (canvas, lb) = letterbox_640(image);
     let det_input = planar_tensor(&canvas, 640, 640, 0.0, true);
-    let detections = FACE_MODELS.with_model(load_face_models, |models| {
+    let detections = YUNET_SLOT.with_model(load_yunet, |det| {
         let tensor = Tensor::from_array(([1usize, 3, 640, 640], det_input))?;
-        let output_names: Vec<String> = models
-            .detector
-            .outputs()
-            .iter()
-            .map(|o| o.name().to_string())
-            .collect();
-        let outputs = models
-            .detector
-            .run(ort::inputs![models.detector_input.as_str() => tensor])?;
+        let output_names: Vec<String> = det.session.outputs().iter().map(|o| o.name().to_string()).collect();
+        let outputs = det.session.run(ort::inputs![det.input.as_str() => tensor])?;
         let mut output_values = HashMap::<String, Vec<f32>>::new();
         for (index, name) in output_names.iter().enumerate() {
             if let Ok((_, values)) = outputs[index].try_extract_tensor::<f32>() {
@@ -266,13 +262,11 @@ fn run_yunet_sface(
         return Ok(Vec::new());
     }
 
-    FACE_MODELS.with_model(load_face_models, |models| {
+    SFACE_SLOT.with_model(load_sface, |emb| {
         let mut faces = Vec::with_capacity(prepared.len());
         for item in prepared {
             let tensor = Tensor::from_array(([1usize, 3, 112, 112], item.tensor_data))?;
-            let outputs = models
-                .embedder
-                .run(ort::inputs![models.embedder_input.as_str() => tensor])?;
+            let outputs = emb.session.run(ort::inputs![emb.input.as_str() => tensor])?;
             let (_, raw) = outputs[0].try_extract_tensor::<f32>()?;
             let mut embedding = raw.to_vec();
             normalize_embedding(&mut embedding)?;

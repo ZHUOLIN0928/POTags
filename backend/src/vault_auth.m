@@ -30,9 +30,12 @@ bool potags_biometric_verify(const char *reason_utf8, uint32_t timeout_sec) {
         if (![ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&err]) {
             return false;
         }
-        NSString *reason = reason_utf8
+        NSString *reason = (reason_utf8 && reason_utf8[0] != '\0')
             ? [NSString stringWithUTF8String:reason_utf8]
-            : @"解锁 POTags 私密保险箱";
+            : nil;
+        if (!reason || reason.length == 0) {
+            reason = @"解锁 POTags 私密保险箱";
+        }
         __block BOOL ok = NO;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         [ctx evaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics

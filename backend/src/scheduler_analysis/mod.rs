@@ -1,7 +1,9 @@
+mod completion;
+
 use crate::{
     db::Database,
     media_quality,
-    scheduler::{advance_job, complete_job_if_empty},
+    scheduler::advance_job,
     scheduler_writers::{
         ensure_fts_row, load_done_caps, mark_cap_status, mark_cap_transient_or_failed, par_map,
         write_faces, write_ocr, write_provenance,
@@ -10,115 +12,68 @@ use crate::{
     siglip2, Engine,
 };
 use anyhow::Result;
-use rusqlite::Connection;
+use completion::{
+    active_capabilities_filtered, predicate_for_caps, CAP_CORE, CAP_FACES, CAP_QUALITY,
+    CAP_SIGLIP2, CAP_YOLOX,
+};
+pub(crate) use completion::complete_analysis_jobs_if_empty;
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Mutex, OnceLock,
+};
+use std::time::{Duration, Instant};
 
-const CAP_CORE: (&str, &str) = ("core_vision", "v2");
-const CAP_QUALITY: (&str, &str) = ("quality_dedup", "v2");
-const CAP_YOLOX: (&str, &str) = ("yolox", "2022nov");
-const CAP_FACES: (&str, &str) = ("faces_sface", "yunet_sface_v1");
-const CAP_SIGLIP2: (&str, &str) = ("siglip2", siglip2::SIGLIP2_MODEL_NAME);
+static SIGLIP_ERR_STREAK: AtomicUsize = AtomicUsize::new(0);
+static SIGLIP_COOLDOWN_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+const SIGLIP_ERR_THRESHOLD: usize = 3;
+const SIGLIP_ERR_COOLDOWN: Duration = Duration::from_secs(60);
 
-fn active_capabilities_filtered(pause_core: bool, pause_siglip: bool) -> Vec<(&'static str, &'static str)> {
-    let mut caps = Vec::new();
-    if !pause_core {
-        caps.extend_from_slice(&[CAP_CORE, CAP_QUALITY, crate::privacy_guard::active_privacy_cap()]);
-        if crate::onnx_analysis::yolo_available() {
-            caps.push(CAP_YOLOX);
+fn siglip_in_cooldown() -> bool {
+    let lock = SIGLIP_COOLDOWN_UNTIL.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    match *guard {
+        Some(until) if Instant::now() < until => true,
+        Some(_) => {
+            *guard = None;
+            SIGLIP_ERR_STREAK.store(0, Ordering::Relaxed);
+            false
         }
-        if crate::onnx_analysis::faces_available() {
-            caps.push(CAP_FACES);
-        }
+        None => false,
     }
-    if !pause_siglip && siglip2::vision_available() {
-        caps.push(CAP_SIGLIP2);
-        if siglip2::text_available() {
-            caps.push(CAP_AUTO_TAGS);
-        }
-    }
-    caps
 }
 
-fn predicate_for_caps(caps: &[(&str, &str)]) -> String {
-    let clauses: Vec<String> = caps
-        .iter()
-        .map(|(cap, ver)| {
-            format!(
-                "NOT EXISTS (SELECT 1 FROM analysis_capability_state c
-                             WHERE c.asset_id = f.asset_id AND c.capability = '{cap}'
-                               AND c.model_version = '{ver}' AND c.status IN ('done', 'failed'))"
-            )
-        })
-        .collect();
-    format!("({})", clauses.join(" OR "))
-}
-
-pub(crate) fn complete_analysis_jobs_if_empty(
-    conn: &Connection,
-    library_id: &str,
-    now: &str,
-) -> Result<()> {
-    if !crate::scheduler::can_complete_library_jobs(conn, library_id)? {
-        return Ok(());
+fn record_siglip_batch_outcome(succeeded: bool) -> bool {
+    if succeeded {
+        SIGLIP_ERR_STREAK.store(0, Ordering::Relaxed);
+        return false;
     }
-    // 核心视觉/OCR/溯源/隐私完成状态独立于可选的 SigLIP2/ONNX 语义模型，不被缺失或暂停的语义模型卡住
-    let core_missing = predicate_for_caps(&[CAP_CORE, CAP_QUALITY, crate::privacy_guard::active_privacy_cap()]);
-    let core_pending = format!(
-        "SELECT 1 FROM file_instances f
-         JOIN watch_roots r ON r.root_id = f.watch_root_id
-         JOIN logical_assets a ON a.asset_id = f.asset_id
-         WHERE r.library_id = ?2 AND r.is_online = 1 AND f.role = 'primary'
-           AND f.hash_state IN ('pending', 'verified')
-           AND a.vault_state = 'none' AND a.is_deleted = 0
-           AND ((a.media_kind != 'video' AND {core_missing})
-                OR (a.media_kind = 'video' AND NOT EXISTS (
-                    SELECT 1 FROM analysis_capability_state c
-                    WHERE c.asset_id = f.asset_id
-                      AND c.capability = '{vcap}' AND c.model_version = '{vver}'
-                      AND c.status IN ('done', 'failed')
-                )))",
-        vcap = crate::video_analysis::CAP_VIDEO_TIMELINE.0,
-        vver = crate::video_analysis::CAP_VIDEO_TIMELINE.1,
-    );
-    for kind in ["ocr_extract", "ai_provenance"] {
-        complete_job_if_empty(conn, library_id, kind, &core_pending, now)?;
-    }
-    if siglip2::vision_available() {
-        let sem_pending = format!(
-            "SELECT 1 FROM file_instances f
-             JOIN watch_roots r ON r.root_id = f.watch_root_id
-             JOIN logical_assets a ON a.asset_id = f.asset_id
-             WHERE r.library_id = ?2 AND r.is_online = 1 AND f.role = 'primary'
-               AND f.hash_state IN ('pending', 'verified')
-               AND a.vault_state = 'none' AND a.is_deleted = 0
-               AND ((a.media_kind != 'video' AND NOT EXISTS (
-                        SELECT 1 FROM analysis_capability_state c
-                        WHERE c.asset_id = f.asset_id AND c.capability = '{scap}'
-                          AND c.model_version = '{sver}' AND c.status IN ('done', 'failed')
-                    ))
-                    OR (a.media_kind = 'video' AND NOT EXISTS (
-                        SELECT 1 FROM analysis_capability_state c
-                        WHERE c.asset_id = f.asset_id AND c.capability = '{vcap}'
-                          AND c.model_version = '{vver}' AND c.status IN ('done', 'failed')
-                    )))",
-            scap = CAP_SIGLIP2.0,
-            sver = CAP_SIGLIP2.1,
-            vcap = crate::video_analysis::CAP_VIDEO_SIGLIP2.0,
-            vver = crate::video_analysis::CAP_VIDEO_SIGLIP2.1,
-        );
-        complete_job_if_empty(conn, library_id, "semantic_embed", &sem_pending, now)?;
+    let streak = SIGLIP_ERR_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
+    if streak >= SIGLIP_ERR_THRESHOLD {
+        let lock = SIGLIP_COOLDOWN_UNTIL.get_or_init(|| Mutex::new(None));
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + SIGLIP_ERR_COOLDOWN);
+        true
     } else {
-        let msg = if !siglip2::vision_installed() {
-            "未检测到 SigLIP2 模型文件，请在设置中下载"
-        } else {
-            "已关闭 SigLIP2 模型推理开关"
-        };
-        let _ = conn.execute(
-            "UPDATE background_jobs SET status = 'paused', current_item_label = ?1, updated_at = ?2
-             WHERE library_id = ?3 AND job_type = 'semantic_embed' AND status IN ('queued', 'running')",
-            rusqlite::params![msg, now, library_id],
-        );
+        false
     }
-    Ok(())
+}
+
+struct WorkItem {
+    asset_id: String,
+    path: std::path::PathBuf,
+    need_core: bool,
+    need_quality: bool,
+    need_yolo: bool,
+    need_faces: bool,
+    need_siglip: bool,
+    need_privacy: bool,
+    need_auto_tags: bool,
+}
+
+fn item_made_progress(work: &WorkItem, has_semantic_vec: bool, siglip_batch_errored: bool) -> bool {
+    if !siglip_batch_errored || !work.need_siglip || has_semantic_vec {
+        return true;
+    }
+    work.need_core || work.need_quality || work.need_yolo || work.need_faces || work.need_privacy
 }
 
 impl Engine {
@@ -129,24 +84,30 @@ impl Engine {
         paused_types: &std::collections::HashSet<String>,
     ) -> Result<usize> {
         let pause_core = paused_types.contains("ocr_extract") && paused_types.contains("ai_provenance");
-        let pause_siglip = paused_types.contains("semantic_embed");
+        let pause_siglip = paused_types.contains("semantic_embed") || siglip_in_cooldown();
         let active_caps = active_capabilities_filtered(pause_core, pause_siglip);
         if active_caps.is_empty() {
             return Ok(0);
         }
         let missing = predicate_for_caps(&active_caps);
-        let sql = format!(
+        let base_sql = format!(
             "SELECT f.asset_id, r.abs_path, f.rel_path FROM file_instances f
              JOIN watch_roots r ON r.root_id = f.watch_root_id
              JOIN logical_assets a ON a.asset_id = f.asset_id
              WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
                AND f.hash_state = 'verified' AND a.media_kind != 'video'
                AND a.vault_state = 'none' AND a.is_deleted = 0
-               AND {missing}
-             ORDER BY COALESCE(a.captured_at, a.imported_at) DESC, a.asset_id DESC LIMIT ?2"
+               AND {missing}"
         );
         let pending = self.with_read_conn(|conn| {
-            crate::scheduler::pending_asset_paths(conn, &sql, library_id, max)
+            crate::video_pending::pending_paths_with_priority(
+                conn,
+                &base_sql,
+                "f.asset_id",
+                "COALESCE(a.captured_at, a.imported_at) DESC, a.asset_id DESC",
+                library_id,
+                max,
+            )
         })?;
         if pending.is_empty() {
             return Ok(0);
@@ -157,18 +118,6 @@ impl Engine {
             Vec::new()
         };
 
-        // 预读取每个待分析资产的能力掩码，将 CPU/Vision/ImageIO/ONNX 计算完全移出 DB 锁并按 worker_concurrency 并发执行
-        struct WorkItem {
-            asset_id: String,
-            path: std::path::PathBuf,
-            need_core: bool,
-            need_quality: bool,
-            need_yolo: bool,
-            need_faces: bool,
-            need_siglip: bool,
-            need_privacy: bool,
-            need_auto_tags: bool,
-        }
         let work_items: Vec<WorkItem> = self.with_read_conn(|conn| {
             let mut items = Vec::with_capacity(pending.len());
             for (asset_id, path) in pending {
@@ -228,7 +177,6 @@ impl Engine {
             c2pa: Option<crate::provenance::C2paVerification>,
         }
 
-        // Phase 1：先并行完成预览解码 + Apple Vision + 质量/哈希 + 元数据/C2PA，若遇 CoreML/ANE 内存争用则卸载重型 ORT 会话后自动重跑一次
         struct Phase1Item {
             work: WorkItem,
             preview: Option<image::RgbImage>,
@@ -241,7 +189,7 @@ impl Engine {
             core_errors: Vec<String>,
         }
         let nsfw_on = crate::onnx_nsfw::nsfw_available();
-        let unloaded_for_vision = std::sync::atomic::AtomicBool::new(false);
+        let unloaded_for_vision = AtomicBool::new(false);
         let run_phase1 = |work: WorkItem| -> Phase1Item {
             let mut core_errors: Vec<String> = Vec::new();
             let preview = if work.need_quality || work.need_yolo || work.need_faces || work.need_siglip || work.need_privacy || work.need_core {
@@ -254,33 +202,22 @@ impl Engine {
                 match crate::vision_ocr::analyze(&work.path) {
                     Ok(v) => Some(v),
                     Err(e) => {
-                        let msg = format!("{e:#}");
-                        if msg.contains("CRImageReaderError") && !unloaded_for_vision.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                            // 第 1 级：先仅卸占用 CoreML/ANE 的会话，保留冷加载昂贵的 CPU SigLIP2/NSFW
-                            let _ = crate::onnx_yolox::force_unload();
-                            let _ = crate::onnx_faces::force_unload();
+                        if format!("{e:#}").contains("CRImageReaderError")
+                            && !unloaded_for_vision.swap(true, Ordering::AcqRel)
+                        {
+                            // 仅释放闲置回退槽与轻量 NSFW，避免在 Phase 2 前反复抖动 YOLOX/Faces
+                            let _ = siglip2::unload_if_idle(Duration::from_secs(0));
+                            let _ = crate::onnx_nsfw::force_unload();
                         }
                         match crate::vision_ocr::analyze(&work.path) {
                             Ok(v) => Some(v),
                             Err(e2) => {
-                                let res = if format!("{e2:#}").contains("CRImageReaderError") {
-                                    let _ = crate::onnx_nsfw::force_unload();
-                                    let _ = siglip2::force_unload();
-                                    crate::vision_ocr::analyze(&work.path)
+                                core_errors.push(format!("{e2:#}"));
+                                if let Some(ref img) = preview {
+                                    vision_used_fallback = true;
+                                    Some(crate::vision_ocr::analyze_preview_fallback(&work.path, img))
                                 } else {
-                                    Err(e2)
-                                };
-                                match res {
-                                    Ok(v) => Some(v),
-                                    Err(e3) => {
-                                        core_errors.push(format!("{e3:#}"));
-                                        if let Some(ref img) = preview {
-                                            vision_used_fallback = true;
-                                            Some(crate::vision_ocr::analyze_preview_fallback(&work.path, img))
-                                        } else {
-                                            None
-                                        }
-                                    }
+                                    None
                                 }
                             }
                         }
@@ -341,13 +278,24 @@ impl Engine {
             .filter_map(|(i, p)| (p.work.need_siglip && p.vit_224.is_some()).then_some(i))
             .collect();
         let mut siglip_batch_errored = false;
+        let mut siglip_cooldown_tripped = false;
         if !sig_idx.is_empty() {
             let slices: Vec<&[f32]> = sig_idx.iter().map(|&i| phase1_items[i].vit_224.as_deref().unwrap()).collect();
             match siglip2::embed_images_batch(&slices) {
-                Ok(outs) => for (i, v) in sig_idx.into_iter().zip(outs) { batch_siglip[i] = v; },
+                Ok(outs) => {
+                    record_siglip_batch_outcome(true);
+                    for (i, v) in sig_idx.into_iter().zip(outs) {
+                        batch_siglip[i] = v;
+                    }
+                }
                 Err(e) => {
                     siglip_batch_errored = true;
-                    eprintln!("[scheduler_analysis] SigLIP2 批量推理失败（本批暂不标 failed）: {e:#}");
+                    siglip_cooldown_tripped = record_siglip_batch_outcome(false);
+                    if siglip_cooldown_tripped {
+                        eprintln!("[scheduler_analysis] SigLIP2 连续批量推理失败，进入 60s 冷却: {e:#}");
+                    } else {
+                        eprintln!("[scheduler_analysis] SigLIP2 批量推理失败（本批暂不标 failed）: {e:#}");
+                    }
                 }
             }
         }
@@ -442,16 +390,14 @@ impl Engine {
 
         let mut processed = 0usize;
         let mut any_new_faces = false;
-        // 整批合并为单次 SQLite 写事务，消除 24× fsync 抖动并显著缩短写锁总持有时间
         {
-            let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            let mut db = self.db_lock();
             let tx = db.tx()?;
             let now = Database::now();
             let mut face_models = None;
             for (item, used_fallback) in computed {
                 let work = item.work;
-                let asset_id = work.asset_id;
-                // 离锁计算期间资产可能被移出目录/软删/移入隐私库，落库前二次核验防止 FK 787
+                let asset_id = work.asset_id.clone();
                 if !crate::scheduler::asset_is_active(&tx, &asset_id)? {
                     continue;
                 }
@@ -488,7 +434,6 @@ impl Engine {
                     }
                     write_faces(&tx, library_id, &asset_id, vision_faces, item.embeddings.as_deref(), &mut face_models, &now)?;
                     if work.need_faces {
-                        // 只有 SFace 未报错且实际完成（或 Vision 已确认无人脸）才允许标 done，绝不把报错吞成 done
                         let faces_ok = !item.sface_errored
                             && (item.embeddings.is_some()
                                 || (item.run_sface && item.preview_ok)
@@ -508,9 +453,14 @@ impl Engine {
                     } else if !siglip_batch_errored {
                         let failed = mark_cap_transient_or_failed(&tx, &asset_id, CAP_SIGLIP2, &now)?;
                         advance_job(&tx, library_id, "semantic_embed", failed, &now)?;
+                    } else if siglip_cooldown_tripped {
+                        let failed = mark_cap_transient_or_failed(&tx, &asset_id, CAP_SIGLIP2, &now)?;
+                        if failed {
+                            advance_job(&tx, library_id, "semantic_embed", true, &now)?;
+                        }
                     }
                 }
-                if work.need_auto_tags {
+                if work.need_auto_tags && !(siglip_batch_errored && work.need_siglip && !work.need_privacy) {
                     semantic_tags::backfill_or_infer_auto_tags(
                         &tx, library_id, &asset_id, item.semantic_vec.as_deref(), item.nsfw_prob, &lexicon, &now,
                     )?;
@@ -524,14 +474,58 @@ impl Engine {
                     }
                 }
 
-                processed += 1;
+                if item_made_progress(&work, item.semantic_vec.is_some(), siglip_batch_errored) {
+                    processed += 1;
+                }
             }
-            // 批次内有新人脸入库后，在同一写事务尾部批量凝聚碎片簇（3 SQL 批量加载，零 N+1）
             if any_new_faces {
                 let _ = crate::faces::maybe_consolidate_fragmented_identities(&tx, library_id);
+            }
+            if processed > 0 {
+                let _ = crate::video_pending::prune_priority_queue_in_tx(&tx, library_id);
             }
             tx.commit()?;
         }
         Ok(processed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_work(need_core: bool, need_siglip: bool) -> WorkItem {
+        WorkItem {
+            asset_id: "a1".into(),
+            path: std::path::PathBuf::from("a1.jpg"),
+            need_core,
+            need_quality: false,
+            need_yolo: false,
+            need_faces: false,
+            need_siglip,
+            need_privacy: false,
+            need_auto_tags: need_siglip,
+        }
+    }
+
+    #[test]
+    fn siglip_error_streak_triggers_cooldown_and_suppresses_empty_progress() {
+        SIGLIP_ERR_STREAK.store(0, Ordering::Relaxed);
+        *SIGLIP_COOLDOWN_UNTIL.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
+        assert!(!siglip_in_cooldown());
+
+        assert!(!record_siglip_batch_outcome(false));
+        assert!(!record_siglip_batch_outcome(false));
+        assert!(record_siglip_batch_outcome(false));
+        assert!(siglip_in_cooldown());
+
+        let siglip_only = dummy_work(false, true);
+        assert!(!item_made_progress(&siglip_only, false, true));
+        let mixed = dummy_work(true, true);
+        assert!(item_made_progress(&mixed, false, true));
+
+        assert!(!record_siglip_batch_outcome(true));
+        assert_eq!(SIGLIP_ERR_STREAK.load(Ordering::Relaxed), 0);
+        *SIGLIP_COOLDOWN_UNTIL.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
     }
 }

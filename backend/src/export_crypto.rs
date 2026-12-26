@@ -1,12 +1,13 @@
 use crate::export_ops::{ExportAsset, ExportManifest, ExportSignal};
+use crate::vault_crypto::ZeroizingKey;
 use anyhow::{anyhow, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
 };
-use rand::{rngs::OsRng, RngCore};
-use serde_json::{json, Value};
+use rustix::fs::{Mode, OFlags};
+use serde_json::Value;
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -17,9 +18,6 @@ use tar::{Archive, Builder, Header};
 
 const ENC_MAGIC_V1: &[u8] = b"POTAGSENC1";
 const ENC_MAGIC_V2: &str = "POTAGSENC2";
-pub(crate) const ARGON2_M_COST: u32 = 19_456;
-pub(crate) const ARGON2_T_COST: u32 = 2;
-pub(crate) const ARGON2_P_COST: u32 = 1;
 
 pub(crate) use crate::export_stream_crypto::{encrypt_manifest_to_file, unpack_encrypted_archive_file};
 
@@ -33,61 +31,19 @@ pub(crate) fn derive_cipher(
     let params = Params::new(m_cost, t_cost, p_cost, Some(32))
         .map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key = [0u8; 32];
+    let mut key = ZeroizingKey([0u8; 32]);
     argon2
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key.0)
         .map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
-    XChaCha20Poly1305::new_from_slice(&key).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))
+    XChaCha20Poly1305::new_from_slice(&*key).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))
 }
 
 fn derive_cipher_v1(passphrase: &str, salt: &[u8]) -> Result<XChaCha20Poly1305> {
-    let mut key = [0u8; 32];
+    let mut key = ZeroizingKey([0u8; 32]);
     Argon2::default()
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key.0)
         .map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
-    XChaCha20Poly1305::new_from_slice(&key).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))
-}
-
-pub(crate) fn encrypt_archive(plaintext: &[u8], passphrase: &str) -> Result<(Vec<u8>, Value)> {
-    let mut salt_raw = [0u8; 16];
-    let mut nonce = [0u8; 24];
-    OsRng.fill_bytes(&mut salt_raw);
-    OsRng.fill_bytes(&mut nonce);
-
-    let salt_hex = hex::encode(salt_raw);
-    let header = format!(
-        "{ENC_MAGIC_V2}|{ARGON2_M_COST},{ARGON2_T_COST},{ARGON2_P_COST}|{salt_hex}"
-    );
-    let cipher = derive_cipher(
-        passphrase,
-        salt_hex.as_bytes(),
-        ARGON2_M_COST,
-        ARGON2_T_COST,
-        ARGON2_P_COST,
-    )?;
-    let payload = Payload {
-        msg: plaintext,
-        aad: header.as_bytes(),
-    };
-    let ciphertext = cipher
-        .encrypt(XNonce::from_slice(&nonce), payload)
-        .map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))?;
-
-    let mut archive = Vec::with_capacity(header.len() + 1 + nonce.len() + ciphertext.len());
-    archive.extend_from_slice(header.as_bytes());
-    archive.push(0);
-    archive.extend_from_slice(&nonce);
-    archive.extend_from_slice(&ciphertext);
-
-    let kdf_params = json!({
-        "algorithm": "argon2id",
-        "version": "0x13",
-        "m_cost": ARGON2_M_COST,
-        "t_cost": ARGON2_T_COST,
-        "p_cost": ARGON2_P_COST,
-        "salt": salt_hex,
-    });
-    Ok((archive, kdf_params))
+    XChaCha20Poly1305::new_from_slice(&*key).map_err(|_| anyhow!("CRYPTO_AUTH_FAILED"))
 }
 
 pub(crate) fn decrypt_archive(raw: &[u8], passphrase: &str) -> Result<Vec<u8>> {
@@ -173,6 +129,7 @@ pub(crate) fn parse_kdf_costs(spec: &str) -> Result<(u32, u32, u32)> {
 
 pub(crate) fn write_tar<W: Write>(writer: W, manifest: &ExportManifest) -> Result<W> {
     let mut builder = Builder::new(writer);
+    builder.follow_symlinks(false);
     let bytes = serde_json::to_vec_pretty(manifest)?;
     let mut header = Header::new_gnu();
     header.set_size(bytes.len() as u64);
@@ -201,6 +158,11 @@ pub(crate) fn safe_unpack_tar(tar_bytes: &[u8], restore_dir: &Path) -> Result<()
 }
 
 pub(crate) fn safe_unpack_tar_reader<R: Read>(reader: R, restore_dir: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(restore_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(anyhow!("INVALID_PARAMS"));
+        }
+    }
     fs::create_dir_all(restore_dir)?;
     let mut archive = Archive::new(reader);
     for entry_res in archive.entries()? {
@@ -239,7 +201,14 @@ pub(crate) fn safe_unpack_tar_reader<R: Read>(reader: R, restore_dir: &Path) -> 
         }
         let dest = cur;
         fs::create_dir_all(dest.parent().unwrap_or(restore_dir))?;
-        io::copy(&mut entry, &mut File::create(&dest)?).map_err(|e| {
+        let mut out_file: File = rustix::fs::open(
+            &dest,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
+        )
+        .map_err(|_| anyhow!("INVALID_PARAMS"))?
+        .into();
+        io::copy(&mut entry, &mut out_file).map_err(|e| {
             if e.to_string().contains("CRYPTO_AUTH_FAILED") {
                 anyhow!("CRYPTO_AUTH_FAILED")
             } else {

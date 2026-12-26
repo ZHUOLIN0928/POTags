@@ -1,0 +1,224 @@
+{
+  "extends": "protocol_v1.json",
+  "description": "单资产属性变更、废纸篓软删除/恢复、用户相簿增删改、人物聚类/主动核验及地点坐标点位查询 RPC 契约。",
+  "methods": {
+    "assets.update": {
+      "description": "更新单张资产基础属性（收藏或 0-5 星评分，至少提供其一）并立即落盘 SQLite",
+      "params": {
+        "asset_id": "string",
+        "is_favorite": "boolean?",
+        "rating": "integer?"
+      },
+      "result": {
+        "asset": "AssetSummary"
+      }
+    },
+    "assets.trash": {
+      "description": "软删除资产（仅从资源库移入废纸篓并移除 FTS5 索引，绝不删除磁盘物理原图）",
+      "params": {
+        "asset_ids": ["string"]
+      },
+      "result": {
+        "trashed": "integer"
+      }
+    },
+    "assets.restore": {
+      "description": "从废纸篓恢复软删除资产并在非加密状态下重建 FTS5 索引",
+      "params": {
+        "asset_ids": ["string"]
+      },
+      "result": {
+        "restored": "integer"
+      }
+    },
+    "albums.create": {
+      "description": "在指定资源库下创建用户手动相簿",
+      "params": {
+        "library_id": "string",
+        "title": "string"
+      },
+      "result": {
+        "album_id": "string",
+        "origin_library_id": "string",
+        "title": "string",
+        "album_kind": "string",
+        "system_symbol": "string",
+        "asset_count": "integer"
+      }
+    },
+    "albums.rename": {
+      "description": "重命名用户相簿",
+      "params": {
+        "album_id": "string",
+        "title": "string"
+      },
+      "result": {
+        "album_id": "string",
+        "title": "string"
+      }
+    },
+    "albums.delete": {
+      "description": "删除用户相簿（仅删除相簿关系，不删除逻辑资产与物理原图）",
+      "params": {
+        "album_id": "string"
+      },
+      "result": {
+        "deleted": "boolean",
+        "album_id": "string"
+      }
+    },
+    "albums.add_assets": {
+      "description": "向指定相簿批量添加资产并自动补全缺失的封面资产",
+      "params": {
+        "album_id": "string",
+        "asset_ids": ["string"]
+      },
+      "result": {
+        "album_id": "string",
+        "added": "integer"
+      }
+    },
+    "albums.remove_assets": {
+      "description": "从指定相簿批量移除资产关联",
+      "params": {
+        "album_id": "string",
+        "asset_ids": ["string"]
+      },
+      "result": {
+        "album_id": "string",
+        "removed": "integer"
+      }
+    },
+    "people.list": {
+      "description": "获取资源库下的人物聚类列表（含最优封面、人脸框、照片数、收藏/隐藏状态）",
+      "params": {
+        "library_id": "string",
+        "include_hidden": "boolean?"
+      },
+      "result": {
+        "people": [
+          {
+            "person_id": "string",
+            "name": "string",
+            "is_favorite": "boolean",
+            "is_hidden": "boolean",
+            "asset_count": "integer",
+            "cover_asset_id": "string",
+            "cover_bbox": "object|null"
+          }
+        ],
+        "hidden_count": "integer"
+      }
+    },
+    "people.assets": {
+      "description": "分页查询指定人物下的全部可见在线资产",
+      "params": {
+        "library_id": "string",
+        "person_id": "string",
+        "cursor": "string?",
+        "limit": "integer?"
+      },
+      "result": {
+        "items": ["AssetSummary"],
+        "next_cursor": "string?",
+        "total_count": "integer"
+      }
+    },
+    "people.update": {
+      "description": "更新人物偏好与聚类操作（favorite/unfavorite/hide/unhide/unhide_all/consolidate/set_cover/rename/batch_unassign）",
+      "params": {
+        "action": "favorite | unfavorite | hide | unhide | unhide_all | consolidate | set_cover | rename | batch_unassign",
+        "library_id": "string?",
+        "person_id": "string?",
+        "cover_asset_id": "string?",
+        "name": "string?",
+        "items": [
+          {
+            "asset_id": "string",
+            "face_ordinal": "integer?"
+          }
+        ]
+      },
+      "result": {
+        "person_id": "string?",
+        "is_favorite": "boolean?",
+        "is_hidden": "boolean?",
+        "unhidden": "integer?",
+        "merged_clusters": "integer?",
+        "cover_asset_id": "string?",
+        "name": "string?",
+        "removed_count": "integer?",
+        "created_person_ids": ["string"],
+        "suspect_asset_ids": ["string"],
+        "prototype_updated": "boolean?"
+      }
+    },
+    "people.review_candidates": {
+      "description": "基于多子原型与负样本排斥模型筛选灰区待确认人脸候选",
+      "params": {
+        "library_id": "string",
+        "person_id": "string",
+        "limit": "integer?",
+        "min_similarity": "number?",
+        "max_similarity": "number?"
+      },
+      "result": {
+        "person_id": "string",
+        "total_candidates": "integer",
+        "candidates": [
+          {
+            "asset_id": "string",
+            "face_ordinal": "integer",
+            "current_identity_id": "string",
+            "similarity": "number",
+            "bbox": "object",
+            "primary_filename": "string",
+            "abs_path": "string?"
+          }
+        ]
+      }
+    },
+    "people.review_decision": {
+      "description": "提交单张人脸的主动核验结果（confirm / reject）并立即重算人物原型特征与负反馈边界",
+      "params": {
+        "library_id": "string",
+        "person_id": "string",
+        "asset_id": "string",
+        "face_ordinal": "integer",
+        "decision": "confirm | reject"
+      },
+      "result": {
+        "person_id": "string",
+        "asset_id": "string",
+        "decision": "string",
+        "updated_sample_count": "integer",
+        "negative_count": "integer",
+        "prototype_updated": "boolean"
+      }
+    },
+    "places.points": {
+      "description": "查询当前资源库内包含有效 GPS 坐标的可见资产轻量地图点位列表",
+      "params": {
+        "library_id": "string",
+        "limit": "integer?"
+      },
+      "result": {
+        "items": [
+          {
+            "asset_id": "string",
+            "primary_filename": "string",
+            "media_kind": "string",
+            "captured_at": "string?",
+            "imported_at": "string",
+            "location_label": "string?",
+            "gps_latitude": "number",
+            "gps_longitude": "number",
+            "thumb_rel_path": "string?",
+            "is_online": "boolean"
+          }
+        ],
+        "total_count": "integer"
+      }
+    }
+  }
+}

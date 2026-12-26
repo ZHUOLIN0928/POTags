@@ -289,21 +289,21 @@ fn albums_computes_real_counts_for_all_smart_and_user_albums() {
             .unwrap()
     };
 
-    assert_eq!(count_of("smart-photos"), 3);
+    assert_eq!(count_of("smart-photos"), 2);
     assert_eq!(count_of("smart-videos"), 1);
-    assert_eq!(count_of("smart-recent"), 4);
+    assert_eq!(count_of("smart-recent"), 3);
     assert_eq!(count_of("smart-camera"), 2);
-    assert_eq!(count_of("smart-ai-generated"), 1);
+    assert_eq!(count_of("smart-ai-generated"), 0);
     assert_eq!(count_of("smart-has-ocr"), 1);
     assert_eq!(count_of("smart-offline"), 1);
     assert_eq!(count_of("smart-favorites"), 1);
-    assert_eq!(count_of("smart-duplicates"), 1);
+    assert_eq!(count_of("smart-duplicates"), 0);
     assert_eq!(count_of("smart-blurry"), 1);
 
     let user_albums = result["user_albums"].as_array().unwrap();
     assert_eq!(user_albums.len(), 1);
     assert_eq!(user_albums[0]["album_id"], "album-user-1");
-    assert_eq!(user_albums[0]["asset_count"], 2);
+    assert_eq!(user_albums[0]["asset_count"], 1);
 }
 
 #[test]
@@ -455,9 +455,206 @@ fn asset_detail_resolves_aliases_and_aggregates_file_state() {
     assert_eq!(detail["asset"]["is_online"], true);
     assert_eq!(detail["asset"]["hash_state"], "pending");
     assert_eq!(detail["files"].as_array().unwrap().len(), 2);
+    let signals = detail["signals"].as_array().unwrap();
+    assert!(!signals.is_empty());
+    assert!(signals[0]["signal_id"].as_str().is_some_and(|s| !s.is_empty()));
 
     let missing = engine.asset_detail(AssetsDetailParams {
         asset_id: "nonexistent".into(),
     });
     assert_eq!(missing.unwrap_err().to_string(), "ASSET_NOT_FOUND");
+}
+
+#[test]
+fn smart_qrcodes_and_all_roots_online_albums_work() {
+    let (dir, engine) = seed_query_fixture();
+    let conn = Connection::open(dir.path().join("query_ops.sqlite")).unwrap();
+    let now = "2026-06-01T00:00:00Z";
+    conn.execute(
+        "INSERT INTO asset_signals(
+            signal_id, asset_id, signal_type, extractor_name, extractor_version,
+            confidence, text_summary, payload_json, created_at, updated_at
+         ) VALUES
+         ('sig-qr-1', 'asset-online-ocr', 'ocr_text', 'apple_vision_qr', '1', 1.0, 'https://example.com', '{\"has_qr_code\":true}', ?1, ?1),
+         ('sig-qr-off', 'asset-offline-dup', 'ocr_text', 'apple_vision_qr', '1', 1.0, 'off', '{\"has_qr_code\":true}', ?1, ?1),
+         ('sig-qr-false', 'asset-video-blurry', 'ocr_text', 'apple_vision_qr', '1', 1.0, '', '{\"has_qr_code\":false}', ?1, ?1)",
+        [now],
+    )
+    .unwrap();
+
+    let albums = engine.albums(AlbumsListParams { library_id: "lib-main".into() }).unwrap();
+    let smart = albums["smart_albums"].as_array().unwrap();
+    assert_eq!(smart.len(), 13);
+    let qr_album = smart.iter().find(|a| a["album_id"] == "smart-qrcodes").unwrap();
+    assert_eq!(qr_album["asset_count"], 1);
+
+    let qr_list = engine
+        .assets_list(AssetsListParams {
+            library_id: "lib-main".into(),
+            album_id: Some("smart-qrcodes".into()),
+            ai_provenance_kind: None,
+            online_only: Some(true),
+            cursor: None,
+            limit: 20,
+        })
+        .unwrap();
+    assert_eq!(qr_list["total_count"], 1);
+    assert_eq!(qr_list["items"][0]["asset_id"], "asset-online-ocr");
+
+    let qr_list_all = engine
+        .assets_list(AssetsListParams {
+            library_id: "lib-main".into(),
+            album_id: Some("smart-qrcodes".into()),
+            ai_provenance_kind: None,
+            online_only: None,
+            cursor: None,
+            limit: 20,
+        })
+        .unwrap();
+    assert_eq!(qr_list_all["total_count"], 2);
+
+    // Mark all watch roots online -> fast-path must yield identical counts and c_offline = 0
+    conn.execute("UPDATE watch_roots SET is_online = 1", []).unwrap();
+    let online_albums = engine.albums(AlbumsListParams { library_id: "lib-main".into() }).unwrap();
+    let online_smart = online_albums["smart_albums"].as_array().unwrap();
+    let count_of = |id: &str| {
+        online_smart.iter().find(|a| a["album_id"] == id).unwrap()["asset_count"].as_i64().unwrap()
+    };
+    assert_eq!(count_of("smart-qrcodes"), 2);
+    assert_eq!(count_of("smart-offline"), 0);
+    assert_eq!(count_of("smart-recent"), 4);
+}
+
+#[test]
+fn places_points_returns_only_geotagged_visible_assets_ordered_by_instant() {
+    let (dir, engine) = seed_query_fixture();
+    let conn = Connection::open(dir.path().join("query_ops.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE logical_assets SET gps_lat = 31.23, gps_lon = 121.47, location_label = '上海' WHERE asset_id = 'asset-online-ocr'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE logical_assets SET gps_lat = 35.68, gps_lon = 139.76, location_label = 'Tokyo', thumb_rel_path = 't/m.jpg' WHERE asset_id = 'asset-merged'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE logical_assets SET gps_lat = 10.0, gps_lon = 20.0 WHERE asset_id = 'asset-deleted'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE logical_assets SET gps_lat = 12.0, gps_lon = 22.0, vault_state = 'encrypted_vault' WHERE asset_id = 'asset-offline-dup'",
+        [],
+    )
+    .unwrap();
+
+    let res = engine.places_points(json!({ "library_id": "lib-main" })).unwrap();
+    assert_eq!(res["total_count"], 2);
+    let items = res["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    // asset-merged (2025-06-20) is newer than asset-online-ocr (2025-01-10)
+    assert_eq!(items[0]["asset_id"], "asset-merged");
+    assert_eq!(items[0]["gps_latitude"], 35.68);
+    assert_eq!(items[0]["gps_longitude"], 139.76);
+    assert_eq!(items[0]["thumb_rel_path"], "t/m.jpg");
+    assert_eq!(items[0]["is_online"], true);
+    assert_eq!(items[1]["asset_id"], "asset-online-ocr");
+    assert!(items[1]["thumb_rel_path"].is_null());
+
+    let limited = engine.places_points(json!({ "library_id": "lib-main", "limit": 1 })).unwrap();
+    assert_eq!(limited["items"].as_array().unwrap().len(), 1);
+    assert_eq!(limited["total_count"], 2);
+}
+
+#[test]
+fn jobs_status_coerces_null_label_and_caches_capability_counts() {
+    let (dir, engine) = seed_query_fixture();
+    let conn = Connection::open(dir.path().join("query_ops.sqlite")).unwrap();
+    let now = "2026-06-01T00:00:00Z";
+    conn.execute(
+        "INSERT INTO background_jobs(
+            job_id, library_id, job_type, title, status, schedule_policy,
+            total_items, processed_items, failed_items, current_item_label, created_at, updated_at
+         ) VALUES('job-null-lbl', 'lib-main', 'blake3_hash', '指纹', 'queued', 'idle_only', 1, 0, 0, NULL, ?1, ?1)",
+        [now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at)
+         VALUES
+         ('asset-online-ocr', 'core_vision', '1', 'done', ?1),
+         ('asset-merged', 'core_vision', '1', 'failed', ?1)",
+        [now],
+    )
+    .unwrap();
+
+    let status = engine.jobs_status(JobsParams { library_id: "lib-main".into() }).unwrap();
+    let job = status["jobs"].as_array().unwrap().iter().find(|j| j["job_id"] == "job-null-lbl").unwrap();
+    assert_eq!(job["current_item_label"], "");
+    assert_eq!(status["capability_counts"]["core_vision"]["done"], 1);
+    assert_eq!(status["capability_counts"]["core_vision"]["failed"], 1);
+}
+
+#[test]
+fn db_init_sets_page_size_drops_redundant_indexes_and_compacts_face_json() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("schema_opt.sqlite");
+    {
+        let _eng = Engine::open(&db_path).unwrap();
+    }
+    let conn = Connection::open(&db_path).unwrap();
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+    let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+    let rev: String = conn
+        .query_row("SELECT value FROM schema_meta WHERE key = 'backend_internal_schema_rev'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(page_size, 8192);
+    assert_eq!(auto_vacuum, 2);
+    assert_eq!(rev, "3");
+
+    for dropped in [
+        "idx_semantic_vectors_lib_model",
+        "idx_analysis_face_observations_identity",
+        "idx_analysis_face_identities_library",
+        "idx_assets_lib_del_cap",
+        "idx_assets_lib_vault_ts",
+    ] {
+        let exists: i64 = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)", [dropped], |r| r.get(0))
+            .unwrap();
+        assert_eq!(exists, 0, "redundant index {dropped} must be absent");
+    }
+    for partial in ["idx_signals_priv_doc", "idx_signals_priv_vault", "idx_signals_qr_active"] {
+        let exists: i64 = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)", [partial], |r| r.get(0))
+            .unwrap();
+        assert_eq!(exists, 1, "partial index {partial} must exist");
+    }
+
+    // Simulate legacy DB: clear schema rev, recreate a redundant index, seed bloated face JSON
+    conn.execute("DELETE FROM schema_meta WHERE key = 'backend_internal_schema_rev'", []).unwrap();
+    conn.execute("CREATE INDEX idx_semantic_vectors_lib_model ON analysis_semantic_vectors(library_id, model_name)", []).unwrap();
+    conn.execute(
+        "INSERT INTO analysis_face_observations(asset_id, face_ordinal, library_id, identity_id, embedding_json, bbox_json, confidence, created_at, embedding_blob)
+         VALUES('a1', 0, 'l1', 'id1', '[0.1,0.2,0.3,0.4]', '{}', 0.9, '2026-06-01', X'01020304')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Reopen runs rev 2 migration, then second reopen hits fast-path
+    drop(Engine::open(&db_path).unwrap());
+    drop(Engine::open(&db_path).unwrap());
+
+    let conn2 = Connection::open(&db_path).unwrap();
+    let idx_gone: i64 = conn2
+        .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_semantic_vectors_lib_model')", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(idx_gone, 0);
+    let compact_json: String = conn2
+        .query_row("SELECT embedding_json FROM analysis_face_observations WHERE asset_id = 'a1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(compact_json, "[]");
 }

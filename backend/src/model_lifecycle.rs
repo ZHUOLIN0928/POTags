@@ -421,8 +421,11 @@ fn plan_for_config(
 /// 统一巡检并释放所有闲置超时的推理会话，返回本次释放的模型数量。
 pub fn unload_idle_models(ttl: Duration) -> usize {
     let mut unloaded = 0;
+    unloaded += crate::siglip2_vectors::evict_idle_vector_caches(ttl);
+    unloaded += crate::video_segment_vectors::evict_idle_video_segment_caches(ttl);
     if ttl <= Duration::from_secs(15) {
         crate::siglip2_vectors::clear_vector_cache();
+        crate::media_dedup::clear_hash_index_cache();
     }
     #[cfg(target_os = "macos")]
     {

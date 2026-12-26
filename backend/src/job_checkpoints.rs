@@ -1,5 +1,6 @@
 mod truth;
-pub(crate) use truth::reconcile_jobs_with_db_truth;
+#[allow(unused_imports)]
+pub(crate) use truth::{cached_capability_counts, reconcile_jobs_with_db_truth};
 
 use crate::db::Database;
 use crate::engine::Engine;

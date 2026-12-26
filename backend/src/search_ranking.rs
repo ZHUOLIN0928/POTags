@@ -191,8 +191,11 @@ fn build_fts_query_mode(query: &str, force_or: bool) -> Option<String> {
         let phrase = format!("\"{}\"*", words.join(" "));
         let escaped = token.replace('\0', "").replace('"', "\"\"");
         let cjk_chars: Vec<char> = token.chars().filter(|&c| is_han(c)).collect();
-        // 对 >=4 字无空格中文短语（如“海边日落剪影”）补充重叠二元词 OR 子句，兼顾整词高分与拆词召回
-        if cjk_chars.len() >= 4 && cjk_chars.len() == token.chars().count() {
+        let has_other_alnum = token.chars().any(|c| c.is_alphanumeric() && !is_han(c));
+        if !cjk_chars.is_empty() && has_other_alnum {
+            push_mixed_cjk_parts(&token, &mut parts);
+        } else if cjk_chars.len() >= 4 && cjk_chars.len() == token.chars().count() {
+            // 对 >=4 字无空格中文短语（如“海边日落剪影”）补充重叠二元词 OR 子句，兼顾整词高分与拆词召回
             let mut sub = vec![phrase];
             for win in cjk_chars.windows(2).take(8) {
                 sub.push(format!("\"{} {}\"", win[0], win[1]));
@@ -207,18 +210,53 @@ fn build_fts_query_mode(query: &str, force_or: bool) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
-    if !force_or && parts.len() <= 3 {
+    if !force_or && parts.len() <= 6 {
         Some(parts.join(" AND "))
     } else {
         Some(parts.join(" OR "))
     }
 }
 
+fn push_mixed_cjk_parts(token: &str, parts: &mut Vec<String>) {
+    let mut runs: Vec<(bool, String)> = Vec::new();
+    for c in token.chars() {
+        if !c.is_alphanumeric() {
+            continue;
+        }
+        let han = is_han(c);
+        if let Some((prev_han, buf)) = runs.last_mut().filter(|(prev, _)| *prev == han) {
+            buf.push(c);
+            let _ = prev_han;
+        } else {
+            runs.push((han, c.to_string()));
+        }
+    }
+    for (han, run) in runs {
+        if han {
+            let run_chars: Vec<char> = run.chars().collect();
+            let spaced: String = run_chars.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
+            let phrase = format!("\"{spaced}\"*");
+            if run_chars.len() >= 4 {
+                let mut sub = vec![phrase];
+                for win in run_chars.windows(2).take(8) {
+                    sub.push(format!("\"{} {}\"", win[0], win[1]));
+                }
+                parts.push(format!("({})", sub.join(" OR ")));
+            } else {
+                parts.push(phrase);
+            }
+        } else {
+            let esc = run.replace('\0', "").replace('"', "\"\"");
+            parts.push(format!("\"{esc}\"*"));
+        }
+    }
+}
+
 /// 自适应语义噪声截断：基于库内真实得分均值、标准差与 Top-1 相对落差，替代固定 0.08 噪声地板。
 pub fn adaptive_semantic_floor(top1: f32, mean: f32, std_dev: f32) -> f32 {
     let z_gate = mean + 1.35 * std_dev;
-    let rel_gate = top1 * 0.64;
-    z_gate.max(rel_gate).clamp(0.055, 0.24)
+    let rel_gate = (top1 * 0.52).min(0.12);
+    z_gate.max(rel_gate).clamp(0.055, 0.22)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -342,4 +380,38 @@ pub fn best_fuzzy_match(term: &str, haystack: &str, tokens: &[&str]) -> f64 {
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_cjk_digit_tokens_emit_bigrams_and_ascii_parts() {
+        let q1 = build_safe_fts_query("在职证明2024").unwrap();
+        assert!(q1.contains("\"在 职\""));
+        assert!(q1.contains("\"职 证\""));
+        assert!(q1.contains("\"证 明\""));
+        assert!(q1.contains("\"2024\"*"));
+        assert!(q1.contains(" AND "));
+
+        let q2 = build_safe_fts_query("杭州2024").unwrap();
+        assert!(q2.contains("\"杭 州\"*"));
+        assert!(q2.contains("\"2024\"*"));
+        assert!(q2.contains(" AND "));
+    }
+
+    #[test]
+    fn strict_fts_keeps_and_up_to_six_terms_and_softens_semantic_floor() {
+        let q4 = build_safe_fts_query("海边 日落 剪影 2024").unwrap();
+        assert!(q4.contains(" AND "), "4-term query should stay AND: {q4}");
+        let q6 = build_safe_fts_query("a b c d e f").unwrap();
+        assert!(q6.contains(" AND "), "6-term query should stay AND: {q6}");
+        let q7 = build_safe_fts_query("a b c d e f g").unwrap();
+        assert!(!q7.contains(" AND "), "7-term query should relax to OR: {q7}");
+
+        // When top1 is high (0.30) and background noise z_gate is low (0.075), rel_gate caps at 0.12
+        let floor = adaptive_semantic_floor(0.30, 0.045, 0.02);
+        assert!((floor - 0.12).abs() < 1e-5, "got {floor}");
+    }
 }

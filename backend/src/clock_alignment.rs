@@ -46,10 +46,10 @@ fn active(conn: &Connection, library: &str) -> Result<()> {
 
 impl Engine {
     pub(crate) fn clock_preview(&self, p: Request) -> Result<Value> {
-        let mut db = self.db.lock().unwrap();
-        let tx = db.tx()?;
-        active(&tx, &p.library_id)?;
-        Ok(serde_json::to_value(build(&tx, &p)?)?)
+        self.with_read_conn(|conn| {
+            active(conn, &p.library_id)?;
+            Ok(serde_json::to_value(build(conn, &p)?)?)
+        })
     }
 
     pub(crate) fn clock_apply(&self, p: Apply) -> Result<Value> {
@@ -58,7 +58,7 @@ impl Engine {
             selected.len() == p.asset_ids.len() && (1..=5000).contains(&selected.len()),
             "INVALID_PARAMS"
         );
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let tx = db.tx()?;
         let lib = &p.request.library_id;
         active(&tx, lib)?;
@@ -125,7 +125,7 @@ impl Engine {
     }
 
     pub(crate) fn clock_undo(&self, p: Undo) -> Result<Value> {
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let tx = db.tx()?;
         active(&tx, &p.library_id)?;
         let expected: i64 = tx.query_row(
@@ -153,7 +153,7 @@ impl Engine {
     }
 
     pub(crate) fn clock_history(&self, p: History) -> Result<Value> {
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let tx = db.tx()?;
         active(&tx, &p.library_id)?;
         // Never reveal a hidden photo in the history or return its local path.
@@ -165,7 +165,7 @@ impl Engine {
              ORDER BY c.created_at DESC, c.batch_id",
             [&p.library_id], |r| Ok(json!({
                 "batch_id": r.get::<_, String>(0)?, "offset_ms": r.get::<_, i64>(1)?,
-                "created_at": r.get::<_, String>(2)?, "model": r.get::<_, String>(3)?,
+                "created_at": r.get::<_, String>(2)?, "model": r.get::<_, Option<String>>(3)?,
                 "count": r.get::<_, i64>(4)?
             })))?;
         let changes = if p.include_projection {
@@ -180,7 +180,7 @@ impl Engine {
                  GROUP BY path HAVING COUNT(*)=1",
                 [&p.library_id], |r| Ok(json!({
                     "path": r.get::<_, String>(0)?, "byte_size": r.get::<_, i64>(1)?,
-                    "captured_at": r.get::<_, String>(2)?, "model": r.get::<_, String>(3)?
+                    "captured_at": r.get::<_, String>(2)?, "model": r.get::<_, Option<String>>(3)?
                 })))?
         } else {
             Vec::new()

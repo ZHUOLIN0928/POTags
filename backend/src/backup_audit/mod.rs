@@ -107,7 +107,7 @@ impl Engine {
     ) -> Result<Value> {
         ensure!((1..=128).contains(&params.items.len()), "INVALID_PARAMS");
         let snapshot = || {
-            let db = self.db.lock().unwrap();
+            let db = self.db_lock();
             ensure!(db.conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM libraries WHERE library_id = ?1 AND merge_state = 'active')",
                 [&params.library_id], |r| r.get::<_, bool>(0))?, "LIBRARY_NOT_FOUND");
@@ -146,7 +146,7 @@ impl Engine {
 
 fn read_asset(conn: &Connection, library: &str, target: &Target) -> Result<Option<Asset>> {
     let id = match (&target.asset_id, &target.primary_path) {
-        (Some(id), None) if !id.is_empty() => id.clone(),
+        (Some(id), None) if !id.is_empty() => crate::query_ops::resolve_alias(conn, id)?,
         (None, Some(path)) => match asset_id_for_path(conn, library, path) {
             Ok(id) => id,
             Err(e) if e.to_string() == "ASSET_NOT_FOUND" => return Ok(None),

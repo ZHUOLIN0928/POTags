@@ -23,9 +23,41 @@ CREATE INDEX IF NOT EXISTS idx_video_segments_lib_updated
     ON analysis_video_segments(library_id, updated_at) WHERE vector_blob IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_files_root_role_state
     ON file_instances(watch_root_id, role, hash_state, asset_id);
+CREATE INDEX IF NOT EXISTS idx_signals_priv_doc
+    ON asset_signals(asset_id)
+    WHERE extractor_name = 'potags_privacy_guard' AND json_extract(payload_json, '$.is_document_or_receipt') = 1;
+CREATE INDEX IF NOT EXISTS idx_signals_priv_vault
+    ON asset_signals(asset_id)
+    WHERE extractor_name = 'potags_privacy_guard' AND json_extract(payload_json, '$.suggest_vault') = 1;
+CREATE INDEX IF NOT EXISTS idx_signals_qr_active
+    ON asset_signals(asset_id)
+    WHERE extractor_name = 'apple_vision_qr' AND json_extract(payload_json, '$.has_qr_code') = 1;
 ";
 
+const INTERNAL_SCHEMA_REV: &str = "3";
+
 pub fn apply_migrations(conn: &Connection) -> Result<()> {
+    let rev_ok = conn
+        .query_row(
+            "SELECT value = ?1 FROM schema_meta WHERE key = 'backend_internal_schema_rev'",
+            [INTERNAL_SCHEMA_REV],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    let has_checkpoints = rev_ok
+        && conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_checkpoints')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+    if rev_ok && has_checkpoints {
+        return Ok(());
+    }
+
+    conn.execute_batch("DROP INDEX IF EXISTS idx_signals_qr_active;")
+        .context("重建二维码部分索引失败")?;
     conn.execute_batch(EXTENDED_SCHEMA)
         .context("创建断点续传表与人脸复合索引失败")?;
 
@@ -56,6 +88,19 @@ pub fn apply_migrations(conn: &Connection) -> Result<()> {
 
     // 负反馈排斥记录同步持久化被移出人脸的二进制向量，用于跨照片负原型排斥
     ensure_column(conn, "analysis_face_rejections", "embedding_blob", "BLOB")?;
+
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_semantic_vectors_lib_model;
+         DROP INDEX IF EXISTS idx_analysis_face_observations_identity;
+         DROP INDEX IF EXISTS idx_analysis_face_identities_library;
+         DROP INDEX IF EXISTS idx_assets_lib_del_cap;
+         DROP INDEX IF EXISTS idx_assets_lib_vault_ts;
+         UPDATE analysis_face_observations
+         SET embedding_json = '[]'
+         WHERE embedding_blob IS NOT NULL AND length(embedding_json) > 4;
+         INSERT OR REPLACE INTO schema_meta(key, value) VALUES('backend_internal_schema_rev', '3');",
+    )
+    .context("清理冗余索引与人脸 JSON 冗余字段失败")?;
 
     Ok(())
 }

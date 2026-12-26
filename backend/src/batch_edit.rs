@@ -14,6 +14,14 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
+fn prune_empty_batches(tx: &Transaction<'_>, library: &str) -> Result<usize> {
+    Ok(tx.execute(
+        "DELETE FROM manual_batches WHERE library_id=?1
+           AND NOT EXISTS (SELECT 1 FROM manual_changes c WHERE c.batch_id=manual_batches.batch_id)",
+        [library],
+    )?)
+}
+
 fn check_library(tx: &Transaction<'_>, library: &str) -> Result<()> {
     ensure!(
         tx.query_row(
@@ -140,9 +148,10 @@ impl Engine {
             ),
             _ => return Err(anyhow!("INVALID_PARAMS")),
         };
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let tx = db.tx()?;
         check_library(&tx, library)?;
+        prune_empty_batches(&tx, library)?;
         let ids = resolve_targets(&tx, library, &p)?;
         let batch = uuid();
         let now = Database::now();
@@ -187,9 +196,10 @@ impl Engine {
 
     pub(crate) fn assets_batch_undo_preview(&self, p: Value) -> Result<Value> {
         let library = req_str(&p, "library_id")?;
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let tx = db.tx()?;
         check_library(&tx, library)?;
+        let pruned = prune_empty_batches(&tx, library)?;
         let mut stmt = tx.prepare(&format!(
             "SELECT batch_id,created_at,tag,after_value,sum(n),sum(restorable),min(sample),
                     json_group_object(before_value,restorable) FILTER (WHERE restorable>0)
@@ -210,15 +220,21 @@ impl Engine {
                 "sample": row.get::<_, Option<String>>(6)?, "restore_counts": restore_counts,
             }));
         }
+        drop(rows);
+        drop(stmt);
+        if pruned > 0 {
+            tx.commit()?;
+        }
         Ok(json!({ "items": items }))
     }
 
     pub(crate) fn assets_batch_undo(&self, p: Value) -> Result<Value> {
         let library = req_str(&p, "library_id")?;
         let batch = req_str(&p, "batch_id")?;
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let tx = db.tx()?;
         check_library(&tx, library)?;
+        prune_empty_batches(&tx, library)?;
         let mut stmt = tx.prepare(&format!("{DIFF} AND b.batch_id=?2 ORDER BY c.asset_id"))?;
         // Materialize before writing: the metadata triggers invalidate history in the same DB.
         let rows = stmt

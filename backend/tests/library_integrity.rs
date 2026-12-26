@@ -89,7 +89,9 @@ fn interrupted_writer() -> Result<()> {
     conn.execute_batch("PRAGMA wal_autocheckpoint=0; BEGIN IMMEDIATE;")?;
     conn.execute_batch(LEGACY_ASSET)?;
     conn.execute_batch(
-        "INSERT INTO background_jobs(job_id,library_id,job_type,title,status,
+        "INSERT INTO watch_roots(root_id, library_id, display_name, abs_path, is_online, auto_ingest_new, created_at)
+           VALUES('r', 'a', '默认', '/tmp', 1, 1, '2026-01-01');
+         INSERT INTO background_jobs(job_id,library_id,job_type,title,status,
                                       processed_items,total_items,created_at,updated_at)
            VALUES('j','a','quick_scan','扫描','running',1,3,'2026-01-01','2026-01-01'),
                  ('p','a','thumbnail_gen','缩略图','paused',0,3,'2026-01-01','2026-01-01');",
@@ -331,5 +333,180 @@ async fn verify_clients(use_socket: bool) -> Result<()> {
         assert_eq!(fs::read(&lib.original)?, lib.bytes);
         assert_eq!(fs::read_dir(lib.original.parent().unwrap())?.count(), 1);
     }
+    assert_healthy(&conn)
+}
+
+#[test]
+fn library_merge_skips_vaulted_assets_and_unmerge_cleans_aux_tables() -> Result<()> {
+    use potags_core::models::{LibraryMergeParams, LibraryUnmergeParams};
+    let dir = tempdir()?;
+    let target_dir = dir.path().join("target_media");
+    let src_dir = dir.path().join("src_media");
+    fs::create_dir_all(&target_dir)?;
+    fs::create_dir_all(&src_dir)?;
+    let shared_bytes = b"SHARED_PLAIN_IN_TARGET_VAULTED_IN_SOURCE";
+    fs::write(target_dir.join("shared.jpg"), shared_bytes)?;
+    fs::write(src_dir.join("shared.jpg"), shared_bytes)?;
+    fs::write(src_dir.join("only_src.jpg"), b"ONLY_SRC_PLAIN_PHOTO")?;
+    fs::write(src_dir.join("vaulted_only.jpg"), b"VAULTED_ONLY_NO_KEY")?;
+
+    let target_db = dir.path().join("target.sqlite");
+    let src_db = dir.path().join("src.sqlite");
+    let target_eng = Engine::open(&target_db)?;
+    let src_eng = Engine::open(&src_db)?;
+    let target_lib = target_eng.library_create(LibraryCreateParams {
+        name: "Target".into(),
+        db_dir: dir.path().join("tdb").to_string_lossy().into(),
+        initial_root_paths: vec![target_dir.to_string_lossy().into()],
+    })?["library_id"].as_str().unwrap().to_string();
+    let src_lib = src_eng.library_create(LibraryCreateParams {
+        name: "Source".into(),
+        db_dir: dir.path().join("sdb").to_string_lossy().into(),
+        initial_root_paths: vec![src_dir.to_string_lossy().into()],
+    })?["library_id"].as_str().unwrap().to_string();
+
+    target_eng.run_hash_batch(&target_lib, 10)?;
+    src_eng.run_hash_batch(&src_lib, 10)?;
+
+    // 将源库中的 shared.jpg 和 vaulted_only.jpg 标记为 encrypted_vault（无共享密钥）
+    {
+        let conn = Connection::open(&src_db)?;
+        conn.execute(
+            "UPDATE logical_assets SET vault_state = 'encrypted_vault' WHERE primary_filename IN ('shared.jpg', 'vaulted_only.jpg')",
+            [],
+        )?;
+    }
+
+    let merged = target_eng.merge(LibraryMergeParams {
+        target_library_id: target_lib.clone(),
+        source_library_db_path: src_db.to_string_lossy().into(),
+    })?;
+    assert_eq!(merged["imported_assets"], 1);
+    assert_eq!(merged["deduped_assets"], 0);
+
+    // 验证目标库里 shared.jpg 保持明文 none，且 vaulted_only.jpg 未被导入
+    let src_only_id: String = {
+        let conn = Connection::open(&target_db)?;
+        let shared_state: String = conn.query_row(
+            "SELECT vault_state FROM logical_assets WHERE origin_library_id = ?1 AND primary_filename = 'shared.jpg'",
+            [&target_lib],
+            |r| r.get(0),
+        )?;
+        assert_eq!(shared_state, "none");
+        let vaulted_cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM logical_assets WHERE primary_filename = 'vaulted_only.jpg'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(vaulted_cnt, 0);
+        let aid: String = conn.query_row(
+            "SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1 AND primary_filename = 'only_src.jpg'",
+            [&src_lib],
+            |r| r.get(0),
+        )?;
+        // 写入附属分析与任务记录，验证 unmerge 一并清理
+        conn.execute("INSERT INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at) VALUES(?1, 'ocr', 'v1', 'done', '2026-01-01')", [&aid])?;
+        conn.execute("INSERT INTO analysis_payload_hashes(file_id, asset_id, payload_hash, hash_kind, updated_at) VALUES('f-aux', ?1, 'ph1', 'full', '2026-01-01')", [&aid])?;
+        conn.execute("INSERT INTO analysis_personal_concepts(library_id, tag, model_name, updated_at) VALUES(?1, 'dog', 'siglip2', '2026-01-01')", [&src_lib])?;
+        conn.execute("INSERT INTO analysis_library_policy(library_id, policy, updated_at) VALUES(?1, 'auto', '2026-01-01')", [&src_lib])?;
+        conn.execute("INSERT INTO background_jobs(job_id, library_id, job_type, title, status, created_at, updated_at) VALUES('job-aux', ?1, 'quick_scan', 't', 'queued', '2026-01-01', '2026-01-01')", [&src_lib])?;
+        conn.execute("INSERT INTO job_checkpoints(library_id, job_type, updated_at) VALUES(?1, 'quick_scan', '2026-01-01')", [&src_lib])?;
+        conn.execute("INSERT INTO export_manifests(export_id, library_id, mode, target_path, asset_count, manifest_blake3, created_at) VALUES('exp-aux', ?1, 'files_only', '/tmp', 1, 'abc', '2026-01-01')", [&src_lib])?;
+        conn.execute("INSERT INTO resumable_exports(export_id, library_id, target_path, target_identity, created_at) VALUES('rexp-aux', ?1, '/tmp', '1:1', '2026-01-01')", [&src_lib])?;
+        aid
+    };
+
+    target_eng.unmerge(LibraryUnmergeParams {
+        target_library_id: target_lib,
+        attached_library_id: src_lib.clone(),
+        export_detached_db_path: None,
+    })?;
+    let conn = Database::open_readonly(&target_db)?;
+    for sql in [
+        format!("SELECT COUNT(*) FROM analysis_capability_state WHERE asset_id = '{src_only_id}'"),
+        format!("SELECT COUNT(*) FROM analysis_payload_hashes WHERE asset_id = '{src_only_id}'"),
+        format!("SELECT COUNT(*) FROM analysis_personal_concepts WHERE library_id = '{src_lib}'"),
+        format!("SELECT COUNT(*) FROM analysis_library_policy WHERE library_id = '{src_lib}'"),
+        format!("SELECT COUNT(*) FROM background_jobs WHERE library_id = '{src_lib}'"),
+        format!("SELECT COUNT(*) FROM job_checkpoints WHERE library_id = '{src_lib}'"),
+        format!("SELECT COUNT(*) FROM export_manifests WHERE library_id = '{src_lib}'"),
+        format!("SELECT COUNT(*) FROM resumable_exports WHERE library_id = '{src_lib}'"),
+    ] {
+        let cnt: i64 = conn.query_row(&sql, [], |r| r.get(0))?;
+        assert_eq!(cnt, 0, "expected 0 rows for: {sql}");
+    }
+    assert_healthy(&conn)
+}
+
+#[test]
+fn library_remap_resets_fallback_hash_state_and_rebuilds_tags_fts() -> Result<()> {
+    use potags_core::models::{LibraryExportIndexParams, LibraryImportRemapParams};
+    let dir = tempdir()?;
+    let orig_dir = dir.path().join("orig");
+    let moved_dir = dir.path().join("moved");
+    fs::create_dir_all(&orig_dir)?;
+    fs::create_dir_all(&moved_dir)?;
+    let bytes = b"REMAP_FALLBACK_HASH_AND_FTS_PAYLOAD";
+    fs::write(orig_dir.join("cat.jpg"), bytes)?;
+    fs::write(moved_dir.join("cat_renamed.jpg"), bytes)?;
+
+    let src_db = dir.path().join("src.sqlite");
+    let src_eng = Engine::open(&src_db)?;
+    let lib_id = src_eng.library_create(LibraryCreateParams {
+        name: "RemapSrc".into(),
+        db_dir: dir.path().join("sdb").to_string_lossy().into(),
+        initial_root_paths: vec![orig_dir.to_string_lossy().into()],
+    })?["library_id"].as_str().unwrap().to_string();
+    src_eng.run_hash_batch(&lib_id, 10)?;
+
+    // 写入用户标签信号，验证 remap 后 fts_asset_search.tags_text 被重建
+    {
+        let conn = Connection::open(&src_db)?;
+        let aid: String = conn.query_row("SELECT asset_id FROM logical_assets LIMIT 1", [], |r| r.get(0))?;
+        conn.execute(
+            "INSERT INTO analysis_user_tags(asset_id, tag, polarity, source, note, updated_at)
+             VALUES(?1, '橙猫', 1, 'user_manual', '', '2026-01-01')",
+            [&aid],
+        )?;
+        conn.execute(
+            "INSERT INTO asset_signals(signal_id, asset_id, signal_type, extractor_name, extractor_version, confidence, text_summary, payload_json, created_at, updated_at)
+             VALUES('sig-ut-1', ?1, 'exif_extended', 'user_tags', '1.0', 1.0, '橙猫 阳光', '{\"tags\":[\"橙猫\",\"阳光\"]}', '2026-01-01', '2026-01-01')",
+            [&aid],
+        )?;
+    }
+
+    let pkg = dir.path().join("index.json");
+    src_eng.export_index(LibraryExportIndexParams {
+        library_id: lib_id,
+        output_path: pkg.to_string_lossy().into(),
+        include_thumbnails: false,
+    })?;
+
+    let dst_db = dir.path().join("dst.sqlite");
+    let dst_eng = Engine::open(&dst_db)?;
+    let res = dst_eng.import_remap(LibraryImportRemapParams {
+        package_path: pkg.to_string_lossy().into(),
+        target_root_paths: vec![moved_dir.to_string_lossy().into()],
+        auto_link_untracked: false,
+    })?;
+    assert_eq!(res["remapped_files"], 1);
+
+    let conn = Database::open_readonly(&dst_db)?;
+    let (hash_state, blake3_hash): (String, Option<String>) = conn.query_row(
+        "SELECT hash_state, blake3_hash FROM file_instances LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(hash_state, "pending");
+    assert_eq!(blake3_hash, None);
+
+    let tags_text: String = conn.query_row("SELECT tags_text FROM fts_asset_search LIMIT 1", [], |r| r.get(0))?;
+    assert!(tags_text.contains('橙') && tags_text.contains('猫'), "expected rebuilt tags_text to contain tokenized 橙猫, got: {tags_text}");
+    let fts_hits: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM fts_asset_search WHERE fts_asset_search MATCH '\"橙 猫\"'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(fts_hits, 1);
     assert_healthy(&conn)
 }

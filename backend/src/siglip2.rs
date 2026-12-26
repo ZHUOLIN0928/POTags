@@ -9,10 +9,10 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Mutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 
@@ -39,8 +39,41 @@ static TEXT_SLOT: ModelSlot<TextEngine> = ModelSlot::new();
 static TEXT_QUERY_CACHE: OnceLock<Mutex<VecDeque<(String, Vec<f32>)>>> = OnceLock::new();
 static COREML_CONSECUTIVE_FULL_FAILS: AtomicUsize = AtomicUsize::new(0);
 static COREML_CIRCUIT_OPEN: AtomicBool = AtomicBool::new(false);
+static COREML_CIRCUIT_OPENED_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static COREML_CIRCUIT_TRIPS: AtomicU64 = AtomicU64::new(0);
 const COREML_CIRCUIT_THRESHOLD: usize = 3;
+const COREML_CIRCUIT_COOLDOWN: Duration = Duration::from_secs(900);
 const TEXT_CACHE_CAP: usize = 256;
+
+pub fn coreml_circuit_trips() -> u64 {
+    COREML_CIRCUIT_TRIPS.load(Ordering::Relaxed)
+}
+
+fn coreml_circuit_is_open() -> bool {
+    if !COREML_CIRCUIT_OPEN.load(Ordering::Relaxed) {
+        return false;
+    }
+    let lock = COREML_CIRCUIT_OPENED_AT.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some_and(|at| at.elapsed() >= COREML_CIRCUIT_COOLDOWN) {
+        *guard = None;
+        COREML_CONSECUTIVE_FULL_FAILS.store(0, Ordering::Relaxed);
+        COREML_CIRCUIT_OPEN.store(false, Ordering::Relaxed);
+        eprintln!("[siglip2] CoreML 熔断冷却已满 15 分钟，重置熔断并恢复尝试 CoreML");
+        return false;
+    }
+    true
+}
+
+fn trip_coreml_circuit() {
+    if !COREML_CIRCUIT_OPEN.swap(true, Ordering::Relaxed) {
+        let lock = COREML_CIRCUIT_OPENED_AT.get_or_init(|| Mutex::new(None));
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        COREML_CIRCUIT_TRIPS.fetch_add(1, Ordering::Relaxed);
+        let _ = VISION_SLOT.force_unload();
+        eprintln!("[siglip2] CoreML 连续 3 批全败，已自动熔断直切 CPU INT8（15 分钟后自动重试）");
+    }
+}
 
 fn siglip2_file(filename: &str) -> PathBuf {
     model_path(&format!("siglip2/{filename}"))
@@ -85,7 +118,7 @@ pub fn force_unload() -> usize {
 
 pub fn embed_image(preview: &RgbImage) -> Result<Vec<f32>> {
     let input = preprocess_vit_224(preview);
-    if COREML_CIRCUIT_OPEN.load(Ordering::Relaxed) {
+    if coreml_circuit_is_open() {
         return VISION_CPU_SLOT.with_model(load_vision_cpu, |cpu| run_vision_single(cpu, input));
     }
     let mut already_cpu = false;
@@ -117,8 +150,7 @@ pub fn embed_images_batch(tensors: &[&[f32]]) -> Result<Vec<Option<Vec<f32>>>> {
     let mut results: Vec<Option<Vec<f32>>> = vec![None; tensors.len()];
     let mut failed: Vec<(usize, String)> = Vec::new();
     let mut already_cpu = false;
-    let primary_err = if COREML_CIRCUIT_OPEN.load(Ordering::Relaxed) {
-        already_cpu = true;
+    let primary_err = if coreml_circuit_is_open() {
         let mut first_cpu_err: Option<String> = None;
         VISION_CPU_SLOT.with_model(load_vision_cpu, |cpu| {
             for (idx, t) in tensors.iter().enumerate() {
@@ -185,11 +217,8 @@ pub fn embed_images_batch(tensors: &[&[f32]]) -> Result<Vec<Option<Vec<f32>>>> {
         Ok(()) => {
             if coreml_all_failed && recovered > 0 {
                 let fails = COREML_CONSECUTIVE_FULL_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
-                if fails >= COREML_CIRCUIT_THRESHOLD
-                    && !COREML_CIRCUIT_OPEN.swap(true, Ordering::Relaxed)
-                {
-                    let _ = VISION_SLOT.force_unload();
-                    eprintln!("[siglip2] CoreML 连续 3 批全败，当前会话已自动熔断直切 CPU INT8");
+                if fails >= COREML_CIRCUIT_THRESHOLD {
+                    trip_coreml_circuit();
                 }
             }
             let tail = first_cpu_err.map(|e| format!("，剩余失败示例: {e}")).unwrap_or_default();
@@ -412,5 +441,18 @@ mod tests {
         assert!(!VISION_CPU_SLOT.is_loaded());
         assert!(!TEXT_SLOT.is_loaded());
         assert!(!is_loaded());
+    }
+
+    #[test]
+    fn coreml_circuit_breaker_trips_and_resets_after_cooldown() {
+        let before = coreml_circuit_trips();
+        COREML_CIRCUIT_OPEN.store(false, Ordering::Relaxed);
+        trip_coreml_circuit();
+        assert_eq!(coreml_circuit_trips(), before + 1);
+        assert!(coreml_circuit_is_open());
+        let lock = COREML_CIRCUIT_OPENED_AT.get_or_init(|| Mutex::new(None));
+        *lock.lock().unwrap() = Some(Instant::now() - COREML_CIRCUIT_COOLDOWN - Duration::from_secs(1));
+        assert!(!coreml_circuit_is_open());
+        assert_eq!(COREML_CONSECUTIVE_FULL_FAILS.load(Ordering::Relaxed), 0);
     }
 }

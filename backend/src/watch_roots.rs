@@ -89,7 +89,7 @@ impl Engine {
     pub fn library_remove_root(&self, p: Value) -> Result<Value> {
         let lib_id = req_str(&p, "library_id")?;
         let root_id = req_str(&p, "root_id")?;
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         ensure_library(&db, lib_id)?;
         let tx = db.tx()?;
         let exists = tx
@@ -320,7 +320,7 @@ impl Engine {
 
         let changed = updates.len();
         let now = Database::now();
-        let mut db = self.db.lock().unwrap();
+        let mut db = self.db_lock();
         let tx = db.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for (root_id, now_online, upgraded_key) in updates {
             if let Some(ref new_key) = upgraded_key {
@@ -384,15 +384,36 @@ impl Engine {
             return Ok((0, 0, 0));
         };
         let mut snapshot = Snapshot::new(root_path)?;
-        if automatic && snapshot.unchanged(self, root_path, root_id)? {
-            return Ok((0, 0, 0));
-        }
+        let dirty_plan = if automatic {
+            match snapshot.plan_changes(self, root_path, root_id)? {
+                crate::scan_cache::ChangePlan::Clean => return Ok((0, 0, 0)),
+                crate::scan_cache::ChangePlan::Dirty { dirs, prev_dirs } => Some((dirs, prev_dirs)),
+                crate::scan_cache::ChangePlan::FullScan => None,
+            }
+        } else {
+            None
+        };
         let existing = self.with_read_conn(|conn| scan_index::existing(conn, root_id))?;
         let volatile_inode = snapshot.volatile_inode;
-        let (mut files, seen) = scanner::scan_selected(root_path, &mut snapshot, |rel, size, time, key| {
+        let is_unchanged = |rel: &str, size: i64, time: i64, key: &str| {
             existing.get(rel).is_some_and(|old| old.unchanged_for_fs(size, time, key, volatile_inode))
-        })?;
-        let mut db = self.db.lock().unwrap();
+        };
+        let (dirty_scope, mut files, seen) = match dirty_plan {
+            Some((dirs, prev_dirs)) => match snapshot.scan_dirty(root_path, &dirs, &prev_dirs, &is_unchanged)? {
+                Some((f, s)) => (Some(dirs), f, s),
+                None => {
+                    snapshot.reset_for_full_scan();
+                    let (f, s) = scanner::scan_selected(root_path, &mut snapshot, is_unchanged)?;
+                    (None, f, s)
+                }
+            },
+            None => {
+                let (f, s) = scanner::scan_selected(root_path, &mut snapshot, is_unchanged)?;
+                (None, f, s)
+            }
+        };
+        let precomputed = scan_index::precompute_payload_hashes(&files, &existing);
+        let mut db = self.db_lock();
         let tx = db.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // A detach/remap while filesystem work was in progress invalidates the result.
         let stored_row: Option<Option<String>> = tx
@@ -413,9 +434,27 @@ impl Engine {
             }
         }
         let now = Database::now();
-        let (marked_missing,recovered,modified) = scan_index::reconcile(
-            &tx,library_id,root_id,&existing,&seen,&files
-        )?;
+        let (marked_missing, recovered, modified) = match &dirty_scope {
+            Some(dirs) => crate::scan_cache::reconcile_dirty_with_hashes(
+                &tx,
+                library_id,
+                root_id,
+                &existing,
+                &seen,
+                &files,
+                dirs,
+                Some(&precomputed),
+            )?,
+            None => scan_index::reconcile_with_hashes(
+                &tx,
+                library_id,
+                root_id,
+                &existing,
+                &seen,
+                &files,
+                Some(&precomputed),
+            )?,
+        };
         files.retain(|f| !existing.contains_key(&f.rel_path));
         let added = scanner::insert_scanned(&tx, library_id, root_id, &files)?;
         let n = added + modified;

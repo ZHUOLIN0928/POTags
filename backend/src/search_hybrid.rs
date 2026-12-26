@@ -99,14 +99,12 @@ pub fn hybrid_search_phased(
     let mut acc = ScoreAccumulator::new(intent);
     let mut rejected_after: HashSet<String> = HashSet::new();
 
-    // 始终优先加载显式用户正/负标签（毫秒级，既支撑 Fast 强置顶又保证 Deep 严防否决项回流）
-    let (explicit_pos, explicit_rej) = query_explicit_user_tags(conn, library_id, trimmed)?;
+    // ── Phase 1: 极速词法、加权 FTS5、精确元数据、人物姓名与用户标签（Deep 也保留快速通道以实现跨通道共振与准确判空） ──
+    let (explicit_pos, explicit_rej) =
+        crate::personal_search::query_explicit_user_tags(conn, library_id, trimmed)?;
     rejected_after.extend(explicit_rej);
 
-    // ── Phase 1: 极速词法、精确元数据、人物姓名与用户标签（Deep 也保留快速通道以实现跨通道共振与准确判空） ──
-    for (id, channel, strength) in direct_metadata_and_people_hits(conn, library_id, trimmed, filters, max_candidates)? {
-        acc.add(id, channel, strength);
-    }
+    let mut fts_hit_count = 0usize;
     if let Some(expr) = fts_expr {
         let mut fts_hits = match fts_rank_ids(conn, library_id, expr, filters, max_candidates) {
             Ok(v) => v,
@@ -131,10 +129,22 @@ pub fn hybrid_search_phased(
                 }
             }
         }
+        fts_hit_count = fts_hits.len();
         for (rank, id) in fts_hits.into_iter().enumerate() {
             let strength = base_strength / (1.0 + (rank as f32) * 0.045);
             acc.add(id, "fts", strength);
         }
+    }
+    for (id, channel, strength) in direct_metadata_and_people_hits(
+        conn,
+        library_id,
+        trimmed,
+        filters,
+        max_candidates,
+        intent,
+        fts_hit_count,
+    )? {
+        acc.add(id, channel, strength);
     }
     if !explicit_pos.is_empty() {
         let pairs: Vec<(String, f32)> = explicit_pos.into_iter().map(|id| (id, 1.0)).collect();
@@ -244,48 +254,6 @@ pub fn hybrid_search_phased(
     })
 }
 
-fn query_explicit_user_tags(
-    conn: &Connection,
-    library_id: &str,
-    query: &str,
-) -> Result<(HashSet<String>, HashSet<String>)> {
-    let q = query.trim().to_lowercase();
-    let mut pos = HashSet::new();
-    let mut rej = HashSet::new();
-    if q.is_empty() {
-        return Ok((pos, rej));
-    }
-    let q_len = q.chars().count();
-    let mut stmt = conn.prepare(&format!(
-        "SELECT u.asset_id, u.tag, u.polarity
-         FROM analysis_user_tags u
-         JOIN logical_assets a ON a.asset_id = u.asset_id
-         WHERE u.tag != '__note__'
-           AND (lower(u.tag) = ?2 OR instr(?2, lower(u.tag)) > 0 OR instr(lower(u.tag), ?2) > 0)
-           AND a.is_deleted = 0 AND a.vault_state = 'none'
-           AND {LIBRARY_SCOPE}"
-    ))?;
-    let mut rows = stmt.query(rusqlite::params![library_id, q])?;
-    while let Some(row) = rows.next()? {
-        let aid: String = row.get(0)?;
-        let tag_low = row.get::<_, String>(1)?.to_lowercase();
-        let pol: i64 = row.get(2)?;
-        let tag_len = tag_low.chars().count();
-        let matched = tag_low == q
-            || (tag_len == 1 && !tag_low.is_ascii() && q.contains(&tag_low))
-            || (tag_len >= 2 && q.contains(&tag_low))
-            || (q_len >= 2 && tag_low.contains(&q));
-        if matched {
-            if pol > 0 {
-                pos.insert(aid);
-            } else if pol < 0 {
-                rej.insert(aid);
-            }
-        }
-    }
-    Ok((pos, rej))
-}
-
 fn fts_rank_ids(
     conn: &Connection,
     library_id: &str,
@@ -304,7 +272,7 @@ fn fts_rank_ids(
          WHERE {} ORDER BY bm25(fts_asset_search, 0.0, 10.0, 6.0, 4.0, 5.0, 8.0) ASC LIMIT {l_ph}",
         clauses.join(" AND ")
     );
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let raw_ids = stmt
         .query_map(params_from_iter(values), |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -331,13 +299,12 @@ fn filter_eligible_ids(
         return Ok(HashSet::new());
     }
     let (mut clauses, mut values) = build_filter_clauses(library_id, filters);
-    let phs: Vec<String> = candidates
-        .iter()
-        .map(|(id, _)| push_param(&mut values, SqlValue::Text(id.clone())))
-        .collect();
-    clauses.push(format!("a.asset_id IN ({})", phs.join(",")));
+    let ids: Vec<&str> = candidates.iter().map(|(id, _)| id.as_str()).collect();
+    let ids_json = serde_json::to_string(&ids)?;
+    let j_ph = push_param(&mut values, SqlValue::Text(ids_json));
+    clauses.push(format!("a.asset_id IN (SELECT value FROM json_each({j_ph}))"));
     let sql = format!("SELECT a.asset_id FROM logical_assets a WHERE {}", clauses.join(" AND "));
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let set = stmt
         .query_map(params_from_iter(values), |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<HashSet<_>>>()?;
@@ -355,21 +322,18 @@ fn hydrate_assets_in_order(
         return Ok(Vec::new());
     }
     // Recheck library/visibility at hydration; a WAL writer may change them after ranking.
-    let mut values = vec![SqlValue::Text(library_id.to_string())];
-    let phs: Vec<String> = ranked
-        .iter()
-        .map(|(id, _)| push_param(&mut values, SqlValue::Text(id.clone())))
-        .collect();
+    let ids: Vec<&str> = ranked.iter().map(|(id, _)| id.as_str()).collect();
+    let ids_json = serde_json::to_string(&ids)?;
     let sql = format!(
         "SELECT {ASSET_COLS} FROM logical_assets a {ASSET_JOIN}
          WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}
-           AND a.asset_id IN ({}) GROUP BY a.asset_id",
-        phs.join(",")
+           AND a.asset_id IN (SELECT value FROM json_each(?2))
+         GROUP BY a.asset_id"
     );
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let mut map: HashMap<String, Value> = HashMap::new();
     let mut video_ids: Vec<String> = Vec::new();
-    let mut rows = stmt.query(params_from_iter(values))?;
+    let mut rows = stmt.query(rusqlite::params![library_id, ids_json])?;
     while let Some(row) = rows.next()? {
         let item = asset_json_from_row(row)?;
         if let Some(id) = item["asset_id"].as_str().map(str::to_string) {
@@ -381,26 +345,19 @@ fn hydrate_assets_in_order(
     }
     if !video_ids.is_empty() {
         let mut video_hits = batch_load_video_matches(conn, library_id, &video_ids, query);
+        let missing_ids: Vec<String> = video_ids
+            .iter()
+            .filter(|id| !video_hits.contains_key(*id))
+            .cloned()
+            .collect();
+        if !missing_ids.is_empty() {
+            if let Some(qvec) = query_vec {
+                let sem_hits = batch_semantic_video_fallback(conn, library_id, &missing_ids, qvec);
+                video_hits.extend(sem_hits);
+            }
+        }
         for id in video_ids {
-            let matched = video_hits.remove(&id).or_else(|| {
-                #[cfg(target_os = "macos")]
-                if let Some(qvec) = query_vec {
-                    if let Ok(Some((s, e, score))) =
-                        crate::video_analysis::best_matching_segment(conn, &id, qvec)
-                    {
-                        if e >= s && score.is_finite() {
-                            return Some((
-                                serde_json::json!({ "start_ms": s, "end_ms": e, "source": "video_semantic", "score": (score * 1000.0).round() / 1000.0 }),
-                                vec![serde_json::json!({ "start_ms": s, "end_ms": e, "seek_ms": s, "source": "video_semantic" })],
-                            ));
-                        }
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                let _ = query_vec;
-                None
-            });
-            if let (Some((primary, jumps)), Some(obj)) = (matched, map.get_mut(&id).and_then(Value::as_object_mut)) {
+            if let (Some((primary, jumps)), Some(obj)) = (video_hits.remove(&id), map.get_mut(&id).and_then(Value::as_object_mut)) {
                 obj.insert("matched_segment".into(), primary);
                 obj.insert("matched_segments".into(), Value::Array(jumps));
             }
@@ -418,6 +375,78 @@ fn hydrate_assets_in_order(
         .collect();
     attach_primary_abs_paths(conn, &mut items)?;
     Ok(items)
+}
+
+fn batch_semantic_video_fallback(
+    conn: &Connection,
+    library_id: &str,
+    video_ids: &[String],
+    qvec: &[f32],
+) -> HashMap<String, (Value, Vec<Value>)> {
+    const MIN_SEG_SCORE: f32 = 0.045;
+    let mut out = HashMap::new();
+    if video_ids.is_empty() || qvec.is_empty() {
+        return out;
+    }
+    let best_by_id: HashMap<String, (u64, u64, f32)> = if let Some(cached) =
+        crate::video_segment_vectors::best_cached_segments_for_lib_batch(
+            conn, library_id, video_ids, qvec, MIN_SEG_SCORE,
+        ) {
+        cached
+            .into_iter()
+            .map(|(k, v)| (k, (v.start_ms, v.end_ms, v.score)))
+            .collect()
+    } else {
+        let mut best: HashMap<String, (u64, u64, f32)> = HashMap::new();
+        let Ok(ids_json) = serde_json::to_string(video_ids) else {
+            return out;
+        };
+        if let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT s.asset_id, s.start_ms, s.end_ms, s.vector_blob
+             FROM analysis_video_segments s
+             JOIN logical_assets a ON a.asset_id = s.asset_id
+             WHERE s.asset_id IN (SELECT value FROM json_each(?1))
+               AND a.is_deleted = 0 AND a.vault_state = 'none'
+               AND s.vector_blob IS NOT NULL",
+        ) {
+            if let Ok(mut rows) = stmt.query([ids_json]) {
+                while let Ok(Some(row)) = rows.next() {
+                    let (Ok(aid), Ok(s), Ok(e)) =
+                        (row.get::<_, String>(0), row.get::<_, i64>(1), row.get::<_, i64>(2))
+                    else {
+                        continue;
+                    };
+                    let Some(blob) = row.get_ref(3).ok().and_then(|r| r.as_blob().ok()) else {
+                        continue;
+                    };
+                    let score = crate::siglip2_vectors::dot_product_le_bytes(qvec, blob);
+                    if e >= s && s >= 0 && score.is_finite() && score >= MIN_SEG_SCORE {
+                        let (su, eu) = (s as u64, e as u64);
+                        best.entry(aid)
+                            .and_modify(|cur| {
+                                if score > cur.2 {
+                                    *cur = (su, eu, score);
+                                }
+                            })
+                            .or_insert((su, eu, score));
+                    }
+                }
+            }
+        }
+        best
+    };
+    for (aid, (s, e, score)) in best_by_id {
+        if e >= s && score.is_finite() {
+            out.insert(
+                aid,
+                (
+                    serde_json::json!({ "start_ms": s, "end_ms": e, "source": "video_semantic", "score": (score * 1000.0).round() / 1000.0 }),
+                    vec![serde_json::json!({ "start_ms": s, "end_ms": e, "seek_ms": s, "source": "video_semantic" })],
+                ),
+            );
+        }
+    }
+    out
 }
 
 fn batch_load_video_matches(

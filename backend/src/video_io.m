@@ -13,14 +13,30 @@ static NSURL *videoFileURL(const char *path) {
 
 // 复用现代 macOS 15+/27 loadTracksWithMediaType 异步 API（零废弃告警）
 static NSArray<AVAssetTrack *> *loadTracksSync(AVAsset *asset, AVMediaType mediaType) {
+    __block os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    __block bool timedOut = false;
     __block NSArray<AVAssetTrack *> *result = @[];
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     [asset loadTracksWithMediaType:mediaType completionHandler:^(NSArray<AVAssetTrack *> *tracks, NSError *err) {
-        if (!err && tracks) result = tracks;
-        dispatch_semaphore_signal(sem);
+        bool shouldSignal = false;
+        os_unfair_lock_lock(&lock);
+        if (!timedOut) {
+            if (!err && tracks) result = tracks;
+            shouldSignal = true;
+        }
+        os_unfair_lock_unlock(&lock);
+        if (shouldSignal) dispatch_semaphore_signal(sem);
     }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
-    return result;
+    long waitRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+    NSArray<AVAssetTrack *> *out = @[];
+    os_unfair_lock_lock(&lock);
+    if (waitRes != 0) {
+        timedOut = true;
+    } else {
+        out = result;
+    }
+    os_unfair_lock_unlock(&lock);
+    return out;
 }
 
 static CGImageRef copyFrameSync(AVAssetImageGenerator *gen, CMTime requested, bool *outTimedOut) {

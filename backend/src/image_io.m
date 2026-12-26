@@ -3,12 +3,25 @@
 #import <CoreImage/CoreImage.h>
 
 static NSURL *fileURL(const char *path) {
+    if (!path || !*path) return nil;
     return [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
+}
+
+// 复用单一静态 CIContext（避免每张图新建 Metal 上下文导致进程 RSS 膨胀）
+static CIContext *potags_shared_ci_context(void) {
+    static CIContext *context;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}];
+    });
+    return context;
 }
 
 size_t potags_xmp(const char *path, void *buffer, size_t capacity) {
     @autoreleasepool {
-        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL(path), NULL);
+        NSURL *url = fileURL(path);
+        if (!url) return 0;
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
         if (!src) return 0;
         CGImageMetadataRef metadata = CGImageSourceCopyMetadataAtIndex(src, 0, NULL);
         CFRelease(src);
@@ -23,8 +36,10 @@ size_t potags_xmp(const char *path, void *buffer, size_t capacity) {
 // The two detectors share one oriented preview. Face alignment samples the original.
 bool potags_preview(const char *path, void *buffer, size_t edge, uint32_t *size) {
     @autoreleasepool {
+        NSURL *url = fileURL(path);
+        if (!url) return false;
         NSDictionary *srcOpts = @{(id)kCGImageSourceShouldCache:@NO};
-        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL(path), (__bridge CFDictionaryRef)srcOpts);
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, (__bridge CFDictionaryRef)srcOpts);
         if (!src) return false;
         NSDictionary *options = @{(id)kCGImageSourceShouldCache:@NO,
             (id)kCGImageSourceCreateThumbnailFromImageAlways:@YES,
@@ -51,8 +66,10 @@ bool potags_preview(const char *path, void *buffer, size_t edge, uint32_t *size)
 
 bool potags_image_dimensions(const char *path, uint32_t *size) {
     @autoreleasepool {
+        NSURL *url = fileURL(path);
+        if (!url) return false;
         NSDictionary *srcOpts = @{(id)kCGImageSourceShouldCache:@NO};
-        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL(path), (__bridge CFDictionaryRef)srcOpts);
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, (__bridge CFDictionaryRef)srcOpts);
         if (!src) return false;
         NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, (__bridge CFDictionaryRef)srcOpts));
         CFRelease(src);
@@ -87,7 +104,9 @@ static CGRect clampCropRect(CGRect extent, uint32_t imgHeight, const uint32_t *r
 
 bool potags_crop(const char *path, void *buffer, uint32_t *size, const uint32_t *rect) {
     @autoreleasepool {
-        CIImage *image = [CIImage imageWithContentsOfURL:fileURL(path)
+        NSURL *url = fileURL(path);
+        if (!url) return false;
+        CIImage *image = [CIImage imageWithContentsOfURL:url
             options:@{kCIImageApplyOrientationProperty:@YES}];
         if (!image) return false;
         CGRect extent = image.extent;
@@ -98,9 +117,7 @@ bool potags_crop(const char *path, void *buffer, uint32_t *size, const uint32_t 
         CGRect rawBounds = CGRectZero;
         CGRect bounds = clampCropRect(extent, size[1], rect, &rawBounds);
         if (CGRectIsEmpty(bounds) || CGRectIsNull(bounds)) return false;
-        static CIContext *context;
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{ context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}]; });
+        CIContext *context = potags_shared_ci_context();
         CGImageRef crop = [context createCGImage:image fromRect:bounds];
         if (!crop) return false;
         CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
@@ -122,17 +139,16 @@ bool potags_crop(const char *path, void *buffer, uint32_t *size, const uint32_t 
 
 bool potags_crop_multi(const char *path, uint32_t *size, size_t count, const uint32_t *rects, uint8_t *const *buffers) {
     @autoreleasepool {
-        CIImage *image = [CIImage imageWithContentsOfURL:fileURL(path)
+        NSURL *url = fileURL(path);
+        if (!url) return false;
+        CIImage *image = [CIImage imageWithContentsOfURL:url
             options:@{kCIImageApplyOrientationProperty:@YES}];
         if (!image) return false;
         CGRect extent = image.extent;
         size[0] = extent.size.width;
         size[1] = extent.size.height;
         if (count == 0) return true;
-        // 复用单一静态 CIContext（遵循 Apple CoreImage 最佳实践，避免每张合照新建 Metal 上下文导致进程 RSS 膨胀）
-        static CIContext *context;
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{ context = [CIContext contextWithOptions:@{kCIContextCacheIntermediates:@NO}]; });
+        CIContext *context = potags_shared_ci_context();
         CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
         bool all_ok = true;
         for (size_t i = 0; i < count; i++) {
@@ -166,11 +182,14 @@ bool potags_crop_multi(const char *path, uint32_t *size, size_t count, const uin
 bool potags_write_image_note(const char *src_path, const char *dst_path, const char *note_utf8) {
     @autoreleasepool {
         if (!src_path || !dst_path) return false;
-        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL(src_path), NULL);
+        NSURL *srcURL = fileURL(src_path);
+        NSURL *dstURL = fileURL(dst_path);
+        if (!srcURL || !dstURL) return false;
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)srcURL, NULL);
         if (!src) return false;
         CFStringRef uti = CGImageSourceGetType(src);
         if (!uti) { CFRelease(src); return false; }
-        CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)fileURL(dst_path), uti, 1, NULL);
+        CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)dstURL, uti, 1, NULL);
         if (!dst) { CFRelease(src); return false; }
 
         CGImageMetadataRef existing = CGImageSourceCopyMetadataAtIndex(src, 0, NULL);

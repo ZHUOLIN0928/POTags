@@ -59,18 +59,22 @@ pub fn write_bilingual_objects(
 
 #[cfg(target_os = "macos")]
 impl crate::Engine {
-    /// 无锁构建并持久化零样本中文词库向量（进程内 OnceLock + SQLite 双级缓存，多库零重复编码）。
+    /// 无锁构建并持久化零样本中文词库向量（进程内 RwLock + SQLite 双级缓存，命中内存缓存时零 SQL 读取）。
     pub(crate) fn load_or_build_lexicon(&self) -> Vec<LexiconEntry> {
+        if let Some(cached) = LEXICON_CACHE
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|v| v.len() == ZERO_SHOT_LEXICON.len())
+        {
+            return cached;
+        }
         let mut existing = self.with_read_conn(load_lexicon_rows).unwrap_or_default();
         if existing.len() == ZERO_SHOT_LEXICON.len() {
             if let Ok(mut guard) = LEXICON_CACHE.write() {
                 *guard = Some(existing.clone());
             }
             return existing;
-        }
-        if let Some(cached) = LEXICON_CACHE.read().ok().and_then(|g| g.clone()) {
-            persist_lexicon_batch(self, &cached);
-            return cached;
         }
         if !siglip2::text_available() {
             return existing;
@@ -100,7 +104,7 @@ impl crate::Engine {
 
 #[cfg(target_os = "macos")]
 fn persist_lexicon_batch(engine: &crate::Engine, entries: &[LexiconEntry]) {
-    let mut db = engine.db.lock().unwrap();
+    let mut db = engine.db_lock();
     let Ok(tx) = db.tx() else { return };
     let now = crate::db::Database::now();
     for (key, label_zh, category, vec) in entries {
@@ -345,4 +349,29 @@ pub fn rebuild_asset_tags_fts(conn: &Connection, asset_id: &str) -> Result<()> {
         crate::db::fts_upsert_rowid(conn, asset_id, conn.last_insert_rowid())?;
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexicon_cache_hit_skips_sqlite_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::open(dir.path().join("lex.sqlite")).unwrap();
+        let fake_lexicon: Vec<LexiconEntry> = ZERO_SHOT_LEXICON
+            .iter()
+            .map(|&(k, zh, cat, _)| (k.to_string(), zh.to_string(), cat.to_string(), vec![0.1f32; 4]))
+            .collect();
+        {
+            let mut guard = LEXICON_CACHE.write().unwrap();
+            *guard = Some(fake_lexicon.clone());
+        }
+        // Drop the table to prove load_or_build_lexicon does not query SQLite when LEXICON_CACHE is warm.
+        engine.db_lock().conn.execute("DROP TABLE analysis_tag_lexicon", []).unwrap();
+        let loaded = engine.load_or_build_lexicon();
+        assert_eq!(loaded.len(), ZERO_SHOT_LEXICON.len());
+        assert_eq!(loaded[0].0, fake_lexicon[0].0);
+        clear_lexicon_cache();
+    }
 }

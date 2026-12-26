@@ -55,14 +55,15 @@ fn vault_isolation_enforced_across_merge_and_export() {
         .unwrap();
     drop(conn_b);
 
-    // Merge B into A -> deduped asset in A MUST be upgraded to encrypted_vault
+    // Merge B into A -> vaulted source assets MUST be skipped (A's plaintext stays intact)
     let merged = eng_a
         .merge(LibraryMergeParams {
             target_library_id: lib_a.clone(),
             source_library_db_path: db_b_path.to_string_lossy().into(),
         })
         .unwrap();
-    assert_eq!(merged["deduped_assets"], 1);
+    assert_eq!(merged["deduped_assets"], 0);
+    assert_eq!(merged["imported_assets"], 0);
 
     let conn_a = Connection::open(&db_a_path).unwrap();
     let (asset_id, vault_state): (String, String) = conn_a
@@ -72,7 +73,13 @@ fn vault_isolation_enforced_across_merge_and_export() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(vault_state, "encrypted_vault");
+    assert_eq!(vault_state, "none");
+
+    // Directly mark A's asset as encrypted_vault in A's DB -> export MUST fail with VAULT_LOCKED (-32004)
+    conn_a
+        .execute("UPDATE logical_assets SET vault_state = 'encrypted_vault'", [])
+        .unwrap();
+    drop(conn_a);
 
     // Export of vaulted asset MUST fail with VAULT_LOCKED (-32004)
     let resp = dispatch(
@@ -493,6 +500,17 @@ fn scheduler_completes_mixed_stub_video_vault_and_cross_column_fts_works() {
             assert_eq!(job["status"], "queued");
             assert_eq!(job["processed_items"], 0);
             assert_eq!(job["total_items"], 2);
+            continue;
+        }
+        // Undecodable stub video ("fake-video-bytes") must settle terminally into "failed"
+        // without stalling in "queued"/"running" or triggering an infinite retry loop.
+        if job["job_type"].as_str() == Some("video_timeline") {
+            #[cfg(target_os = "macos")]
+            {
+                assert_eq!(job["status"], "failed");
+                assert_eq!(job["total_items"], 1);
+                assert_eq!(job["failed_items"], 1);
+            }
             continue;
         }
         assert_eq!(

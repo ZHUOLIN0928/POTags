@@ -30,6 +30,46 @@ pub(crate) fn persist_analyzed_video_with_faces(
     face_models: &mut Option<Vec<crate::face_model::IdentityModel>>,
     now: &str,
 ) -> Result<Value> {
+    if data.siglip_only {
+        for (idx, seg) in data.segments.iter().enumerate() {
+            let Some(blob) = seg.embedding.as_deref().map(siglip2::encode_f32_blob) else { continue };
+            let updated = tx.execute(
+                "UPDATE analysis_video_segments SET vector_blob = ?1, updated_at = ?2
+                 WHERE asset_id = ?3 AND segment_idx = ?4",
+                params![blob, now, asset_id, idx as i64],
+            )?;
+            if updated == 0 {
+                tx.execute(
+                    "INSERT INTO analysis_video_segments(
+                        asset_id, segment_idx, library_id, start_ms, end_ms, keyframe_ms,
+                        sharpness_score, has_audio_activity, ocr_text, objects_json, vector_blob, updated_at
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, '', '[]', ?8, ?9)",
+                    params![
+                        asset_id, idx as i64, library_id, seg.start_ms as i64, seg.end_ms as i64,
+                        seg.keyframe_ms as i64, seg.sharpness_score as f64, blob, now
+                    ],
+                )?;
+            }
+        }
+        if let Some(ref vec) = data.mean_embedding {
+            siglip2::persist_semantic_vector(tx, library_id, asset_id, vec, now)?;
+            if let Ok(lexicon) = crate::semantic_tags::load_lexicon_rows(tx) {
+                if !lexicon.is_empty() {
+                    let _ = crate::semantic_tags::infer_and_persist_auto_tags(
+                        tx, library_id, asset_id, vec, &lexicon, now,
+                    );
+                }
+            }
+        }
+        let sem_status = if data.mean_embedding.is_some() { "done" } else { "failed" };
+        tx.execute(
+            "INSERT OR REPLACE INTO analysis_capability_state(asset_id, capability, model_version, status, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![asset_id, CAP_VIDEO_SIGLIP2.0, CAP_VIDEO_SIGLIP2.1, sem_status, now],
+        )?;
+        advance_job(tx, library_id, "semantic_embed", data.mean_embedding.is_none(), now)?;
+        return Ok(json!({ "siglip_backfill": true, "segments": data.segments.len() }));
+    }
     tx.execute(
         "UPDATE logical_assets
          SET duration_ms = ?1, width = COALESCE(width, ?2), height = COALESCE(height, ?3), updated_at = ?4

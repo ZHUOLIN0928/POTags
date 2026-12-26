@@ -1,49 +1,56 @@
+mod lanes;
+
+pub(crate) use lanes::reset_scan_resume_throttle;
+
 use crate::{
     db::Database,
     engine::uuid,
-    model_lifecycle::{
-        configured_model_ttl, plan_for_policy, runtime_performance_config, sample_system_metrics,
-        unload_idle_models,
-    },
+    model_lifecycle::runtime_performance_config,
     pipeline::PipelineResult,
-    scanner, thumbnails, Engine,
+    thumbnails, Engine,
 };
-use std::sync::{atomic::{AtomicU64, Ordering}, Mutex, OnceLock};
-use std::time::{Duration, Instant};
-
-static SCHED_TICK_SEQ: AtomicU64 = AtomicU64::new(0);
-static LAST_SCAN_RESUME: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-const SCAN_RESUME_INTERVAL: Duration = Duration::from_secs(30);
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::json;
 use std::path::PathBuf;
 
-const THUMB_PENDING_SQL: &str = "SELECT a.asset_id, r.abs_path, f.rel_path FROM logical_assets a
+const THUMB_PENDING_BASE: &str = "SELECT a.asset_id, r.abs_path, f.rel_path FROM logical_assets a
     JOIN file_instances f ON f.asset_id = a.asset_id
     JOIN watch_roots r ON r.root_id = f.watch_root_id
     WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
-      AND a.vault_state = 'none' AND a.is_deleted = 0 AND a.thumb_rel_path IS NULL
-    ORDER BY COALESCE(a.captured_at, a.imported_at) DESC, a.asset_id DESC LIMIT ?2";
+      AND a.vault_state = 'none' AND a.is_deleted = 0 AND a.thumb_rel_path IS NULL";
 
 impl Engine {
     pub fn run_hash_batch(&self, library_id: &str, max: usize) -> Result<usize> {
-        let sql = "SELECT f.file_id, r.abs_path, f.rel_path FROM file_instances f
-                   JOIN watch_roots r ON r.root_id = f.watch_root_id
-                   WHERE f.hash_state = 'pending' AND r.is_online = 1 AND r.library_id = ?1
-                   ORDER BY f.byte_size ASC, f.created_at ASC LIMIT ?2";
-        let files = self.with_read_conn(|conn| pending_asset_paths(conn, sql, library_id, max))?;
+        let base = "SELECT f.file_id, r.abs_path, f.rel_path FROM file_instances f
+            JOIN watch_roots r ON r.root_id = f.watch_root_id
+            JOIN logical_assets a ON a.asset_id = f.asset_id
+            WHERE f.hash_state = 'pending' AND r.is_online = 1 AND r.library_id = ?1";
+        let files = self.with_read_conn(|conn| {
+            crate::video_pending::pending_paths_with_priority(
+                conn,
+                base,
+                "f.asset_id",
+                "COALESCE(a.captured_at, a.imported_at) DESC, f.byte_size ASC",
+                library_id,
+                max,
+            )
+        })?;
         if files.is_empty() {
             return Ok(0);
         }
         let workers = runtime_performance_config().worker_concurrency.clamp(1, 8).min(files.len());
         let computed = run_parallel(&files, workers, |(_, path)| {
-            (scanner::full_blake3(path), crate::payload_hash::payload_blake3(path).ok())
+            match crate::payload_hash::hash_file_both(path) {
+                Ok((h, ph)) => (Ok(h), ph),
+                Err(e) => (Err(e), None),
+            }
         });
-        let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut db = self.db_lock();
         let tx = db.tx()?;
         let now = Database::now();
         let mut promoted_vault = false;
+        let mut processed = 0usize;
         for (file_id, (hash, payload)) in computed {
             let Some((old, role)) = tx
                 .query_row(
@@ -81,6 +88,10 @@ impl Engine {
             if role == "primary" {
                 advance_job(&tx, library_id, "blake3_hash", failed, &now)?;
             }
+            processed += 1;
+        }
+        if processed > 0 {
+            let _ = crate::video_pending::prune_priority_queue_in_tx(&tx, library_id);
         }
         tx.commit()?;
         if promoted_vault {
@@ -94,7 +105,16 @@ impl Engine {
         if db_path.as_os_str() == ":memory:" {
             return Ok(0);
         }
-        let pending = self.with_read_conn(|conn| pending_asset_paths(conn, THUMB_PENDING_SQL, library_id, max))?;
+        let pending = self.with_read_conn(|conn| {
+            crate::video_pending::pending_paths_with_priority(
+                conn,
+                THUMB_PENDING_BASE,
+                "a.asset_id",
+                "COALESCE(a.captured_at, a.imported_at) DESC, a.asset_id DESC",
+                library_id,
+                max,
+            )
+        })?;
         if pending.is_empty() {
             return Ok(0);
         }
@@ -103,7 +123,7 @@ impl Engine {
             thumbnails::generate_offline_thumbnail(&db_path, aid, src)
         });
         let processed = results.len();
-        let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut db = self.db_lock();
         let tx = db.tx()?;
         let now = Database::now();
         for (asset_id, result) in results {
@@ -151,154 +171,15 @@ impl Engine {
                 advance_job(&tx, library_id, "thumbnail_gen", is_err, &now)?;
             }
         }
+        if processed > 0 {
+            let _ = crate::video_pending::prune_priority_queue_in_tx(&tx, library_id);
+        }
         tx.commit()?;
         Ok(processed)
     }
 
-    /// 供测试与前台显式触发：无视空闲窗口，直接执行一轮完整调度。
-    pub fn run_scheduler_once(&self) -> Result<usize> {
-        Ok(self.run_scheduler_inner(true)?.0)
-    }
-
-    /// 供 `potagsd` 后台常驻循环调用：严格遵守 4 档策略（`paused` / `idle_only` / `auto` / `immediate`）与自适应节流。
-    pub fn run_scheduler_background_tick(&self) -> Result<usize> {
-        Ok(self.run_scheduler_background_tick_adaptive()?.0)
-    }
-
-    pub fn run_scheduler_background_tick_adaptive(&self) -> Result<(usize, u64)> {
-        // 模型是否闲置与全库是否有任务无关：大量缩略图、哈希或失败重试
-        // 不应让早已不用的推理会话永久驻留。
-        let result = self.run_scheduler_inner(false);
-        if let Some(ttl) = configured_model_ttl() {
-            unload_idle_models(ttl);
-        }
-        result
-    }
-
-    fn run_scheduler_inner(&self, ignore_idle_gate: bool) -> Result<(usize, u64)> {
-        let libs: Vec<(String, String)> = self.with_read_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT l.library_id,
-                        COALESCE(
-                            (SELECT p.policy FROM analysis_library_policy p WHERE p.library_id = l.library_id),
-                            CASE WHEN EXISTS(
-                                SELECT 1 FROM background_jobs j
-                                WHERE j.library_id = l.library_id
-                                  AND j.status IN ('queued', 'running')
-                                  AND j.schedule_policy = 'immediate'
-                            ) THEN 'immediate' ELSE 'idle_only' END
-                        ) AS effective_policy
-                 FROM libraries l
-                 WHERE l.merge_state = 'active'
-                 ORDER BY CASE effective_policy WHEN 'immediate' THEN 0 WHEN 'auto' THEN 1 ELSE 2 END,
-                          l.library_id",
-            )?;
-            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
-
-        // 首轮立即检查，之后每 30s 最多续跑一次中断的扫盘断点，避免每秒执行 4 表 JSON JOIN
-        let should_resume = {
-            let mut last = LAST_SCAN_RESUME.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
-            if last.is_none_or(|t| t.elapsed() >= SCAN_RESUME_INTERVAL) {
-                *last = Some(Instant::now());
-                true
-            } else {
-                false
-            }
-        };
-        if should_resume {
-            let _ = crate::job_checkpoints::resume_interrupted_scans(self);
-        }
-
-        let metrics = sample_system_metrics();
-        let tick_seq = SCHED_TICK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut processed = 0usize;
-        let mut min_sleep_ms: Option<u64> = None;
-        let mut relieved = false;
-
-        for (id, policy) in libs {
-            if policy == "paused" {
-                continue;
-            }
-            let paused_types: std::collections::HashSet<String> = self.with_read_conn(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT DISTINCT job_type FROM background_jobs WHERE library_id = ?1 AND status = 'paused'",
-                )?;
-                let rows = stmt
-                    .query_map([&id], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
-                Ok(rows)
-            })?;
-            let plan = plan_for_policy(&policy, metrics, tick_seq, ignore_idle_gate);
-            min_sleep_ms = Some(min_sleep_ms.map_or(plan.sleep_ms, |ms| ms.min(plan.sleep_ms)));
-            if plan.relieve_memory && !relieved {
-                unload_idle_models(std::time::Duration::from_secs(10));
-                relieved = true;
-            }
-            if plan.hash_batch > 0 && !paused_types.contains("blake3_hash") {
-                processed += self.run_hash_batch(&id, plan.hash_batch)?;
-            }
-            if plan.thumb_batch > 0 && !paused_types.contains("thumbnail_gen") {
-                processed += self.run_thumbnail_batch(&id, plan.thumb_batch)?;
-            }
-
-            if plan.image_batch > 0 {
-                #[cfg(target_os = "macos")]
-                {
-                    processed += self.run_image_analysis_batch_filtered(&id, plan.image_batch, &paused_types)?;
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    processed += self.run_image_analysis_batch(&id, plan.image_batch)?;
-                }
-            }
-            #[cfg(target_os = "macos")]
-            if plan.video_batch > 0 && !(paused_types.contains("ocr_extract") && paused_types.contains("semantic_embed")) {
-                processed += self.run_video_analysis_batch(&id, plan.video_batch)?;
-            }
-
-            // 空闲态先通过 WAL 读池确认是否存在待收敛的 queued/running 任务，彻底避免空转时抢占全局写锁
-            let has_active_jobs = self
-                .with_read_conn(|conn| {
-                    Ok(conn
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM background_jobs WHERE library_id = ?1 AND status IN ('queued', 'running'))",
-                            [&id],
-                            |r| r.get::<_, i64>(0),
-                        )
-                        .unwrap_or(0)
-                        != 0)
-                })
-                .unwrap_or(true);
-            if has_active_jobs {
-                let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
-                let now = Database::now();
-                complete_job_if_empty(
-                    &db.conn,
-                    &id,
-                    "blake3_hash",
-                    "SELECT 1 FROM file_instances f JOIN watch_roots r ON r.root_id = f.watch_root_id WHERE r.library_id = ?2 AND f.hash_state = 'pending'",
-                    &now,
-                )?;
-                if db.path.as_os_str() != ":memory:" {
-                    complete_job_if_empty(
-                        &db.conn,
-                        &id,
-                        "thumbnail_gen",
-                        "SELECT 1 FROM logical_assets a JOIN file_instances f ON f.asset_id = a.asset_id JOIN watch_roots r ON r.root_id = f.watch_root_id WHERE r.library_id = ?2 AND r.is_online = 1 AND f.role = 'primary' AND a.vault_state = 'none' AND a.is_deleted = 0 AND a.thumb_rel_path IS NULL",
-                        &now,
-                    )?;
-                }
-                #[cfg(target_os = "macos")]
-                crate::scheduler_analysis::complete_analysis_jobs_if_empty(&db.conn, &id, &now)?;
-            }
-        }
-        Ok((processed, min_sleep_ms.unwrap_or(1000)))
-    }
-
     pub fn persist_pipeline_result(&self, asset_id: &str, result: &PipelineResult) -> Result<usize> {
-        let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut db = self.db_lock();
         let tx = db.tx()?;
         if !asset_is_active(&tx, asset_id)? {
             return Ok(0);

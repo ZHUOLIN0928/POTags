@@ -121,11 +121,14 @@ impl Snapshot {
                 hash,
             });
         }
-        let primary = parts.iter().find(|p| p.role == "primary").unwrap();
+        let primary = parts
+            .iter()
+            .find(|p| p.role == "primary")
+            .ok_or_else(|| anyhow!("组合原片索引不完整"))?;
         let stem: String = Path::new(&primary.name)
             .file_stem()
-            .unwrap()
-            .to_string_lossy()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "asset".to_string())
             .chars()
             .take(40)
             .collect();

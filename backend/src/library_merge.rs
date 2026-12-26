@@ -41,7 +41,7 @@ impl Engine {
         let mut sigs_by = group_by_asset(query_rows(&src, "SELECT * FROM asset_signals", &[])?);
         let mut fts_by = group_by_asset(query_rows(&src, "SELECT * FROM fts_asset_search", &[])?);
         let src_roots = query_rows(&src, "SELECT * FROM watch_roots", &[])?;
-        let src_assets = query_rows(&src, "SELECT * FROM logical_assets WHERE is_deleted = 0", &[])?;
+        let src_assets = query_rows(&src, "SELECT * FROM logical_assets WHERE is_deleted = 0 AND vault_state = 'none'", &[])?;
         let src_albums = query_rows(&src, "SELECT * FROM albums", &[])?;
         let src_links = query_rows(&src, "SELECT * FROM album_assets", &[])?;
         drop(src);
@@ -74,24 +74,13 @@ impl Engine {
 
         let (mut imported, mut deduped, mut id_map) = (0i64, 0i64, HashMap::new());
         let (mut new_assets, mut all_files, mut all_sigs) = (Vec::new(), Vec::new(), Vec::new());
-        let mut vault_changed = false;
         for mut asset in src_assets {
             let src_id = str_val(&asset, "asset_id").to_string();
-            let src_vaulted = str_val(&asset, "vault_state") == "encrypted_vault";
             let mut files = files_by.remove(&src_id).unwrap_or_default();
             let mut sigs = sigs_by.remove(&src_id).unwrap_or_default();
             let tags_text = collect_tags_text(fts_by.remove(&src_id));
             let target_id = if let Some(canon) = find_duplicate(&tx, &src_id, &files)? {
                 deduped += 1;
-                if src_vaulted {
-                    tx.prepare_cached(
-                        "UPDATE logical_assets SET vault_state = 'encrypted_vault', thumb_rel_path = NULL, updated_at = ?1
-                         WHERE asset_id = ?2",
-                    )?
-                    .execute(params![now, canon])?;
-                    crate::db::fts_delete_asset(&tx, &canon)?;
-                    vault_changed = true;
-                }
                 if src_id != canon {
                     tx.prepare_cached(
                         "INSERT OR IGNORE INTO asset_id_aliases(old_asset_id, canonical_asset_id, reason, created_at)
@@ -123,9 +112,6 @@ impl Engine {
         insert_rows(&tx, "asset_signals", all_sigs, None)?;
         restore_albums(&tx, &src_lib, src_albums, src_links, &id_map)?;
         tx.commit()?;
-        if vault_changed {
-            crate::siglip2_vectors::clear_vector_cache();
-        }
         Ok(json!({
             "attached_library_id": src_lib,
             "imported_assets": imported,
@@ -211,6 +197,18 @@ impl Engine {
              WHERE library_id = ?1 OR asset_id IN (SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1)",
             "DELETE FROM analysis_user_tags
              WHERE asset_id IN (SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1)",
+            "DELETE FROM analysis_capability_state
+             WHERE asset_id IN (SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1)",
+            "DELETE FROM analysis_payload_hashes
+             WHERE asset_id IN (SELECT asset_id FROM logical_assets WHERE origin_library_id = ?1)",
+            "DELETE FROM analysis_personal_concepts WHERE library_id = ?1",
+            "DELETE FROM analysis_library_policy WHERE library_id = ?1",
+            "DELETE FROM background_jobs WHERE library_id = ?1",
+            "DELETE FROM job_checkpoints WHERE library_id = ?1",
+            "DELETE FROM export_manifests WHERE library_id = ?1",
+            "DELETE FROM resumable_export_items
+             WHERE export_id IN (SELECT export_id FROM resumable_exports WHERE library_id = ?1)",
+            "DELETE FROM resumable_exports WHERE library_id = ?1",
             "DELETE FROM file_instances
              WHERE watch_root_id IN (SELECT root_id FROM watch_roots WHERE library_id = ?1)",
             "DELETE FROM watch_roots WHERE library_id = ?1",

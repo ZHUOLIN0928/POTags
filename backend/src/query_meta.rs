@@ -12,21 +12,42 @@ impl Engine {
     pub fn albums(&self, p: AlbumsListParams) -> Result<Value> {
         self.with_read_conn(|conn| {
             ensure_library_conn(conn, &p.library_id)?;
+            let has_offline_root: bool = conn
+                .query_row("SELECT EXISTS(SELECT 1 FROM watch_roots WHERE is_online = 0)", [], |r| r.get(0))
+                .unwrap_or(true);
+            let online_pred = if !has_offline_root {
+                "EXISTS (SELECT 1 FROM file_instances fi WHERE fi.asset_id = a.asset_id)"
+            } else {
+                ONLINE_SQL
+            };
+            let la_online_pred = if !has_offline_root {
+                "EXISTS (SELECT 1 FROM file_instances fi WHERE fi.asset_id = la.asset_id)"
+            } else {
+                "EXISTS (SELECT 1 FROM file_instances fi JOIN watch_roots wr ON wr.root_id = fi.watch_root_id WHERE fi.asset_id = la.asset_id AND wr.is_online = 1)"
+            };
 
-            // 1. 单次聚合扫描完成 6 个核心 logical_assets 智能相簿计数，避免 6 轮重复全表扫描
+            // 1. 单次聚合扫描完成 6 个核心智能相簿 + 离线原片计数
             let core_sql = format!(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN a.media_kind IN ('photo', 'live_photo') THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN a.media_kind = 'video' THEN 1 ELSE 0 END), 0), COUNT(*),
-                    COALESCE(SUM(CASE WHEN a.ai_provenance_kind IN ('camera_original', 'c2pa_verified') THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN a.ai_provenance_kind IN ('ai_generated', 'ai_assisted') THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN a.is_favorite = 1 THEN 1 ELSE 0 END), 0)
-                 FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {ONLINE_SQL}"
+                "WITH scoped AS (
+                    SELECT a.media_kind, a.ai_provenance_kind, a.is_favorite, ({online_pred}) AS is_on
+                    FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE}
+                 )
+                 SELECT
+                    COALESCE(SUM(CASE WHEN is_on = 1 AND media_kind IN ('photo', 'live_photo') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_on = 1 AND media_kind = 'video' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_on = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_on = 1 AND ai_provenance_kind IN ('camera_original', 'c2pa_verified') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_on = 1 AND ai_provenance_kind IN ('ai_generated', 'ai_assisted') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_on = 1 AND is_favorite = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_on = 0 THEN 1 ELSE 0 END), 0)
+                 FROM scoped"
             );
-            let (c_photos, c_videos, c_recent, c_cam, c_ai, c_fav): (i64, i64, i64, i64, i64, i64) =
-                conn.query_row(&core_sql, [&p.library_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+            let (c_photos, c_videos, c_recent, c_cam, c_ai, c_fav, c_offline): (i64, i64, i64, i64, i64, i64, i64) =
+                conn.query_row(&core_sql, [&p.library_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                })?;
 
-            // 2. 利用覆盖索引单次聚合完成信号类统计（重复/模糊/票据证件/待检私密/OCR/离线）
+            // 2. 利用覆盖索引与部分索引完成信号类统计
             let has_fp: i64 = conn
                 .query_row("SELECT EXISTS(SELECT 1 FROM analysis_media_fingerprints WHERE library_id = ?1 LIMIT 1)", [&p.library_id], |r| r.get(0))
                 .unwrap_or(0);
@@ -35,49 +56,40 @@ impl Engine {
                     &format!("SELECT COALESCE(SUM(CASE WHEN fp.dup_group_id IS NOT NULL THEN 1 ELSE 0 END), 0),
                                      COALESCE(SUM(CASE WHEN fp.is_blurry = 1 THEN 1 ELSE 0 END), 0)
                               FROM analysis_media_fingerprints fp JOIN logical_assets a ON a.asset_id = fp.asset_id
-                              WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {ONLINE_SQL}"),
+                              WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {online_pred}"),
                     [&p.library_id], |r| Ok((r.get(0)?, r.get(1)?)),
                 )?
             } else {
                 let count_pred = |pred: &str| -> Result<i64> {
                     Ok(conn.query_row(
-                        &format!("SELECT COUNT(*) FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {ONLINE_SQL} AND ({pred})"),
+                        &format!("SELECT COUNT(*) FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {online_pred} AND ({pred})"),
                         [&p.library_id], |r| r.get(0),
                     )?)
                 };
                 (count_pred(SMART_ALBUMS[8].3)?, count_pred(SMART_ALBUMS[9].3)?)
             };
-            let (c_docs, c_priv): (i64, i64) = conn.query_row(
-                &format!("SELECT COALESCE(SUM(CASE WHEN json_extract(s.payload_json, '$.is_document_or_receipt') = 1 THEN 1 ELSE 0 END), 0),
-                                 COALESCE(SUM(CASE WHEN json_extract(s.payload_json, '$.suggest_vault') = 1 THEN 1 ELSE 0 END), 0)
-                          FROM asset_signals s JOIN logical_assets a ON a.asset_id = s.asset_id
-                          WHERE s.extractor_name = 'potags_privacy_guard' AND a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {ONLINE_SQL}"),
-                [&p.library_id], |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let c_ocr: i64 = conn.query_row(
-                &format!("SELECT COUNT(DISTINCT s.asset_id) FROM asset_signals s JOIN logical_assets a ON a.asset_id = s.asset_id
-                          WHERE s.signal_type = 'ocr_text' AND length(trim(coalesce(s.text_summary, ''))) > 0
-                            AND a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {ONLINE_SQL}"),
-                [&p.library_id], |r| r.get(0),
-            )?;
-            let c_offline: i64 = conn.query_row(
-                &format!("SELECT COUNT(*) FROM logical_assets a WHERE a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND ({})", SMART_ALBUMS[6].3),
-                [&p.library_id], |r| r.get(0),
-            )?;
-            let counts = [c_photos, c_videos, c_recent, c_cam, c_ai, c_ocr, c_offline, c_fav, c_dup, c_blur, c_docs, c_priv];
+            let count_signal = |sig_pred: &str| -> Result<i64> {
+                Ok(conn.query_row(
+                    &format!("SELECT COUNT(DISTINCT s.asset_id) FROM asset_signals s
+                              JOIN logical_assets a ON a.asset_id = s.asset_id
+                              WHERE {sig_pred} AND a.is_deleted = 0 AND a.vault_state = 'none' AND {LIBRARY_SCOPE} AND {online_pred}"),
+                    [&p.library_id], |r| r.get(0),
+                )?)
+            };
+            let c_docs = count_signal("s.extractor_name = 'potags_privacy_guard' AND json_extract(s.payload_json, '$.is_document_or_receipt') = 1")?;
+            let c_priv = count_signal("s.extractor_name = 'potags_privacy_guard' AND json_extract(s.payload_json, '$.suggest_vault') = 1")?;
+            let c_qr = count_signal("s.extractor_name = 'apple_vision_qr' AND json_extract(s.payload_json, '$.has_qr_code') = 1")?;
+            let c_ocr = count_signal("s.signal_type = 'ocr_text' AND length(trim(coalesce(s.text_summary, ''))) > 0")?;
+            let counts = [c_photos, c_videos, c_recent, c_cam, c_ai, c_ocr, c_offline, c_fav, c_dup, c_blur, c_docs, c_priv, c_qr];
             let smart_albums: Vec<Value> = SMART_ALBUMS.iter().zip(counts).map(|((album_id, title, symbol, _), count)| {
                 json!({ "album_id": album_id, "title": title, "album_kind": "smart_category", "system_symbol": symbol, "asset_count": count })
             }).collect();
             let user_sql = format!(
-                "SELECT a.album_id, a.origin_library_id, a.title, a.album_kind,
-                        COUNT(la.asset_id)
+                "SELECT a.album_id, a.origin_library_id, a.title, a.album_kind, COUNT(la.asset_id)
                  FROM albums a
                  LEFT JOIN album_assets aa ON aa.album_id = a.album_id
                  LEFT JOIN logical_assets la
-                   ON la.asset_id = aa.asset_id AND la.is_deleted = 0 AND la.vault_state = 'none'
-                  AND EXISTS (SELECT 1 FROM file_instances fi JOIN watch_roots wr
-                              ON wr.root_id = fi.watch_root_id
-                              WHERE fi.asset_id = la.asset_id AND wr.is_online = 1)
+                   ON la.asset_id = aa.asset_id AND la.is_deleted = 0 AND la.vault_state = 'none' AND {la_online_pred}
                  WHERE {LIBRARY_SCOPE}
                  GROUP BY a.album_id, a.origin_library_id, a.title, a.album_kind, a.sort_order
                  ORDER BY a.sort_order ASC, a.title ASC"
@@ -108,7 +120,7 @@ impl Engine {
             let mut jobs = collect_json(
                 conn,
                 "SELECT job_id, job_type, title, status, schedule_policy, total_items,
-                        processed_items, failed_items, current_item_label, updated_at
+                        processed_items, failed_items, COALESCE(current_item_label, ''), updated_at
                  FROM background_jobs WHERE library_id = ?1 ORDER BY created_at DESC, job_id DESC",
                 [&p.library_id],
                 |r| {
@@ -121,7 +133,7 @@ impl Engine {
                         "total_items": r.get::<_, i64>(5)?,
                         "processed_items": r.get::<_, i64>(6)?,
                         "failed_items": r.get::<_, i64>(7)?,
-                        "current_item_label": r.get::<_, Option<String>>(8)?,
+                        "current_item_label": r.get::<_, String>(8)?,
                         "updated_at": r.get::<_, String>(9)?
                     }))
                 },
@@ -146,6 +158,11 @@ impl Engine {
                 "idle_only".to_string()
             };
             crate::job_checkpoints::reconcile_jobs_with_db_truth(conn, &p.library_id, &global_policy, &mut jobs);
+            if !jobs.iter().any(|j| j["job_type"] == "video_timeline") {
+                if let Some(video_job) = crate::video_pending::synthesize_video_timeline_job(conn, &p.library_id, &global_policy) {
+                    jobs.push(video_job);
+                }
+            }
             let checkpoints = crate::job_checkpoints::list_checkpoints_json(conn, &p.library_id);
             let mut seen_types = std::collections::HashSet::new();
             let mut progress_sum = 0.0;
@@ -162,29 +179,7 @@ impl Engine {
             } else {
                 progress_sum / progress_cnt as f64
             };
-            let mut capability_counts = serde_json::Map::new();
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT c.capability,
-                        COUNT(DISTINCT CASE WHEN c.status = 'done' THEN c.asset_id END),
-                        COUNT(DISTINCT CASE WHEN c.status = 'failed' THEN c.asset_id END)
-                 FROM analysis_capability_state c
-                 WHERE c.asset_id IN (
-                     SELECT a.asset_id FROM logical_assets a
-                     JOIN file_instances f ON f.asset_id = a.asset_id
-                     JOIN watch_roots r ON r.root_id = f.watch_root_id
-                     WHERE r.library_id = ?1 AND r.is_online = 1 AND f.role = 'primary'
-                       AND a.vault_state = 'none' AND a.is_deleted = 0
-                 )
-                 GROUP BY c.capability",
-            ) {
-                if let Ok(rows) = stmt.query_map([&p.library_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-                }) {
-                    for row in rows.flatten() {
-                        capability_counts.insert(row.0, json!({ "done": row.1, "failed": row.2 }));
-                    }
-                }
-            }
+            let capability_counts = crate::job_checkpoints::cached_capability_counts(conn, &p.library_id);
             let metrics = crate::model_lifecycle::sample_system_metrics();
             let auto_tier = crate::model_lifecycle::classify_auto_tier(metrics);
             let prefix = match global_policy.as_str() {
@@ -228,6 +223,7 @@ impl Engine {
                          WHERE library_id = ?2 AND status IN ('queued', 'running')",
                         params![now, p.library_id],
                     )?;
+                    crate::video_pending::set_video_timeline_paused(&db.conn, &p.library_id, true)?;
                     true
                 }
                 "idle_only" | "auto" | "immediate" => {
@@ -243,6 +239,7 @@ impl Engine {
                          WHERE library_id = ?3 AND status IN ('queued', 'running', 'paused')",
                         params![row_policy, now, p.library_id],
                     )?;
+                    crate::video_pending::set_video_timeline_paused(&db.conn, &p.library_id, false)?;
                     false
                 }
                 _ => return Err(anyhow!("INVALID_PARAMS")),
@@ -258,44 +255,20 @@ impl Engine {
     pub fn set_performance_config(&self, p: Value) -> Result<Value> {
         let prev = crate::model_lifecycle::runtime_performance_config();
         let mut cfg = prev;
-        if let Some(v) = p.get("max_memory_mb").and_then(Value::as_u64) {
-            cfg.max_memory_mb = v;
-        }
-        if let Some(v) = p.get("worker_concurrency").and_then(Value::as_u64) {
-            cfg.worker_concurrency = (v as usize).clamp(1, 8);
-        }
-        if let Some(v) = p.get("idle_threshold_secs").and_then(Value::as_f64) {
-            cfg.idle_threshold_secs = v.clamp(3.0, 3600.0);
-        }
-        if let Some(v) = p.get("idle_require_ac_power").and_then(Value::as_bool) {
-            cfg.idle_require_ac_power = v;
-        }
-        if let Some(v) = p.get("idle_max_cpu_pct").and_then(Value::as_f64) {
-            cfg.idle_max_cpu_pct = v.clamp(15.0, 95.0);
-        }
-        if let Some(v) = p.get("model_ttl_secs").and_then(Value::as_u64) {
-            cfg.model_ttl_secs = v;
-        }
-        if let Some(v) = p.get("enable_yolox").and_then(Value::as_bool) {
-            cfg.enable_yolox = v;
-        }
-        if let Some(v) = p.get("enable_faces").and_then(Value::as_bool) {
-            cfg.enable_faces = v;
-        }
-        if let Some(v) = p.get("enable_siglip2").and_then(Value::as_bool) {
-            cfg.enable_siglip2 = v;
-        }
-        if let Some(v) = p.get("enable_nsfw").and_then(Value::as_bool) {
-            cfg.enable_nsfw = v;
-        }
+        if let Some(v) = p.get("max_memory_mb").and_then(Value::as_u64) { cfg.max_memory_mb = v; }
+        if let Some(v) = p.get("worker_concurrency").and_then(Value::as_u64) { cfg.worker_concurrency = (v as usize).clamp(1, 8); }
+        if let Some(v) = p.get("idle_threshold_secs").and_then(Value::as_f64) { cfg.idle_threshold_secs = v.clamp(3.0, 3600.0); }
+        if let Some(v) = p.get("idle_require_ac_power").and_then(Value::as_bool) { cfg.idle_require_ac_power = v; }
+        if let Some(v) = p.get("idle_max_cpu_pct").and_then(Value::as_f64) { cfg.idle_max_cpu_pct = v.clamp(15.0, 95.0); }
+        if let Some(v) = p.get("model_ttl_secs").and_then(Value::as_u64) { cfg.model_ttl_secs = v; }
+        if let Some(v) = p.get("enable_yolox").and_then(Value::as_bool) { cfg.enable_yolox = v; }
+        if let Some(v) = p.get("enable_faces").and_then(Value::as_bool) { cfg.enable_faces = v; }
+        if let Some(v) = p.get("enable_siglip2").and_then(Value::as_bool) { cfg.enable_siglip2 = v; }
+        if let Some(v) = p.get("enable_nsfw").and_then(Value::as_bool) { cfg.enable_nsfw = v; }
         let mut dir_changed = false;
         if let Some(dir_val) = p.get("model_dir").and_then(Value::as_str) {
             let trimmed = dir_val.trim();
-            let next_dir = if trimmed.is_empty() {
-                None
-            } else {
-                Some(std::path::PathBuf::from(trimmed))
-            };
+            let next_dir = (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed));
             dir_changed = crate::model_lifecycle::set_model_dir_override(next_dir);
         }
         let toggles_changed = cfg.enable_yolox != prev.enable_yolox
@@ -323,12 +296,12 @@ impl Engine {
                 );
                 // 若初始化启动时无模型尚未建 semantic_embed 行，则为在线库补建语义任务以便自动回补向量
                 let _ = db.conn.execute(
-                    "INSERT INTO background_jobs(job_id, library_id, job_type, title, status, schedule_policy, total_items, processed_items, failed_items, created_at, updated_at)
+                    "INSERT INTO background_jobs(job_id, library_id, job_type, title, status, schedule_policy, total_items, processed_items, failed_items, current_item_label, created_at, updated_at)
                      SELECT 'job-sem-' || substr(l.library_id, 1, 8), l.library_id, 'semantic_embed', 'SigLIP2 开放语义向量',
                             CASE WHEN COALESCE(p.policy, 'idle_only') = 'paused' THEN 'paused' ELSE 'queued' END,
                             CASE WHEN COALESCE(p.policy, 'idle_only') = 'immediate' THEN 'immediate' ELSE 'idle_only' END,
                             (SELECT COUNT(DISTINCT a.asset_id) FROM logical_assets a WHERE a.origin_library_id = l.library_id AND a.is_deleted = 0 AND a.vault_state = 'none'),
-                            0, 0, ?1, ?1
+                            0, 0, '模型已就绪 · 等待索引', ?1, ?1
                      FROM libraries l
                      LEFT JOIN analysis_library_policy p ON p.library_id = l.library_id
                      WHERE l.merge_state = 'active'
@@ -465,37 +438,11 @@ impl Engine {
         if signal_type == "face_summary" && extractor_name == "user_identity_label" {
             let tx = db.tx()?;
             crate::faces::set_face_identity_label(&tx, &asset_id, &p["payload_json"], &now)?;
-            tx.execute(
-                insert_sql,
-                params![
-                    id,
-                    asset_id,
-                    signal_type,
-                    extractor_name,
-                    extractor_ver,
-                    confidence,
-                    text_summary,
-                    payload,
-                    now
-                ],
-            )?;
+            tx.execute(insert_sql, params![id, asset_id, signal_type, extractor_name, extractor_ver, confidence, text_summary, payload, now])?;
             tx.commit()?;
             return Ok(json!({ "signal_id": id }));
         }
-        db.conn.execute(
-            insert_sql,
-            params![
-                id,
-                asset_id,
-                signal_type,
-                extractor_name,
-                extractor_ver,
-                confidence,
-                text_summary,
-                payload,
-                now
-            ],
-        )?;
+        db.conn.execute(insert_sql, params![id, asset_id, signal_type, extractor_name, extractor_ver, confidence, text_summary, payload, now])?;
         let vault_state: String = db
             .conn
             .query_row(

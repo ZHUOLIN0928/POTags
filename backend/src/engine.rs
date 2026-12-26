@@ -6,10 +6,11 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
+use tokio::sync::{broadcast, Notify};
 
 const READ_POOL_SIZE: usize = 4;
 
@@ -21,6 +22,9 @@ pub struct Engine {
     pub(crate) db_path: Arc<PathBuf>,
     pub(crate) active_scans: Arc<Mutex<HashSet<String>>>,
     pub(crate) started: std::time::Instant,
+    pub(crate) scheduler_notify: Arc<Notify>,
+    pub(crate) event_tx: broadcast::Sender<String>,
+    pub(crate) shutdown: Arc<AtomicBool>,
 }
 
 pub(crate) struct RootScanGuard {
@@ -107,6 +111,7 @@ impl Engine {
             }
         }
         let db_path = Arc::new(db.path.clone());
+        let (event_tx, _) = broadcast::channel(128);
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
             read_pool: Arc::new(readers),
@@ -114,6 +119,9 @@ impl Engine {
             db_path,
             active_scans: Arc::new(Mutex::new(HashSet::new())),
             started: std::time::Instant::now(),
+            scheduler_notify: Arc::new(Notify::new()),
+            event_tx,
+            shutdown: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -124,6 +132,7 @@ impl Engine {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         let db_path = Arc::new(path.clone());
+        let (event_tx, _) = broadcast::channel(128);
         let engine = Self {
             db: Arc::new(Mutex::new(Database { conn, path })),
             read_pool: Arc::new(Vec::new()),
@@ -131,6 +140,9 @@ impl Engine {
             db_path,
             active_scans: Arc::new(Mutex::new(HashSet::new())),
             started: std::time::Instant::now(),
+            scheduler_notify: Arc::new(Notify::new()),
+            event_tx,
+            shutdown: Arc::new(AtomicBool::new(false)),
         };
         engine.db.lock().unwrap_or_else(|e| e.into_inner()).conn.execute_batch(
             "
@@ -163,6 +175,7 @@ impl Engine {
     pub fn memory() -> Result<Self> {
         let db = Database::memory()?;
         let db_path = Arc::new(db.path.clone());
+        let (event_tx, _) = broadcast::channel(128);
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
             read_pool: Arc::new(Vec::new()),
@@ -170,6 +183,9 @@ impl Engine {
             db_path,
             active_scans: Arc::new(Mutex::new(HashSet::new())),
             started: std::time::Instant::now(),
+            scheduler_notify: Arc::new(Notify::new()),
+            event_tx,
+            shutdown: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -213,14 +229,55 @@ impl Engine {
         })
     }
 
+    pub fn notify_scheduler(&self) {
+        self.scheduler_notify.notify_waiters();
+    }
+
+    pub fn scheduler_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.scheduler_notify.notified()
+    }
+
+    pub fn emit_event(&self, method: &str, params: Value) {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        if let Ok(line) = serde_json::to_string(&payload) {
+            let _ = self.event_tx.send(line);
+        }
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    pub fn cleanup_on_shutdown(&self) {
+        let preview_root = crate::vault_ops::vault_preview_root(&self.db_path());
+        if preview_root.is_dir() {
+            let _ = std::fs::remove_dir_all(&preview_root);
+        }
+        let db = self.db_lock();
+        let _ = db.conn.execute_batch("PRAGMA optimize;");
+    }
+
     pub fn system_ping(&self) -> Value {
         let db_path = self.db_path();
+        #[cfg(target_os = "macos")]
+        let coreml_circuit_trips = crate::siglip2::coreml_circuit_trips();
+        #[cfg(not(target_os = "macos"))]
+        let coreml_circuit_trips = 0u64;
         json!({
             "engine_version": concat!("potagsd/", env!("CARGO_PKG_VERSION")),
             "contract_version": "1.0.0",
             "uptime_sec": self.started.elapsed().as_secs(),
             "db_path": db_path.to_string_lossy(),
-            "models_status": crate::model_lifecycle::models_status_json()
+            "models_status": crate::model_lifecycle::models_status_json(),
+            "coreml_circuit_trips": coreml_circuit_trips
         })
     }
 

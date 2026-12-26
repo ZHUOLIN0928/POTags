@@ -48,8 +48,11 @@ pub fn dispatch(engine: &Engine, request: Request) -> Response {
         }
     }
 
-    let outcome: Result<Value> = (|| match request.method.as_str() {
+    let method_name = request.method.clone();
+    let outcome: Result<Value> = (|| match method_name.as_str() {
         "system.ping" => Ok(engine.system_ping()),
+        "events.subscribe" => Ok(serde_json::json!({"subscribed": true})),
+        "places.points" => engine.places_points(request.params),
         "library.create" => engine.library_create(serde_json::from_value(request.params)?),
         "library.mount_root" => engine.mount_root(serde_json::from_value(request.params)?),
         "library.merge" => engine.merge(serde_json::from_value(request.params)?),
@@ -87,6 +90,22 @@ pub fn dispatch(engine: &Engine, request: Request) -> Response {
         "vault.move_out" => engine.vault_move_out(request.params),
         "vault.list" => engine.vault_list(request.params),
         "vault.preview" => engine.vault_preview(request.params),
+        "vault.generate_recovery_key" => {
+            let lib_id = crate::vault_ops::req_str(&request.params, "library_id")?;
+            Ok(serde_json::to_value(engine.generate_recovery_key(lib_id)?)?)
+        }
+        "vault.rotate_recovery_key" => {
+            let lib_id = crate::vault_ops::req_str(&request.params, "library_id")?;
+            Ok(serde_json::to_value(engine.rotate_recovery_key(lib_id)?)?)
+        }
+        "vault.recover_passphrase" => {
+            let lib_id = crate::vault_ops::req_str(&request.params, "library_id")?;
+            let recovery_key = crate::vault_ops::req_str(&request.params, "recovery_key")?;
+            let new_passphrase = crate::vault_ops::req_str(&request.params, "new_passphrase")?;
+            Ok(serde_json::to_value(
+                engine.recover_passphrase_with_recovery_key(lib_id, recovery_key, new_passphrase)?,
+            )?)
+        }
         "clock.preview" => engine.clock_preview(serde_json::from_value(request.params)?),
         "clock.apply" => engine.clock_apply(serde_json::from_value(request.params)?),
         "clock.undo" => engine.clock_undo(serde_json::from_value(request.params)?),
@@ -108,6 +127,7 @@ pub fn dispatch(engine: &Engine, request: Request) -> Response {
         "people.review_candidates" => engine.people_review_candidates(request.params),
         "people.review_decision" => engine.people_review_decision(request.params),
         "library.list" => engine.library_list(),
+        "library.rename" => engine.library_rename(request.params),
         "library.list_roots" => engine.library_list_roots(request.params),
         "library.remove_root" => engine.library_remove_root(request.params),
         "library.clear_index" => engine.library_clear_index(request.params),
@@ -115,22 +135,45 @@ pub fn dispatch(engine: &Engine, request: Request) -> Response {
         "jobs.toggle_pause" => engine.jobs_toggle_pause(request.params),
         "jobs.retry" => engine.jobs_retry(request.params),
         "jobs.reanalyze" => engine.jobs_reanalyze(request.params),
+        "jobs.prioritize" => engine.jobs_prioritize(request.params),
         "jobs.set_performance" => engine.set_performance_config(request.params),
         _ => Err(anyhow::anyhow!("METHOD_NOT_FOUND")),
     })();
 
     match outcome {
-        Ok(result) => Response {
-            jsonrpc: "2.0",
-            id,
-            result: Some(result),
-            error: None,
-        },
+        Ok(result) => {
+            if matches!(
+                method_name.as_str(),
+                "library.mount_root"
+                    | "library.rescan_root"
+                    | "jobs.set_policy"
+                    | "jobs.toggle_pause"
+                    | "jobs.retry"
+                    | "jobs.reanalyze"
+                    | "jobs.prioritize"
+                    | "jobs.set_performance"
+            ) {
+                if matches!(
+                    method_name.as_str(),
+                    "library.mount_root" | "library.rescan_root" | "jobs.toggle_pause" | "jobs.retry"
+                ) {
+                    crate::scheduler::reset_scan_resume_throttle();
+                }
+                engine.notify_scheduler();
+                engine.emit_event("events.jobs_changed", serde_json::json!({ "method": method_name }));
+            }
+            Response {
+                jsonrpc: "2.0",
+                id,
+                result: Some(result),
+                error: None,
+            }
+        }
         Err(error) => {
             let raw = error.to_string();
             let (code, message, log_internal) = map_error_code(&raw);
             if log_internal {
-                eprintln!("[potagsd] internal rpc error method={} err={error:#}", request.method);
+                eprintln!("[potagsd] internal rpc error method={} err={error:#}", method_name);
             }
             error_response(id, code, message)
         }
@@ -179,6 +222,7 @@ enum LineRead {
     Eof,
     Line(String),
     TooLarge,
+    InvalidUtf8(String),
 }
 
 fn extract_request_id(line: &str) -> Value {
@@ -227,7 +271,10 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
         }
         reader.consume(len);
     }
-    let line = String::from_utf8(buf).map_err(|e| anyhow::anyhow!("INVALID_UTF8: {e}"))?;
+    let line = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => return Ok(LineRead::InvalidUtf8(e.to_string())),
+    };
     Ok(LineRead::Line(line))
 }
 
@@ -305,14 +352,18 @@ pub async fn serve_stdio(engine: Engine) -> Result<()> {
                 continue;
             }
             Ok(LineRead::Line(l)) => l,
-            Err(e) => {
-                let response = error_response(Value::Null, -32600, &format!("读取失败: {e}"));
+            Ok(LineRead::InvalidUtf8(e)) => {
+                let response = error_response(Value::Null, -32600, &format!("UTF-8 解码失败: {e}"));
                 stdout
                     .write_all(serde_json::to_string(&response)?.as_bytes())
                     .await?;
                 stdout.write_all(b"\n").await?;
                 stdout.flush().await?;
                 continue;
+            }
+            Err(e) => {
+                eprintln!("[potagsd] stdio read error: {e}");
+                break;
             }
         };
         if line.trim().is_empty() {
@@ -352,6 +403,9 @@ async fn handle_stream(engine: Engine, stream: UnixStream, sem: Arc<Semaphore>) 
         }
     });
 
+    let mut subscribed = false;
+    let mut sub_handle: Option<tokio::task::JoinHandle<()>> = None;
+
     loop {
         let line = match read_bounded_line(&mut reader, MAX_RPC_LINE_BYTES).await {
             Ok(LineRead::Eof) => break,
@@ -366,30 +420,71 @@ async fn handle_stream(engine: Engine, stream: UnixStream, sem: Arc<Semaphore>) 
                 }
                 continue;
             }
-            Ok(LineRead::Line(l)) => l,
-            Err(e) => {
+            Ok(LineRead::InvalidUtf8(e)) => {
                 let payload = serde_json::to_string(&error_response(
                     Value::Null,
                     -32600,
-                    &format!("读取失败: {e}"),
+                    &format!("UTF-8 解码失败: {e}"),
                 ))?;
                 if tx.send(payload).await.is_err() {
                     break;
                 }
                 continue;
             }
+            Ok(LineRead::Line(l)) => l,
+            Err(e) => {
+                eprintln!("[potagsd] unix stream read error: {e}");
+                break;
+            }
         };
         if line.trim().is_empty() {
             continue;
         }
+        if let Ok(req) = serde_json::from_str::<Request>(&line) {
+            if req.method == "events.subscribe" {
+                let valid_ver = req.jsonrpc.as_deref().is_none_or(|v| v == "2.0");
+                let resp = if valid_ver {
+                    Response {
+                        jsonrpc: "2.0",
+                        id: req.id,
+                        result: Some(serde_json::json!({"subscribed": true})),
+                        error: None,
+                    }
+                } else {
+                    error_response(req.id, -32600, "不支持的 JSON-RPC 版本")
+                };
+                if tx.send(serde_json::to_string(&resp)?).await.is_err() {
+                    break;
+                }
+                if valid_ver && !subscribed {
+                    subscribed = true;
+                    let mut event_rx = engine.event_tx.subscribe();
+                    let event_tx_out = tx.clone();
+                    sub_handle = Some(tokio::spawn(async move {
+                        loop {
+                            match event_rx.recv().await {
+                                Ok(msg) => {
+                                    if event_tx_out.send(msg).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }));
+                }
+                continue;
+            }
+        }
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
         let engine_copy = engine.clone();
         let tx_copy = tx.clone();
-        let sem_copy = sem.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let req_id = extract_request_id(&line);
-            let Ok(_permit) = sem_copy.acquire_owned().await else {
-                return;
-            };
             let response =
                 tokio::task::spawn_blocking(move || dispatch_line(&engine_copy, &line))
                     .await
@@ -402,7 +497,61 @@ async fn handle_stream(engine: Engine, stream: UnixStream, sem: Arc<Semaphore>) 
             }
         });
     }
+    if let Some(h) = sub_handle.take() {
+        h.abort();
+    }
     drop(tx);
     let _ = writer_task.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_supports_events_subscribe_and_places_points() {
+        let eng = Engine::memory().unwrap();
+        let sub = dispatch(
+            &eng,
+            Request {
+                jsonrpc: Some("2.0".into()),
+                id: serde_json::json!(1),
+                method: "events.subscribe".into(),
+                params: Value::Null,
+            },
+        );
+        assert_eq!(sub.result.unwrap()["subscribed"], true);
+
+        let lib = eng
+            .library_create(crate::models::LibraryCreateParams {
+                name: "PlacesTest".into(),
+                db_dir: ".".into(),
+                initial_root_paths: vec![],
+            })
+            .unwrap()["library_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let pts = dispatch(
+            &eng,
+            Request {
+                jsonrpc: Some("2.0".into()),
+                id: serde_json::json!(2),
+                method: "places.points".into(),
+                params: serde_json::json!({ "library_id": lib }),
+            },
+        );
+        assert_eq!(pts.result.unwrap()["total_count"], 0);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_distinguishes_invalid_utf8_from_eof() {
+        let raw: &[u8] = &[0xff, 0xfe, b'\n'];
+        let mut reader = BufReader::new(raw);
+        let first = read_bounded_line(&mut reader, 1024).await.unwrap();
+        assert!(matches!(first, LineRead::InvalidUtf8(_)));
+        let second = read_bounded_line(&mut reader, 1024).await.unwrap();
+        assert!(matches!(second, LineRead::Eof));
+    }
 }

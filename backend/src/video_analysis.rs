@@ -50,6 +50,7 @@ pub struct AnalyzedVideo {
     pub obj_summary: String,
     pub transcript: VideoTranscript,
     pub run_siglip: bool,
+    pub siglip_only: bool,
     pub max_nsfw_prob: Option<f32>,
     pub faces: Vec<onnx_analysis::FaceEmbedding>,
 }
@@ -57,7 +58,7 @@ pub struct AnalyzedVideo {
 /// 无锁计算阶段：AVFoundation 单解码器批量抽帧 + 去冗余 + Phase 1 高精度 OCR + Phase 2 复用照片模型（SigLIP2 / YOLOX / 人脸 / NSFW）。
 pub fn extract_and_analyze_video(path: &Path) -> Result<AnalyzedVideo> {
     let unloaded = AtomicBool::new(false);
-    let p1 = extract_video_phase1(path, &unloaded)?;
+    let p1 = extract_video_phase1(path, &unloaded, false)?;
     let mut out = analyze_video_batch_phase2(vec![p1], 1);
     Ok(out.pop().expect("single video phase2"))
 }
@@ -72,11 +73,33 @@ struct VideoPhase1 {
     segments: Vec<video_pipeline::KeyframeSegment>,
     seg_ocrs: Vec<String>,
     all_ocr: Vec<String>,
+    siglip_only: bool,
 }
 
-fn extract_video_phase1(path: &Path, unloaded_for_vision: &AtomicBool) -> Result<VideoPhase1> {
+fn extract_video_phase1(path: &Path, unloaded_for_vision: &AtomicBool, siglip_only: bool) -> Result<VideoPhase1> {
     let probe = video_io::probe(path)?;
     let extraction = video_pipeline::extract_keyframe_segments(path, &probe)?;
+    if siglip_only {
+        let seg_count = extraction.segments.len();
+        return Ok(VideoPhase1 {
+            probe,
+            sampled_frames: extraction.sampled_frames,
+            dropped_blurry: extraction.dropped_blurry,
+            merged_redundant: extraction.merged_redundant,
+            audio_ranges: Vec::new(),
+            transcript: VideoTranscript {
+                status: "skipped_backfill".into(),
+                locale: String::new(),
+                engine: String::new(),
+                full_text: String::new(),
+                segments: Vec::new(),
+            },
+            segments: extraction.segments,
+            seg_ocrs: vec![String::new(); seg_count],
+            all_ocr: Vec::new(),
+            siglip_only: true,
+        });
+    }
     let (audio_ranges, transcript) = analyze_audio(path, &probe, video_io::checked_audio_activity);
 
     let mut all_ocr: Vec<String> = Vec::new();
@@ -131,6 +154,7 @@ fn extract_video_phase1(path: &Path, unloaded_for_vision: &AtomicBool) -> Result
         segments: extraction.segments,
         seg_ocrs,
         all_ocr,
+        siglip_only: false,
     })
 }
 
@@ -195,7 +219,7 @@ fn analyze_video_batch_phase2(batch: Vec<VideoPhase1>, workers: usize) -> Vec<An
 
         for (local_idx, (seg, ocr_text)) in segs_in.into_iter().zip(ocrs_in.into_iter()).enumerate() {
             let embedding = vec_iter.next().flatten();
-            let objects: Vec<String> = if run_yolo {
+            let objects: Vec<String> = if run_yolo && !p1.siglip_only {
                 onnx_analysis::detect_objects(&seg.frame)
                     .map(|ds| ds.into_iter().map(|d| d.label).collect::<BTreeSet<_>>().into_iter().collect())
                     .unwrap_or_default()
@@ -203,7 +227,7 @@ fn analyze_video_batch_phase2(batch: Vec<VideoPhase1>, workers: usize) -> Vec<An
                 Vec::new()
             };
             objects.iter().for_each(|o| { all_objects.insert(o.clone()); });
-            if (run_faces || run_nsfw) && (!run_yolo || objects.iter().any(|o| o == "person")) {
+            if !p1.siglip_only && (run_faces || run_nsfw) && (!run_yolo || objects.iter().any(|o| o == "person")) {
                 person_cands.push((global_offset + local_idx, seg.sharpness_score, seg.frame));
             }
             if let Some(ref v) = embedding {
@@ -322,6 +346,7 @@ fn analyze_video_batch_phase2(batch: Vec<VideoPhase1>, workers: usize) -> Vec<An
                 obj_summary: pv.obj_summary,
                 transcript: pv.p1.transcript,
                 run_siglip,
+                siglip_only: pv.p1.siglip_only,
                 max_nsfw_prob,
                 faces,
             }
@@ -340,17 +365,37 @@ impl Engine {
         if pending.is_empty() {
             return Ok(0);
         }
+        let done_timeline: std::collections::HashSet<String> = if use_semantic {
+            let ids_json = serde_json::to_string(
+                &pending.iter().map(|v| v.asset_id.as_str()).collect::<Vec<_>>(),
+            )?;
+            self.with_read_conn(|conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT asset_id FROM analysis_capability_state
+                     WHERE capability = ?1 AND model_version = ?2 AND status = 'done'
+                       AND asset_id IN (SELECT value FROM json_each(?3))",
+                )?;
+                let rows = stmt
+                    .query_map(rusqlite::params![vcap, vver, ids_json], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+                Ok(rows)
+            })
+            .unwrap_or_default()
+        } else {
+            std::collections::HashSet::new()
+        };
         if siglip2::text_available() {
             let _ = self.load_or_build_lexicon();
         }
         let workers = crate::model_lifecycle::runtime_performance_config()
             .worker_concurrency
             .clamp(1, 4);
-        // 批内 2 路并发执行 Phase 1（硬件抽帧 + 音频 + ASR + Vision OCR），避免打爆 VideoToolbox 硬件会话
+        // 批内 2 路并发执行 Phase 1（若仅补跑 SigLIP2 则跳过耗时的音频/ASR/OCR），避免打爆 VideoToolbox 硬件会话
         let unloaded_for_vision = AtomicBool::new(false);
         let p1_workers = workers.min(2).min(pending.len());
         let phase1 = par_map(pending, p1_workers, |video| {
-            video.try_copies(|path| extract_video_phase1(path, &unloaded_for_vision))
+            let siglip_only = done_timeline.contains(&video.asset_id);
+            video.try_copies(|path| extract_video_phase1(path, &unloaded_for_vision, siglip_only))
         });
 
         let mut ok_ids: Vec<String> = Vec::with_capacity(phase1.len());

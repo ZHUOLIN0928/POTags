@@ -1,0 +1,97 @@
+{
+  "extends": "protocol_v1.json",
+  "description": "私密保险箱初始化、解锁/锁定、口令修改、原片加密移入/无损移出及临时解密预览 RPC 契约（vault.status 与 recovery 系列方法定义于 protocol_v1.json）。",
+  "methods": {
+    "vault.setup": {
+      "description": "初始化当前资源库的私密保险箱主口令、可选生物识别密钥与自动锁定超时并立即解锁",
+      "params": {
+        "library_id": "string",
+        "passphrase": "string",
+        "enable_touch_id": "boolean?",
+        "biometric_secret": "string?",
+        "auto_lock_secs": "integer?"
+      },
+      "result": {
+        "configured": "boolean",
+        "locked": "boolean",
+        "touch_id_enabled": "boolean"
+      }
+    },
+    "vault.unlock": {
+      "description": "使用主口令或生物识别凭据解锁私密保险箱会话（含连续失败指数退避保护）",
+      "params": {
+        "library_id": "string",
+        "passphrase": "string?",
+        "biometric_secret": "string?",
+        "use_system_biometric": "boolean?"
+      },
+      "result": {
+        "locked": "boolean",
+        "auto_lock_secs": "integer"
+      }
+    },
+    "vault.lock": {
+      "description": "立即锁定私密保险箱会话并清理临时解密预览目录",
+      "params": {
+        "library_id": "string"
+      },
+      "result": {
+        "locked": "boolean",
+        "was_unlocked": "boolean"
+      }
+    },
+    "vault.change_passphrase": {
+      "description": "校验旧口令并更新保险箱主口令（最小长度 4；锁外 Argon2id 重包裹主密钥，不重加密媒体密文）",
+      "params": {
+        "library_id": "string",
+        "old_passphrase": "string",
+        "new_passphrase": "string"
+      },
+      "result": {
+        "updated": "boolean"
+      }
+    },
+    "vault.move_in": {
+      "description": "AEAD 原子加密原件与缩略图并移入保险箱，随后安全移除原路径明文并屏蔽主墙/FTS5/向量检索",
+      "params": {
+        "library_id": "string",
+        "asset_ids": ["string"]
+      },
+      "result": {
+        "moved_in": "integer"
+      }
+    },
+    "vault.move_out": {
+      "description": "AEAD 校验解密并原子还原回原始监听路径（自动防撞名），清理密文并恢复主墙与 FTS5 索引",
+      "params": {
+        "library_id": "string",
+        "asset_ids": ["string"]
+      },
+      "result": {
+        "moved_out": "integer"
+      }
+    },
+    "vault.list": {
+      "description": "在保险箱已解锁状态下分页列出已加密隔离的资产摘要",
+      "params": {
+        "library_id": "string",
+        "limit": "integer?"
+      },
+      "result": {
+        "items": ["AssetSummary"],
+        "total_count": "integer"
+      }
+    },
+    "vault.preview": {
+      "description": "在保险箱已解锁状态下将指定资产按需 AEAD 解密至受限临时预览目录并返回预览路径",
+      "params": {
+        "library_id": "string",
+        "asset_id": "string"
+      },
+      "result": {
+        "asset_id": "string",
+        "preview_path": "string"
+      }
+    }
+  }
+}

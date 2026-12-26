@@ -1,12 +1,75 @@
-use anyhow::{Context, Result};
-use image::{codecs::tiff::TiffEncoder, ImageEncoder, RgbImage};
+use anyhow::{ensure, Context, Result};
+use image::RgbImage;
 use objc2::{rc::Retained, AnyThread, ClassType};
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
 use objc2_vision::{
     VNCalculateImageAestheticsScoresRequest, VNDetectFaceRectanglesRequest, VNImageRequestHandler,
     VNRecognizeTextRequest, VNRequest,
 };
-use std::{io::Cursor, path::Path};
+use std::{ffi::c_void, path::Path, ptr};
+
+#[repr(C)]
+struct OpaqueCGImage {
+    _private: [u8; 0],
+}
+
+unsafe impl objc2::RefEncode for OpaqueCGImage {
+    const ENCODING_REF: objc2::Encoding =
+        objc2::Encoding::Pointer(&objc2::Encoding::Struct("CGImage", &[]));
+}
+
+type CGColorSpaceRef = *mut c_void;
+type CGDataProviderRef = *mut c_void;
+type CGImageRef = *mut OpaqueCGImage;
+type CFDataRef = *const c_void;
+
+extern "C" {
+    fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
+    fn CGColorSpaceRelease(space: CGColorSpaceRef);
+    fn CGDataProviderCreateWithCFData(data: CFDataRef) -> CGDataProviderRef;
+    fn CGDataProviderRelease(provider: CGDataProviderRef);
+    fn CGImageCreate(
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bits_per_pixel: usize,
+        bytes_per_row: usize,
+        space: CGColorSpaceRef,
+        bitmap_info: u32,
+        provider: CGDataProviderRef,
+        decode: *const f64,
+        should_interpolate: bool,
+        intent: i32,
+    ) -> CGImageRef;
+    fn CGImageRelease(image: CGImageRef);
+}
+
+struct ColorSpaceGuard(CGColorSpaceRef);
+impl Drop for ColorSpaceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CGColorSpaceRelease(self.0) };
+        }
+    }
+}
+
+struct DataProviderGuard(CGDataProviderRef);
+impl Drop for DataProviderGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CGDataProviderRelease(self.0) };
+        }
+    }
+}
+
+struct CGImageGuard(CGImageRef);
+impl Drop for CGImageGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CGImageRelease(self.0) };
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RecognizedText {
@@ -55,22 +118,30 @@ pub fn recognize_rgb_accurate(frame: &RgbImage) -> Result<Vec<RecognizedText>> {
 }
 
 fn recognize_rgb_with_level(frame: &RgbImage, fast: bool) -> Result<Vec<RecognizedText>> {
+    let (w, h) = (frame.width() as usize, frame.height() as usize);
+    ensure!(w > 0 && h > 0, "RGB 帧尺寸不可为 0");
+    let raw = frame.as_raw();
+    ensure!(raw.len() >= w * h * 3, "RGB 帧缓冲区长度不足");
     objc2::rc::autoreleasepool(|_| {
-        let mut raw_tiff = Vec::with_capacity(frame.as_raw().len() + 256);
-        let encoder = TiffEncoder::new(Cursor::new(&mut raw_tiff));
-        encoder.write_image(
-            frame.as_raw(),
-            frame.width(),
-            frame.height(),
-            image::ExtendedColorType::Rgb8,
-        )?;
-        let data = NSData::with_bytes(&raw_tiff);
-        let options = NSDictionary::new();
-        let handler = VNImageRequestHandler::initWithData_options(
-            VNImageRequestHandler::alloc(),
-            &data,
-            &options,
-        );
+        let data = NSData::with_bytes(raw);
+        let space = ColorSpaceGuard(unsafe { CGColorSpaceCreateDeviceRGB() });
+        ensure!(!space.0.is_null(), "CGColorSpaceCreateDeviceRGB 返回空指针");
+        let provider = DataProviderGuard(unsafe {
+            CGDataProviderCreateWithCFData(Retained::as_ptr(&data).cast())
+        });
+        ensure!(!provider.0.is_null(), "CGDataProviderCreateWithCFData 返回空指针");
+        let cg_image = CGImageGuard(unsafe {
+            CGImageCreate(w, h, 8, 24, w * 3, space.0, 0, provider.0, ptr::null(), false, 0)
+        });
+        ensure!(!cg_image.0.is_null(), "CGImageCreate 返回空指针");
+        let options = NSDictionary::<NSString, objc2::runtime::AnyObject>::new();
+        let handler: Retained<VNImageRequestHandler> = unsafe {
+            objc2::msg_send![
+                VNImageRequestHandler::alloc(),
+                initWithCGImage: cg_image.0,
+                options: &*options
+            ]
+        };
         let request = build_ocr_request(fast);
         let req: Retained<VNRequest> = request.clone().into_super().into_super();
         let requests = NSArray::from_retained_slice(&[req]);
@@ -312,4 +383,16 @@ fn run_aesthetics_url(url: &NSURL) -> Option<(f32, bool)> {
     unsafe { aes_request.results() }
         .and_then(|obs| obs.firstObject())
         .map(|obs| unsafe { (obs.overallScore(), obs.isUtility()) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognize_rgb_handles_synthetic_frame_via_cgimage() {
+        let img = RgbImage::from_pixel(64, 64, image::Rgb([240, 240, 240]));
+        let res = recognize_rgb(&img).expect("CGImage direct OCR should succeed on synthetic RGB8 image");
+        assert!(res.is_empty());
+    }
 }
