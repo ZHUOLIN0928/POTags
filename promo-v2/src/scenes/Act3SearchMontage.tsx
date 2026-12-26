@@ -73,7 +73,7 @@ export const Act3SearchMontage: React.FC<{media: PromoMedia}> = ({media}) => {
       ) : null}
 
       {frame >= mountainStart && frame < splitStart ? (
-        <div style={{transform: `translateX(${(1 - whip) * -220}px) rotateY(${(1 - whip) * 12}deg)`}}>
+        <AbsoluteFill style={{transform: `translateX(${(1 - whip) * -220}px) rotateY(${(1 - whip) * 12}deg)`}}>
           {stage(
             media.searchNeon,
             media.shotNeon,
@@ -93,7 +93,7 @@ export const Act3SearchMontage: React.FC<{media: PromoMedia}> = ({media}) => {
             <FloatingCard src={media.photos[4]} appearAt={localBeat(39) + 8} x={1480} y={240} rotateY={18} />
             <FloatingCard src={media.photos[5]} appearAt={localBeat(39) + 12} x={240} y={700} rotateY={-8} z={210} />
           </SliceWipe>
-        </div>
+        </AbsoluteFill>
       ) : null}
 
       {frame >= splitStart && frame < triStart ? (

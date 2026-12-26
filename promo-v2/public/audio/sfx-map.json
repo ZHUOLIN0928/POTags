@@ -1,10 +1,10 @@
 {
-  "path": "/Users/lume/agent/repos/POTags/promo-v2/public/audio/soundtrack.wav",
+  "path": "public/audio/soundtrack.wav",
   "duration": 54.0,
   "sampleRate": 48000,
   "channels": 2,
-  "peak": 0.8340808153152466,
-  "lufs": -14.39668924575444,
+  "peak": 0.784820556640625,
+  "lufs": -16.494311891121388,
   "events": [
     {
       "name": "slam-memories",

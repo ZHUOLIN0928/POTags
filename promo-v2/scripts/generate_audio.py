@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import shutil
+import subprocess
 import wave
 from pathlib import Path
 
@@ -184,12 +186,16 @@ def integrated_lufs(stereo: np.ndarray, sr: int) -> float:
     return -0.691 + 10 * math.log10(ms)
 
 
-def brickwall(stereo: np.ndarray, ceiling: float = 0.89) -> np.ndarray:
+def brickwall(stereo: np.ndarray, ceiling: float = 0.79) -> np.ndarray:
     peak = np.max(np.abs(stereo)) + 1e-12
     if peak > ceiling:
         stereo = stereo * (ceiling / peak)
-    # soft clip safety
-    return np.tanh(stereo * 1.05) / math.tanh(1.05) * ceiling
+    # Gentle soft clip, then a hard sample ceiling so inter-sample peaks stay in range.
+    clipped = np.tanh(stereo * 1.02) / math.tanh(1.02)
+    peak = np.max(np.abs(clipped)) + 1e-12
+    if peak > ceiling:
+        clipped = clipped * (ceiling / peak)
+    return clipped
 
 
 def chord_for_act(beat: int) -> list[int]:
@@ -357,7 +363,7 @@ def synthesize(duration: float, sr: int, bpm: float) -> tuple[np.ndarray, list[d
         lufs = integrated_lufs(stereo, sr)
         gain = 10 ** ((-14.0 - lufs) / 20.0)
         stereo *= gain
-        stereo = brickwall(stereo, 0.89)
+        stereo = brickwall(stereo, 0.79)
     return stereo.astype(np.float32), events
 
 
@@ -372,6 +378,65 @@ def write_wav(path: Path, stereo: np.ndarray, sr: int) -> None:
         wf.writeframes(pcm_i16.tobytes())
 
 
+def master_with_ffmpeg(path: Path) -> None:
+    """Two-pass EBU R128 master to -14 LUFS with a -1.5 dBTP ceiling."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return
+    probe = subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-i",
+            str(path),
+            "-af",
+            "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json",
+            "-f",
+            "null",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    stderr = probe.stderr
+    start = stderr.rfind("{")
+    end = stderr.rfind("}")
+    if start < 0 or end < 0:
+        raise RuntimeError("ffmpeg loudnorm did not return measurement JSON")
+    measured = json.loads(stderr[start : end + 1])
+    tmp = path.with_suffix(".loudnorm.wav")
+    filt = (
+        "loudnorm=I=-14:TP=-1.5:LRA=11:"
+        f"measured_I={measured['input_i']}:"
+        f"measured_TP={measured['input_tp']}:"
+        f"measured_LRA={measured['input_lra']}:"
+        f"measured_thresh={measured['input_thresh']}:"
+        f"offset={measured['target_offset']}:"
+        "linear=true:print_format=summary"
+    )
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(path),
+            "-af",
+            filt,
+            "-ar",
+            "48000",
+            "-c:a",
+            "pcm_s16le",
+            str(tmp),
+        ],
+        check=True,
+    )
+    tmp.replace(path)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     root = Path(__file__).resolve().parents[1]
@@ -384,8 +449,12 @@ def main() -> None:
     stereo, events = synthesize(args.duration, args.sr, args.bpm)
     out = Path(args.out)
     write_wav(out, stereo, args.sr)
-    peak = float(np.max(np.abs(stereo)))
-    lufs = integrated_lufs(stereo, args.sr)
+    master_with_ffmpeg(out)
+    with wave.open(str(out), "rb") as wf:
+        mastered = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32)
+        mastered = mastered.reshape(-1, wf.getnchannels()) / 32768.0
+    peak = float(np.max(np.abs(mastered)))
+    lufs = integrated_lufs(mastered, args.sr)
     meta = {
         "path": str(out),
         "duration": args.duration,

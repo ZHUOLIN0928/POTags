@@ -23,11 +23,11 @@ export const Act1ColdOpen: React.FC<{media: PromoMedia}> = ({media}) => {
       <StudioBackground />
       {showMemories ? <KineticTitle text="100,000+ memories." appearAt={beatFrame(1)} /> : null}
       {showCloud ? (
-        <div style={{transform: `translateX(${whip}px)`}}>
-          <KineticTitle text="Zero cloud." appearAt={0} />
-        </div>
+        <AbsoluteFill style={{transform: `translateX(${whip}px)`}}>
+          <KineticTitle text="Zero cloud." appearAt={beatFrame(3)} />
+        </AbsoluteFill>
       ) : null}
-      {showRecall ? <KineticTitle text="Instant recall." appearAt={0} /> : null}
+      {showRecall ? <KineticTitle text="Instant recall." appearAt={beatFrame(5)} /> : null}
 
       {flash && (
         <AbsoluteFill style={{perspective: 1400, overflow: 'hidden'}}>
