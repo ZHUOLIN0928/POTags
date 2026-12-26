@@ -1,0 +1,14 @@
+node_modules/
+out/
+dist/
+.remotion/
+public/media/
+public/audio/*.wav
+public/audio/*.mp3
+samples/hero-photos/*.jpg
+samples/hero-photos/*.png
+samples/clips/
+samples/shots/
+keyframes/*.png
+*.log
+.DS_Store
