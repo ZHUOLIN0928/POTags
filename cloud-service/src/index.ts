@@ -6,7 +6,7 @@ import { handlePostTelemetry } from "./telemetry.ts";
 import { errorResponse, jsonResponse } from "./types.ts";
 
 export default {
-	async fetch(request: Request, env: Env): Promise<Response> {
+	async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
 		const url = new URL(request.url);
 		const path = url.pathname;
 		const method = request.method;
@@ -25,15 +25,15 @@ export default {
 			}
 
 			if (path === "/v1/telemetry" && method === "POST") {
-				return await handlePostTelemetry(request, env.DB);
+				return await handlePostTelemetry(request, env);
 			}
 
 			if (path === "/v1/manifest.json" && method === "GET") {
-				return await handleGetManifest(env, url);
+				return await handleGetManifest(env, url, ctx);
 			}
 
 			if (path.startsWith("/v1/admin/")) {
-				return await handleAdminApi(request, env, url);
+				return await handleAdminApi(request, env, url, ctx);
 			}
 
 			if ((path === "/" || path === "/admin") && method === "GET") {

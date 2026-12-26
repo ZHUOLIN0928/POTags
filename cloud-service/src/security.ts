@@ -2,6 +2,7 @@ const SESSION_COOKIE_NAME = "potags_admin_session";
 const SESSION_TTL_SECONDS = 604_800; // 7 days
 const SESSION_VERSION = "v1";
 const SESSION_KEY_DOMAIN = "potags-cloud-admin-session-v1";
+const MAX_RATE_LIMIT_KEYS = 2048;
 
 const textEncoder = new TextEncoder();
 
@@ -39,7 +40,19 @@ export async function timingSafeEqualStrings(
 		crypto.subtle.digest("SHA-256", textEncoder.encode(provided)),
 		crypto.subtle.digest("SHA-256", textEncoder.encode(expected)),
 	]);
-	return crypto.subtle.timingSafeEqual(providedDigest, expectedDigest);
+	if (typeof crypto.subtle.timingSafeEqual === "function") {
+		return crypto.subtle.timingSafeEqual(providedDigest, expectedDigest);
+	}
+	const a = new Uint8Array(providedDigest);
+	const b = new Uint8Array(expectedDigest);
+	if (a.length !== b.length) {
+		return false;
+	}
+	let diff = 0;
+	for (let i = 0; i < a.length; i++) {
+		diff |= a[i]! ^ b[i]!;
+	}
+	return diff === 0;
 }
 
 async function deriveSessionSigningKey(adminToken: string): Promise<CryptoKey> {
@@ -167,4 +180,121 @@ export async function isAuthenticatedAdmin(
 		return false;
 	}
 	return verifySessionCookie(request, adminToken);
+}
+
+interface TokenBucketEntry {
+	tokens: number;
+	lastRefillMs: number;
+}
+
+export interface RateLimitDecision {
+	allowed: boolean;
+	retryAfterSeconds: number;
+}
+
+/**
+ * In-isolate LRU-evicting token-bucket fallback bounded to 2048 keys.
+ * Protects endpoints even when Cloudflare Rate Limiting bindings are not provisioned.
+ */
+export class BoundedTokenBucketLimiter {
+	private readonly buckets = new Map<string, TokenBucketEntry>();
+	private readonly maxKeys: number;
+	private readonly capacity: number;
+	private readonly windowSeconds: number;
+	private readonly refillRatePerMs: number;
+
+	constructor(capacity: number, windowSeconds: number, maxKeys = MAX_RATE_LIMIT_KEYS) {
+		this.capacity = Math.max(1, capacity);
+		this.windowSeconds = Math.max(1, windowSeconds);
+		this.maxKeys = Math.max(1, maxKeys);
+		this.refillRatePerMs = this.capacity / (this.windowSeconds * 1000);
+	}
+
+	consume(key: string, nowMs = Date.now()): RateLimitDecision {
+		const existing = this.buckets.get(key);
+		if (existing) {
+			// Refresh insertion order for O(1) LRU eviction.
+			this.buckets.delete(key);
+			const elapsedMs = Math.max(0, nowMs - existing.lastRefillMs);
+			const refilled = Math.min(
+				this.capacity,
+				existing.tokens + elapsedMs * this.refillRatePerMs,
+			);
+			if (refilled >= 1) {
+				this.buckets.set(key, {
+					tokens: refilled - 1,
+					lastRefillMs: nowMs,
+				});
+				return { allowed: true, retryAfterSeconds: 0 };
+			}
+			const missingTokens = 1 - refilled;
+			const retryAfterSeconds = Math.max(
+				1,
+				Math.ceil(missingTokens / this.refillRatePerMs / 1000),
+			);
+			this.buckets.set(key, {
+				tokens: refilled,
+				lastRefillMs: nowMs,
+			});
+			return { allowed: false, retryAfterSeconds };
+		}
+
+		if (this.buckets.size >= this.maxKeys) {
+			const oldestKey = this.buckets.keys().next().value;
+			if (oldestKey !== undefined) {
+				this.buckets.delete(oldestKey);
+			}
+		}
+
+		this.buckets.set(key, {
+			tokens: this.capacity - 1,
+			lastRefillMs: nowMs,
+		});
+		return { allowed: true, retryAfterSeconds: 0 };
+	}
+
+	get size(): number {
+		return this.buckets.size;
+	}
+}
+
+export function getClientIp(request: Request): string {
+	const cfIp = request.headers.get("CF-Connecting-IP");
+	if (cfIp && cfIp.trim().length > 0) {
+		return cfIp.trim().slice(0, 64);
+	}
+	const forwardedFor = request.headers.get("X-Forwarded-For");
+	if (forwardedFor) {
+		const first = forwardedFor.split(",")[0]?.trim();
+		if (first && first.length > 0) {
+			return first.slice(0, 64);
+		}
+	}
+	return "unknown";
+}
+
+export async function checkRateLimit(
+	key: string,
+	fallback: BoundedTokenBucketLimiter,
+	windowSeconds: number,
+	binding?: RateLimit,
+): Promise<RateLimitDecision> {
+	if (binding) {
+		try {
+			const outcome = await binding.limit({ key });
+			if (!outcome.success) {
+				return { allowed: false, retryAfterSeconds: windowSeconds };
+			}
+			return { allowed: true, retryAfterSeconds: 0 };
+		} catch (error) {
+			console.error(
+				JSON.stringify({
+					message: "rate limit binding failed, falling back to isolate bucket",
+					key,
+					error: error instanceof Error ? error.message : String(error),
+				}),
+			);
+		}
+	}
+	return fallback.consume(key);
 }

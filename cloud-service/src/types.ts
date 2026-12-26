@@ -1,3 +1,10 @@
+declare global {
+	interface Env {
+		TELEMETRY_LIMITER?: RateLimit;
+		ADMIN_LOGIN_LIMITER?: RateLimit;
+	}
+}
+
 export interface JsonErrorBody {
 	error: string;
 }
@@ -198,6 +205,32 @@ export function jsonResponse(
 export function errorResponse(message: string, status: number): Response {
 	const body: JsonErrorBody = { error: message };
 	return jsonResponse(body, status, { "Cache-Control": "no-store" });
+}
+
+export function tooManyRequestsResponse(
+	message: string,
+	retryAfterSeconds: number,
+): Response {
+	const retryAfter = Math.max(1, Math.ceil(retryAfterSeconds));
+	const body: JsonErrorBody = { error: message };
+	return jsonResponse(body, 429, {
+		"Cache-Control": "no-store",
+		"Retry-After": String(retryAfter),
+	});
+}
+
+export function isValidBase64(raw: string): boolean {
+	if (raw.length === 0 || raw.length > 512) {
+		return false;
+	}
+	if (!/^[A-Za-z0-9+/]+={0,2}$/.test(raw) || raw.length % 4 === 1) {
+		return false;
+	}
+	try {
+		return atob(raw).length > 0;
+	} catch {
+		return false;
+	}
 }
 
 export function isHttpsUrl(raw: string): boolean {

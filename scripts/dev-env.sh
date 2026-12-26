@@ -44,6 +44,11 @@ case ":$PATH:" in
   *) export PATH="$CARGO_HOME/bin:$_potags_dev_dir/bin:$PATH" ;;
 esac
 
+if ! command -v cargo >/dev/null 2>&1 && [[ -x "/Volumes/ZHUOLIN/AppData/Rust/.cargo/bin/cargo" ]]; then
+  export RUSTUP_HOME="/Volumes/ZHUOLIN/AppData/Rust/.rustup"
+  export PATH="/Volumes/ZHUOLIN/AppData/Rust/.cargo/bin:$PATH"
+fi
+
 mkdir -p "$TMPDIR" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" \
   "$CARGO_HOME" "$RUSTUP_HOME" "$CARGO_TARGET_DIR" "$PIP_CACHE_DIR" \
   "$UV_CACHE_DIR" "$HF_HOME" "$POTAGS_MODEL_DIR" "$POTAGS_SWIFT_BUILD" "$_potags_dev_dir/bin"

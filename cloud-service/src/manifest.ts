@@ -1,7 +1,9 @@
 import {
 	isHttpsUrl,
 	isRecord,
+	isValidBase64,
 	jsonResponse,
+	normalizeTimestamp,
 	readBoundedText,
 	toManifestAnnouncement,
 	toManifestRelease,
@@ -13,6 +15,8 @@ import {
 
 const GITHUB_FETCH_MAX_BYTES = 128 * 1024;
 const RELEASE_META_ASSET_NAME = "POTags-release-meta.json";
+const SHA256_RE = /^[0-9a-f]{64}$/i;
+const MANIFEST_CACHE_CONTROL = "public, max-age=120, s-maxage=300";
 
 interface GitHubAsset {
 	name: string;
@@ -43,7 +47,7 @@ function parseGitHubAssets(raw: unknown): GitHubAsset[] {
 	return assets;
 }
 
-function parseReleaseMetaJson(
+export function parseReleaseMetaJson(
 	raw: unknown,
 	fallbackTag: string,
 	fallbackPublishedAt: string,
@@ -59,7 +63,12 @@ function parseReleaseMetaJson(
 	const sha256 = typeof raw.sha256 === "string" ? raw.sha256.trim().toLowerCase() : "";
 	const ed25519Sig =
 		typeof raw.ed25519_sig === "string" ? raw.ed25519_sig.trim() : "";
-	if (!version || !isHttpsUrl(downloadUrl)) {
+	if (
+		!version ||
+		!isHttpsUrl(downloadUrl) ||
+		!SHA256_RE.test(sha256) ||
+		!isValidBase64(ed25519Sig)
+	) {
 		return null;
 	}
 	const tag =
@@ -70,10 +79,14 @@ function parseReleaseMetaJson(
 		typeof raw.build === "string" && raw.build.trim().length > 0
 			? raw.build.trim()
 			: version;
-	const publishedAt =
+	const rawPublishedAt =
 		typeof raw.published_at === "string" && raw.published_at.trim().length > 0
 			? raw.published_at.trim()
 			: fallbackPublishedAt;
+	const publishedAt =
+		normalizeTimestamp(rawPublishedAt) ??
+		normalizeTimestamp(fallbackPublishedAt) ??
+		new Date().toISOString();
 	const notes =
 		typeof raw.notes === "string" && raw.notes.length > 0
 			? raw.notes
@@ -162,9 +175,10 @@ async function fetchBoundedJson(
 	}
 }
 
-async function buildManifestReleaseFromGitHub(
+export async function buildManifestReleaseFromGitHub(
 	gh: Record<string, unknown>,
 	fallbackChannel: ReleaseChannel,
+	fetchJson: typeof fetchBoundedJson = fetchBoundedJson,
 ): Promise<ManifestRelease | null> {
 	const tagName = typeof gh.tag_name === "string" ? gh.tag_name.trim() : "";
 	const publishedAt =
@@ -175,46 +189,23 @@ async function buildManifestReleaseFromGitHub(
 	const assets = parseGitHubAssets(gh.assets);
 
 	const metaAsset = assets.find((asset) => asset.name === RELEASE_META_ASSET_NAME);
-	if (metaAsset) {
-		const metaResult = await fetchBoundedJson(
-			metaAsset.browser_download_url,
-			"application/json",
-		);
-		if (metaResult && metaResult.status === 200) {
-			const parsedMeta = parseReleaseMetaJson(
-				metaResult.data,
-				tagName,
-				publishedAt,
-				notes,
-				fallbackChannel,
-			);
-			if (parsedMeta) {
-				return parsedMeta;
-			}
-		}
-	}
-
-	const archiveAsset = assets.find(
-		(asset) => asset.name.endsWith(".zip") || asset.name.endsWith(".dmg"),
-	);
-	if (!tagName || !archiveAsset) {
+	if (!metaAsset) {
 		return null;
 	}
-
-	const version = tagName.startsWith("v") ? tagName.slice(1) : tagName;
-	return {
-		version,
-		build: version,
-		tag: tagName,
-		published_at: publishedAt,
+	const metaResult = await fetchJson(
+		metaAsset.browser_download_url,
+		"application/json",
+	);
+	if (!metaResult || metaResult.status !== 200) {
+		return null;
+	}
+	return parseReleaseMetaJson(
+		metaResult.data,
+		tagName,
+		publishedAt,
 		notes,
-		download_url: archiveAsset.browser_download_url,
-		sha256: "",
-		byte_size: archiveAsset.size,
-		ed25519_sig: "",
-		min_macos: "15.0",
-		channel: fallbackChannel,
-	};
+		fallbackChannel,
+	);
 }
 
 async function fetchLatestGitHubRelease(
@@ -259,9 +250,60 @@ async function fetchLatestGitHubRelease(
 	return buildManifestReleaseFromGitHub(releaseResult.data, "stable");
 }
 
-export async function handleGetManifest(env: Env, url: URL): Promise<Response> {
+export function manifestCacheKeyUrl(
+	origin: string,
+	channel: ReleaseChannel,
+): string {
+	return `${origin}/v1/manifest.json?channel=${channel}`;
+}
+
+function getDefaultEdgeCache(): Cache | null {
+	if (typeof caches === "undefined" || !caches?.default) {
+		return null;
+	}
+	return caches.default;
+}
+
+export async function purgeManifestCache(
+	origin: string,
+	ctx?: Pick<ExecutionContext, "waitUntil">,
+): Promise<void> {
+	const cache = getDefaultEdgeCache();
+	if (!cache) {
+		return;
+	}
+	const purgeTask = Promise.all([
+		cache.delete(new Request(manifestCacheKeyUrl(origin, "stable"), { method: "GET" })),
+		cache.delete(new Request(manifestCacheKeyUrl(origin, "beta"), { method: "GET" })),
+	]).then(() => undefined);
+
+	if (ctx) {
+		ctx.waitUntil(purgeTask);
+	} else {
+		await purgeTask;
+	}
+}
+
+export async function handleGetManifest(
+	env: Pick<Env, "DB" | "GITHUB_REPO" | "RELEASE_PUBLIC_KEY">,
+	url: URL,
+	ctx?: Pick<ExecutionContext, "waitUntil">,
+): Promise<Response> {
 	const rawChannel = url.searchParams.get("channel");
 	const channel: ReleaseChannel = rawChannel === "beta" ? "beta" : "stable";
+	const cache = getDefaultEdgeCache();
+	const cacheKey = cache
+		? new Request(manifestCacheKeyUrl(url.origin, channel), { method: "GET" })
+		: null;
+
+	if (cache && cacheKey) {
+		const cached = await cache.match(cacheKey);
+		if (cached) {
+			return cached;
+		}
+	}
+
+	const nowIso = new Date().toISOString();
 
 	const releaseQuery =
 		channel === "beta"
@@ -270,7 +312,7 @@ export async function handleGetManifest(env: Env, url: URL): Promise<Response> {
 						download_url, sha256, byte_size, ed25519_sig, min_macos, active, channel
 					 FROM releases
 					 WHERE active = 1 AND channel IN ('stable', 'beta')
-					 ORDER BY datetime(published_at) DESC, published_at DESC
+					 ORDER BY published_at DESC
 					 LIMIT 1`,
 				)
 			: env.DB.prepare(
@@ -278,7 +320,7 @@ export async function handleGetManifest(env: Env, url: URL): Promise<Response> {
 						download_url, sha256, byte_size, ed25519_sig, min_macos, active, channel
 					 FROM releases
 					 WHERE active = 1 AND channel = 'stable'
-					 ORDER BY datetime(published_at) DESC, published_at DESC
+					 ORDER BY published_at DESC
 					 LIMIT 1`,
 				);
 
@@ -288,10 +330,12 @@ export async function handleGetManifest(env: Env, url: URL): Promise<Response> {
 				action_label, action_url, dismissible, active, expires_at, created_at
 			 FROM announcements
 			 WHERE active = 1
-				AND (expires_at IS NULL OR expires_at = '' OR datetime(expires_at) > datetime('now'))
-			 ORDER BY datetime(created_at) DESC, created_at DESC
+				AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)
+			 ORDER BY created_at DESC
 			 LIMIT 20`,
-		).all<AnnouncementRow>(),
+		)
+			.bind(nowIso)
+			.all<AnnouncementRow>(),
 		releaseQuery.first<ReleaseRow>(),
 	]);
 
@@ -307,15 +351,26 @@ export async function handleGetManifest(env: Env, url: URL): Promise<Response> {
 		toManifestAnnouncement,
 	);
 
-	return jsonResponse(
+	const response = jsonResponse(
 		{
 			schema_version: 1,
-			generated_at: new Date().toISOString(),
+			generated_at: nowIso,
 			release_public_key: env.RELEASE_PUBLIC_KEY,
 			latest_release: latestRelease,
 			announcements,
 		},
 		200,
-		{ "Cache-Control": "public, max-age=120" },
+		{ "Cache-Control": MANIFEST_CACHE_CONTROL },
 	);
+
+	if (cache && cacheKey) {
+		const putTask = cache.put(cacheKey, response.clone());
+		if (ctx) {
+			ctx.waitUntil(putTask);
+		} else {
+			await putTask;
+		}
+	}
+
+	return response;
 }

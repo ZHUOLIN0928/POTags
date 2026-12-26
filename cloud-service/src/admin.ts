@@ -1,6 +1,10 @@
+import { purgeManifestCache } from "./manifest.ts";
 import {
+	BoundedTokenBucketLimiter,
+	checkRateLimit,
 	createClearSessionCookieHeader,
 	createSessionCookieHeader,
+	getClientIp,
 	isAuthenticatedAdmin,
 	timingSafeEqualStrings,
 } from "./security.ts";
@@ -13,6 +17,7 @@ import {
 	normalizeSeverity,
 	normalizeTimestamp,
 	readBoundedJson,
+	tooManyRequestsResponse,
 	type AnnouncementRow,
 	type ReleaseChannel,
 	type ReleaseRow,
@@ -20,6 +25,12 @@ import {
 
 const MAX_LOGIN_BYTES = 4 * 1024;
 const MAX_ADMIN_JSON_BYTES = 32 * 1024;
+const ADMIN_LOGIN_RATE_WINDOW_SECONDS = 60;
+
+const adminLoginIpLimiter = new BoundedTokenBucketLimiter(
+	5,
+	ADMIN_LOGIN_RATE_WINDOW_SECONDS,
+);
 
 const ANNOUNCEMENT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const VERSION_RE = /^[0-9A-Za-z._+-]{1,32}$/;
@@ -38,16 +49,11 @@ const FEATURE_LABELS: Record<string, string> = {
 	vault_open: "私密保险箱",
 };
 
-interface WindowCountsRow {
+interface SnapshotAggregateRow {
+	install_count: number;
 	unique_24h: number;
 	unique_7d: number;
 	unique_30d: number;
-	total_reports: number;
-	last_report_at: string | null;
-}
-
-interface PipelineAggregateRow {
-	install_count: number;
 	total_assets: number;
 	ocr_done: number;
 	ocr_failed: number;
@@ -62,16 +68,40 @@ interface PipelineAggregateRow {
 	coreml_circuit_trips: number;
 }
 
+interface ReportMetaRow {
+	total_reports: number;
+	last_report_at: string | null;
+}
+
 interface DistributionRow {
 	label: string;
 	count: number;
 }
 
-interface ErrorCodesRow {
+interface SnapshotJsonRow {
 	error_codes_json: string;
+	features_json: string;
 }
 
-interface FeatureCountsRow {
+interface FallbackLatestRow {
+	install_id: string;
+	received_at: string;
+	app_version: string;
+	chip_tier: string;
+	channel: string;
+	total_assets: number;
+	ocr_done: number;
+	ocr_failed: number;
+	siglip_done: number;
+	siglip_failed: number;
+	face_done: number;
+	face_failed: number;
+	video_done: number;
+	video_failed: number;
+	thumb_done: number;
+	thumb_failed: number;
+	coreml_circuit_trips: number;
+	error_codes_json: string;
 	feature_counts_json: string;
 }
 
@@ -128,6 +158,18 @@ function parseCounterMap(jsonText: string): Record<string, number> {
 	}
 }
 
+function accumulateCounterMap(jsonText: string, target: Map<string, number>): void {
+	if (jsonText === "{}" || jsonText.length === 0) {
+		return;
+	}
+	const map = parseCounterMap(jsonText);
+	for (const [key, count] of Object.entries(map)) {
+		if (count > 0) {
+			target.set(key, (target.get(key) ?? 0) + count);
+		}
+	}
+}
+
 function maskInstallId(raw: string): string {
 	if (raw.length <= 10) {
 		return raw;
@@ -177,6 +219,20 @@ function readBoolInt(value: unknown, fallback: number): number | "invalid" {
 }
 
 async function handleLogin(request: Request, env: Env, url: URL): Promise<Response> {
+	const clientIp = getClientIp(request);
+	const limit = await checkRateLimit(
+		`admin-login:ip:${clientIp}`,
+		adminLoginIpLimiter,
+		ADMIN_LOGIN_RATE_WINDOW_SECONDS,
+		env.ADMIN_LOGIN_LIMITER,
+	);
+	if (!limit.allowed) {
+		return tooManyRequestsResponse(
+			"Too many login attempts",
+			limit.retryAfterSeconds,
+		);
+	}
+
 	let body: unknown;
 	try {
 		body = await readBoundedJson(request, MAX_LOGIN_BYTES);
@@ -225,36 +281,27 @@ function handleLogout(url: URL): Response {
 }
 
 async function handleGetStats(db: D1Database): Promise<Response> {
+	const nowMs = Date.now();
+	const cutoff24h = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+	const cutoff7d = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
+	const cutoff30d = new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString();
+
 	const [
-		windowCounts,
-		pipelineTotals,
+		snapshotAgg,
+		reportMeta,
 		versionDist,
 		chipDist,
 		channelDist,
-		errorRows,
-		featureRows,
+		activeSnapshotJson,
 		recentRows,
 	] = await Promise.all([
 		db
 			.prepare(
 				`SELECT
-					COUNT(DISTINCT CASE WHEN datetime(received_at) >= datetime('now', '-1 day') THEN install_id END) AS unique_24h,
-					COUNT(DISTINCT CASE WHEN datetime(received_at) >= datetime('now', '-7 day') THEN install_id END) AS unique_7d,
-					COUNT(DISTINCT CASE WHEN datetime(received_at) >= datetime('now', '-30 day') THEN install_id END) AS unique_30d,
-					COUNT(*) AS total_reports,
-					MAX(received_at) AS last_report_at
-				 FROM telemetry_reports`,
-			)
-			.first<WindowCountsRow>(),
-		db
-			.prepare(
-				`WITH latest AS (
-					SELECT *,
-						ROW_NUMBER() OVER (PARTITION BY install_id ORDER BY datetime(received_at) DESC, id DESC) AS rn
-					FROM telemetry_reports
-				)
-				SELECT
 					COUNT(*) AS install_count,
+					COALESCE(SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END), 0) AS unique_24h,
+					COALESCE(SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END), 0) AS unique_7d,
+					COALESCE(SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END), 0) AS unique_30d,
 					COALESCE(SUM(total_assets), 0) AS total_assets,
 					COALESCE(SUM(ocr_done), 0) AS ocr_done,
 					COALESCE(SUM(ocr_failed), 0) AS ocr_failed,
@@ -267,73 +314,50 @@ async function handleGetStats(db: D1Database): Promise<Response> {
 					COALESCE(SUM(thumb_done), 0) AS thumb_done,
 					COALESCE(SUM(thumb_failed), 0) AS thumb_failed,
 					COALESCE(SUM(coreml_circuit_trips), 0) AS coreml_circuit_trips
-				FROM latest
-				WHERE rn = 1`,
+				 FROM install_snapshots`,
 			)
-			.first<PipelineAggregateRow>(),
+			.bind(cutoff24h, cutoff7d, cutoff30d)
+			.first<SnapshotAggregateRow>(),
 		db
 			.prepare(
-				`WITH latest AS (
-					SELECT app_version,
-						ROW_NUMBER() OVER (PARTITION BY install_id ORDER BY datetime(received_at) DESC, id DESC) AS rn
-					FROM telemetry_reports
-				)
-				SELECT app_version AS label, COUNT(*) AS count
-				FROM latest
-				WHERE rn = 1
-				GROUP BY app_version
-				ORDER BY count DESC, app_version DESC
-				LIMIT 12`,
+				`SELECT COUNT(*) AS total_reports, MAX(received_at) AS last_report_at
+				 FROM telemetry_reports`,
+			)
+			.first<ReportMetaRow>(),
+		db
+			.prepare(
+				`SELECT app_version AS label, COUNT(*) AS count
+				 FROM install_snapshots
+				 GROUP BY app_version
+				 ORDER BY count DESC, app_version DESC
+				 LIMIT 12`,
 			)
 			.all<DistributionRow>(),
 		db
 			.prepare(
-				`WITH latest AS (
-					SELECT chip_tier,
-						ROW_NUMBER() OVER (PARTITION BY install_id ORDER BY datetime(received_at) DESC, id DESC) AS rn
-					FROM telemetry_reports
-				)
-				SELECT chip_tier AS label, COUNT(*) AS count
-				FROM latest
-				WHERE rn = 1
-				GROUP BY chip_tier
-				ORDER BY count DESC, chip_tier ASC
-				LIMIT 12`,
+				`SELECT chip_tier AS label, COUNT(*) AS count
+				 FROM install_snapshots
+				 GROUP BY chip_tier
+				 ORDER BY count DESC, chip_tier ASC
+				 LIMIT 12`,
 			)
 			.all<DistributionRow>(),
 		db
 			.prepare(
-				`WITH latest AS (
-					SELECT channel,
-						ROW_NUMBER() OVER (PARTITION BY install_id ORDER BY datetime(received_at) DESC, id DESC) AS rn
-					FROM telemetry_reports
-				)
-				SELECT channel AS label, COUNT(*) AS count
-				FROM latest
-				WHERE rn = 1
-				GROUP BY channel`,
+				`SELECT channel AS label, COUNT(*) AS count
+				 FROM install_snapshots
+				 GROUP BY channel`,
 			)
 			.all<DistributionRow>(),
 		db
 			.prepare(
-				`SELECT error_codes_json
-				 FROM telemetry_reports
-				 WHERE datetime(received_at) >= datetime('now', '-30 day')
-					AND error_codes_json != '{}'
-				 ORDER BY datetime(received_at) DESC, id DESC
-				 LIMIT 2000`,
+				`SELECT error_codes_json, features_json
+				 FROM install_snapshots
+				 WHERE last_seen_at >= ?
+					AND (error_codes_json != '{}' OR features_json != '{}')`,
 			)
-			.all<ErrorCodesRow>(),
-		db
-			.prepare(
-				`SELECT feature_counts_json
-				 FROM telemetry_reports
-				 WHERE datetime(received_at) >= datetime('now', '-30 day')
-					AND feature_counts_json != '{}'
-				 ORDER BY datetime(received_at) DESC, id DESC
-				 LIMIT 2000`,
-			)
-			.all<FeatureCountsRow>(),
+			.bind(cutoff30d)
+			.all<SnapshotJsonRow>(),
 		db
 			.prepare(
 				`SELECT id, received_at, install_id, app_version, os_version, arch,
@@ -342,14 +366,17 @@ async function handleGetStats(db: D1Database): Promise<Response> {
 					face_done, face_failed, video_done, video_failed,
 					thumb_done, thumb_failed, coreml_circuit_trips, error_codes_json
 				 FROM telemetry_reports
-				 ORDER BY datetime(received_at) DESC, id DESC
+				 ORDER BY received_at DESC, id DESC
 				 LIMIT 30`,
 			)
 			.all<RecentReportRow>(),
 	]);
 
-	const agg = pipelineTotals ?? {
+	let agg: SnapshotAggregateRow = snapshotAgg ?? {
 		install_count: 0,
+		unique_24h: 0,
+		unique_7d: 0,
+		unique_30d: 0,
 		total_assets: 0,
 		ocr_done: 0,
 		ocr_failed: 0,
@@ -363,39 +390,97 @@ async function handleGetStats(db: D1Database): Promise<Response> {
 		thumb_failed: 0,
 		coreml_circuit_trips: 0,
 	};
-
+	let versions = versionDist.results ?? [];
+	let chips = chipDist.results ?? [];
 	const channelBreakdown = { stable: 0, beta: 0 };
-	for (const row of channelDist.results ?? []) {
-		if (row.label === "beta") {
-			channelBreakdown.beta += row.count;
-		} else {
-			channelBreakdown.stable += row.count;
-		}
-	}
-
 	const errorTotals = new Map<string, number>();
-	for (const row of errorRows.results ?? []) {
-		const map = parseCounterMap(row.error_codes_json);
-		for (const [code, count] of Object.entries(map)) {
-			if (count > 0) {
-				errorTotals.set(code, (errorTotals.get(code) ?? 0) + count);
+	const featureTotals = new Map<string, number>();
+
+	if (agg.install_count === 0 && (reportMeta?.total_reports ?? 0) > 0) {
+		// Graceful single-CTE fallback before install_snapshots is populated/backfilled.
+		const fallbackResult = await db
+			.prepare(
+				`WITH latest AS (
+					SELECT
+						install_id, received_at, app_version, chip_tier, channel, total_assets,
+						ocr_done, ocr_failed, siglip_done, siglip_failed,
+						face_done, face_failed, video_done, video_failed,
+						thumb_done, thumb_failed, coreml_circuit_trips,
+						error_codes_json, feature_counts_json,
+						ROW_NUMBER() OVER (PARTITION BY install_id ORDER BY received_at DESC, id DESC) AS rn
+					FROM telemetry_reports
+				)
+				SELECT
+					install_id, received_at, app_version, chip_tier, channel, total_assets,
+					ocr_done, ocr_failed, siglip_done, siglip_failed,
+					face_done, face_failed, video_done, video_failed,
+					thumb_done, thumb_failed, coreml_circuit_trips,
+					error_codes_json, feature_counts_json
+				FROM latest
+				WHERE rn = 1`,
+			)
+			.all<FallbackLatestRow>();
+
+		const versionCounts = new Map<string, number>();
+		const chipCounts = new Map<string, number>();
+		for (const row of fallbackResult.results ?? []) {
+			agg.install_count += 1;
+			if (row.received_at >= cutoff24h) agg.unique_24h += 1;
+			if (row.received_at >= cutoff7d) agg.unique_7d += 1;
+			if (row.received_at >= cutoff30d) {
+				agg.unique_30d += 1;
+				accumulateCounterMap(row.error_codes_json, errorTotals);
+				accumulateCounterMap(row.feature_counts_json, featureTotals);
+			}
+			agg.total_assets += row.total_assets;
+			agg.ocr_done += row.ocr_done;
+			agg.ocr_failed += row.ocr_failed;
+			agg.siglip_done += row.siglip_done;
+			agg.siglip_failed += row.siglip_failed;
+			agg.face_done += row.face_done;
+			agg.face_failed += row.face_failed;
+			agg.video_done += row.video_done;
+			agg.video_failed += row.video_failed;
+			agg.thumb_done += row.thumb_done;
+			agg.thumb_failed += row.thumb_failed;
+			agg.coreml_circuit_trips += row.coreml_circuit_trips;
+
+			versionCounts.set(row.app_version, (versionCounts.get(row.app_version) ?? 0) + 1);
+			chipCounts.set(row.chip_tier, (chipCounts.get(row.chip_tier) ?? 0) + 1);
+			if (row.channel === "beta") {
+				channelBreakdown.beta += 1;
+			} else {
+				channelBreakdown.stable += 1;
 			}
 		}
+
+		versions = Array.from(versionCounts.entries())
+			.map(([label, count]) => ({ label, count }))
+			.sort((a, b) => b.count - a.count || b.label.localeCompare(a.label))
+			.slice(0, 12);
+		chips = Array.from(chipCounts.entries())
+			.map(([label, count]) => ({ label, count }))
+			.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+			.slice(0, 12);
+	} else {
+		for (const row of channelDist.results ?? []) {
+			if (row.label === "beta") {
+				channelBreakdown.beta += row.count;
+			} else {
+				channelBreakdown.stable += row.count;
+			}
+		}
+		for (const row of activeSnapshotJson.results ?? []) {
+			accumulateCounterMap(row.error_codes_json, errorTotals);
+			accumulateCounterMap(row.features_json, featureTotals);
+		}
 	}
+
 	const topErrors = Array.from(errorTotals.entries())
 		.map(([code, count]) => ({ code, count }))
 		.sort((a, b) => b.count - a.count || a.code.localeCompare(b.code))
 		.slice(0, 20);
 
-	const featureTotals = new Map<string, number>();
-	for (const row of featureRows.results ?? []) {
-		const map = parseCounterMap(row.feature_counts_json);
-		for (const [key, count] of Object.entries(map)) {
-			if (count > 0) {
-				featureTotals.set(key, (featureTotals.get(key) ?? 0) + count);
-			}
-		}
-	}
 	const featureCounts = Array.from(featureTotals.entries())
 		.map(([key, count]) => ({
 			key,
@@ -434,13 +519,13 @@ async function handleGetStats(db: D1Database): Promise<Response> {
 
 	return jsonResponse(
 		{
-			generated_at: new Date().toISOString(),
+			generated_at: new Date(nowMs).toISOString(),
 			kpis: {
-				unique_24h: windowCounts?.unique_24h ?? 0,
-				unique_7d: windowCounts?.unique_7d ?? 0,
-				unique_30d: windowCounts?.unique_30d ?? 0,
-				total_reports: windowCounts?.total_reports ?? 0,
-				last_report_at: windowCounts?.last_report_at ?? null,
+				unique_24h: agg.unique_24h,
+				unique_7d: agg.unique_7d,
+				unique_30d: agg.unique_30d,
+				total_reports: reportMeta?.total_reports ?? 0,
+				last_report_at: reportMeta?.last_report_at ?? null,
 				total_installs: agg.install_count,
 				total_assets: agg.total_assets,
 				coreml_circuit_trips: agg.coreml_circuit_trips,
@@ -482,8 +567,8 @@ async function handleGetStats(db: D1Database): Promise<Response> {
 					error_rate_pct: errorRatePct(agg.thumb_done, agg.thumb_failed),
 				},
 			],
-			versions: versionDist.results ?? [],
-			chips: chipDist.results ?? [],
+			versions,
+			chips,
 			channel_breakdown: channelBreakdown,
 			feature_counts: featureCounts,
 			top_errors: topErrors,
@@ -500,7 +585,7 @@ async function handleListAnnouncements(db: D1Database): Promise<Response> {
 			`SELECT id, title, body, severity, min_version, max_version,
 				action_label, action_url, dismissible, active, expires_at, created_at
 			 FROM announcements
-			 ORDER BY datetime(created_at) DESC, created_at DESC
+			 ORDER BY created_at DESC
 			 LIMIT 100`,
 		)
 		.all<AnnouncementRow>();
@@ -515,6 +600,8 @@ async function handleListAnnouncements(db: D1Database): Promise<Response> {
 async function handleCreateAnnouncement(
 	request: Request,
 	db: D1Database,
+	origin: string,
+	ctx?: Pick<ExecutionContext, "waitUntil">,
 ): Promise<Response> {
 	let raw: unknown;
 	try {
@@ -625,6 +712,8 @@ async function handleCreateAnnouncement(
 		created_at: createdAt,
 	};
 
+	await purgeManifestCache(origin, ctx);
+
 	return jsonResponse({ announcement: created }, 201, {
 		"Cache-Control": "no-store",
 	});
@@ -634,6 +723,8 @@ async function handlePatchAnnouncement(
 	request: Request,
 	db: D1Database,
 	id: string,
+	origin: string,
+	ctx?: Pick<ExecutionContext, "waitUntil">,
 ): Promise<Response> {
 	if (!ANNOUNCEMENT_ID_RE.test(id)) {
 		return errorResponse("Invalid announcement id", 400);
@@ -762,6 +853,8 @@ async function handlePatchAnnouncement(
 		)
 		.run();
 
+	await purgeManifestCache(origin, ctx);
+
 	return jsonResponse(
 		{
 			announcement: {
@@ -787,6 +880,8 @@ async function handlePatchAnnouncement(
 async function handleDeleteAnnouncement(
 	db: D1Database,
 	id: string,
+	origin: string,
+	ctx?: Pick<ExecutionContext, "waitUntil">,
 ): Promise<Response> {
 	if (!ANNOUNCEMENT_ID_RE.test(id)) {
 		return errorResponse("Invalid announcement id", 400);
@@ -799,6 +894,7 @@ async function handleDeleteAnnouncement(
 	if ((result.meta.changes ?? 0) === 0) {
 		return errorResponse("Announcement not found", 404);
 	}
+	await purgeManifestCache(origin, ctx);
 	return jsonResponse({ ok: true, id }, 200, { "Cache-Control": "no-store" });
 }
 
@@ -808,7 +904,7 @@ async function handleListReleases(db: D1Database): Promise<Response> {
 			`SELECT version, build, tag, published_at, notes,
 				download_url, sha256, byte_size, ed25519_sig, min_macos, active, channel
 			 FROM releases
-			 ORDER BY datetime(published_at) DESC, published_at DESC
+			 ORDER BY published_at DESC
 			 LIMIT 50`,
 		)
 		.all<ReleaseRow>();
@@ -823,6 +919,8 @@ async function handleListReleases(db: D1Database): Promise<Response> {
 async function handleUpsertRelease(
 	request: Request,
 	db: D1Database,
+	origin: string,
+	ctx?: Pick<ExecutionContext, "waitUntil">,
 ): Promise<Response> {
 	let raw: unknown;
 	try {
@@ -973,12 +1071,16 @@ async function handleUpsertRelease(
 		channel,
 	};
 
+	await purgeManifestCache(origin, ctx);
+
 	return jsonResponse({ release }, 201, { "Cache-Control": "no-store" });
 }
 
 async function handleDeleteRelease(
 	db: D1Database,
 	version: string,
+	origin: string,
+	ctx?: Pick<ExecutionContext, "waitUntil">,
 ): Promise<Response> {
 	if (!VERSION_RE.test(version)) {
 		return errorResponse("Invalid version", 400);
@@ -991,6 +1093,7 @@ async function handleDeleteRelease(
 	if ((result.meta.changes ?? 0) === 0) {
 		return errorResponse("Release not found", 404);
 	}
+	await purgeManifestCache(origin, ctx);
 	return jsonResponse({ ok: true, version }, 200, { "Cache-Control": "no-store" });
 }
 
@@ -998,6 +1101,7 @@ export async function handleAdminApi(
 	request: Request,
 	env: Env,
 	url: URL,
+	ctx?: Pick<ExecutionContext, "waitUntil">,
 ): Promise<Response> {
 	const path = url.pathname;
 	const method = request.method;
@@ -1023,7 +1127,7 @@ export async function handleAdminApi(
 			return handleListAnnouncements(env.DB);
 		}
 		if (method === "POST") {
-			return handleCreateAnnouncement(request, env.DB);
+			return handleCreateAnnouncement(request, env.DB, url.origin, ctx);
 		}
 		return errorResponse("Method not allowed", 405);
 	}
@@ -1037,10 +1141,10 @@ export async function handleAdminApi(
 			return errorResponse("Invalid announcement id", 400);
 		}
 		if (method === "PATCH") {
-			return handlePatchAnnouncement(request, env.DB, id);
+			return handlePatchAnnouncement(request, env.DB, id, url.origin, ctx);
 		}
 		if (method === "DELETE") {
-			return handleDeleteAnnouncement(env.DB, id);
+			return handleDeleteAnnouncement(env.DB, id, url.origin, ctx);
 		}
 		return errorResponse("Method not allowed", 405);
 	}
@@ -1050,7 +1154,7 @@ export async function handleAdminApi(
 			return handleListReleases(env.DB);
 		}
 		if (method === "POST") {
-			return handleUpsertRelease(request, env.DB);
+			return handleUpsertRelease(request, env.DB, url.origin, ctx);
 		}
 		return errorResponse("Method not allowed", 405);
 	}
@@ -1064,7 +1168,7 @@ export async function handleAdminApi(
 			return errorResponse("Invalid version", 400);
 		}
 		if (method === "DELETE") {
-			return handleDeleteRelease(env.DB, version);
+			return handleDeleteRelease(env.DB, version, url.origin, ctx);
 		}
 		return errorResponse("Method not allowed", 405);
 	}

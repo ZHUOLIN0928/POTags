@@ -6,6 +6,7 @@
 		"dev": "cf dev",
 		"build": "cf build",
 		"deploy": "cf deploy",
+		"test": "node --test tests/*.test.ts",
 		"typecheck": "cf workers types && tsc"
 	},
 	"devDependencies": {

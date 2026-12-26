@@ -31,6 +31,42 @@ fi
 
 ICON_PATH="${2:-$CODE_ROOT/apple-app/Resources/AppIcon.icns}"
 
+escape_ere() {
+  printf '%s' "$1" | sed 's/[][\.^$*+?(){}|]/\\&/g'
+}
+
+stop_matching_processes() {
+  local label="$1"
+  local pattern="$2"
+  if ! pgrep -f "$pattern" >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "  正在优雅停止运行中的 $label..."
+  pkill -TERM -f "$pattern" >/dev/null 2>&1 || true
+  local i=0
+  while (( i < 30 )); do
+    if ! pgrep -f "$pattern" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  echo "  [WARN] $label 未在 3s 内退出，发送 SIGKILL" >&2
+  pkill -KILL -f "$pattern" >/dev/null 2>&1 || true
+  sleep 0.1
+}
+
+# 0. 覆盖或重签已安装的 App 包前，先优雅停止指向该包与默认 socket 的进程，防止 ARM64 代码签名失效触发 SIGKILL
+if [[ -d "$APP_BUNDLE" ]]; then
+  BUNDLE_ERE="$(escape_ere "$APP_BUNDLE")"
+  stop_matching_processes "POTagsApp ($APP_BUNDLE)" "${BUNDLE_ERE}/Contents/MacOS/POTagsApp"
+  stop_matching_processes "potagsd ($APP_BUNDLE)" "${BUNDLE_ERE}/Contents/Resources/potagsd"
+fi
+if [[ -z "${POTAGS_SKIP_DEFAULT_SOCKET_STOP:-}" ]]; then
+  TMPDIR_ERE="$(escape_ere "${TMPDIR%/}")"
+  stop_matching_processes "potagsd (default socket)" "potagsd.*--socket[= ](/tmp/potagsd(-[0-9a-f]{8})?\.sock|${TMPDIR_ERE}/potagsd\.sock|/var/folders/[^ ]+/potagsd\.sock)"
+fi
+
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 # 2. 写入标准 macOS Info.plist（让 Spotlight、Dock、通知与窗口标题完整识别）
@@ -110,8 +146,9 @@ for extra_icon in AppIcon-Dark.icns AppIcon-Light.png AppIcon-Dark.png; do
   fi
 done
 
-# 5. Ad-hoc 本地签名（防止 macOS Gatekeeper 阻拦，同时保持 Dock/权限锚定稳定）
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+# 5. Ad-hoc 本地签名（防止 macOS Gatekeeper 阻拦，同时保持 Dock/权限锚定稳定；严禁吞掉签名错误）
+codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
 
 # 6. 主动唤醒 Spotlight 与 LaunchServices 刷新索引
 touch "$APP_BUNDLE"

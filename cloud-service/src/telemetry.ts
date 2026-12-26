@@ -1,9 +1,15 @@
 import {
+	BoundedTokenBucketLimiter,
+	checkRateLimit,
+	getClientIp,
+} from "./security.ts";
+import {
 	BodyReadError,
 	errorResponse,
 	isRecord,
 	jsonResponse,
 	readBoundedJson,
+	tooManyRequestsResponse,
 	type ReleaseChannel,
 	type TelemetryPipelines,
 	type ValidatedTelemetry,
@@ -13,6 +19,17 @@ const MAX_TELEMETRY_BYTES = 8 * 1024;
 const MAX_COUNT = 50_000_000;
 const MAX_MAP_COUNT = 10_000_000;
 const MAX_MAP_KEYS = 32;
+const HEARTBEAT_DEDUP_WINDOW_MS = 10 * 60 * 1000;
+const TELEMETRY_RATE_WINDOW_SECONDS = 60;
+
+const telemetryIpLimiter = new BoundedTokenBucketLimiter(
+	30,
+	TELEMETRY_RATE_WINDOW_SECONDS,
+);
+const telemetryInstallLimiter = new BoundedTokenBucketLimiter(
+	12,
+	TELEMETRY_RATE_WINDOW_SECONDS,
+);
 
 const INSTALL_ID_RE = /^[a-zA-Z0-9-]{8,64}$/;
 const VERSION_RE = /^[0-9A-Za-z._+-]{1,32}$/;
@@ -242,8 +259,23 @@ function validateTelemetryPayload(
 
 export async function handlePostTelemetry(
 	request: Request,
-	db: D1Database,
+	env: Pick<Env, "DB" | "TELEMETRY_LIMITER">,
+	nowMs = Date.now(),
 ): Promise<Response> {
+	const clientIp = getClientIp(request);
+	const ipLimit = await checkRateLimit(
+		`telemetry:ip:${clientIp}`,
+		telemetryIpLimiter,
+		TELEMETRY_RATE_WINDOW_SECONDS,
+		env.TELEMETRY_LIMITER,
+	);
+	if (!ipLimit.allowed) {
+		return tooManyRequestsResponse(
+			"Too many telemetry requests from this IP",
+			ipLimit.retryAfterSeconds,
+		);
+	}
+
 	let rawBody: unknown;
 	try {
 		rawBody = await readBoundedJson(request, MAX_TELEMETRY_BYTES);
@@ -260,11 +292,44 @@ export async function handlePostTelemetry(
 	}
 
 	const data = validated.value;
-	const receivedAt = new Date().toISOString();
+	const installLimit = await checkRateLimit(
+		`telemetry:install:${data.install_id}`,
+		telemetryInstallLimiter,
+		TELEMETRY_RATE_WINDOW_SECONDS,
+		env.TELEMETRY_LIMITER,
+	);
+	if (!installLimit.allowed) {
+		return tooManyRequestsResponse(
+			"Too many telemetry requests for this install_id",
+			installLimit.retryAfterSeconds,
+		);
+	}
+
+	const db = env.DB;
+	if (data.event_type === "heartbeat") {
+		const snapshot = await db
+			.prepare("SELECT last_seen_at FROM install_snapshots WHERE install_id = ?")
+			.bind(data.install_id)
+			.first<{ last_seen_at: string }>();
+		if (snapshot?.last_seen_at) {
+			const lastSeenMs = Date.parse(snapshot.last_seen_at);
+			if (
+				!Number.isNaN(lastSeenMs) &&
+				nowMs - lastSeenMs >= 0 &&
+				nowMs - lastSeenMs < HEARTBEAT_DEDUP_WINDOW_MS
+			) {
+				return jsonResponse({ ok: true, deduplicated: true }, 200, {
+					"Cache-Control": "no-store",
+				});
+			}
+		}
+	}
+
+	const receivedAt = new Date(nowMs).toISOString();
 	const errorCodesJson = JSON.stringify(data.error_codes);
 	const featureCountsJson = JSON.stringify(data.feature_counts);
 
-	await db
+	const insertReport = db
 		.prepare(
 			`INSERT INTO telemetry_reports (
 				received_at,
@@ -318,8 +383,78 @@ export async function handlePostTelemetry(
 			data.coreml_circuit_trips,
 			errorCodesJson,
 			featureCountsJson,
+		);
+
+	const upsertSnapshot = db
+		.prepare(
+			`INSERT INTO install_snapshots (
+				install_id,
+				app_version,
+				chip_tier,
+				channel,
+				total_assets,
+				ocr_done,
+				ocr_failed,
+				siglip_done,
+				siglip_failed,
+				face_done,
+				face_failed,
+				video_done,
+				video_failed,
+				thumb_done,
+				thumb_failed,
+				coreml_circuit_trips,
+				error_codes_json,
+				features_json,
+				first_seen_at,
+				last_seen_at,
+				report_count
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+			ON CONFLICT(install_id) DO UPDATE SET
+				app_version = excluded.app_version,
+				chip_tier = excluded.chip_tier,
+				channel = excluded.channel,
+				total_assets = excluded.total_assets,
+				ocr_done = excluded.ocr_done,
+				ocr_failed = excluded.ocr_failed,
+				siglip_done = excluded.siglip_done,
+				siglip_failed = excluded.siglip_failed,
+				face_done = excluded.face_done,
+				face_failed = excluded.face_failed,
+				video_done = excluded.video_done,
+				video_failed = excluded.video_failed,
+				thumb_done = excluded.thumb_done,
+				thumb_failed = excluded.thumb_failed,
+				coreml_circuit_trips = excluded.coreml_circuit_trips,
+				error_codes_json = excluded.error_codes_json,
+				features_json = excluded.features_json,
+				last_seen_at = excluded.last_seen_at,
+				report_count = install_snapshots.report_count + 1`,
 		)
-		.run();
+		.bind(
+			data.install_id,
+			data.app_version,
+			data.chip_tier,
+			data.channel,
+			data.total_assets,
+			data.pipelines.ocr_done,
+			data.pipelines.ocr_failed,
+			data.pipelines.siglip_done,
+			data.pipelines.siglip_failed,
+			data.pipelines.face_done,
+			data.pipelines.face_failed,
+			data.pipelines.video_done,
+			data.pipelines.video_failed,
+			data.pipelines.thumb_done,
+			data.pipelines.thumb_failed,
+			data.coreml_circuit_trips,
+			errorCodesJson,
+			featureCountsJson,
+			receivedAt,
+			receivedAt,
+		);
+
+	await db.batch([insertReport, upsertSnapshot]);
 
 	return jsonResponse({ ok: true }, 202, { "Cache-Control": "no-store" });
 }
