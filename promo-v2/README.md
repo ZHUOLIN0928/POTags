@@ -28,6 +28,11 @@ Outputs:
 python3 scripts/generate_audio.py --out public/audio/soundtrack.wav
 ```
 
+## Sample photos
+
+Standalone renders download Unsplash License photographs into `samples/hero-photos/`.
+Those files are royalty-free to use; they are not committed to git.
+
 ## Studio
 
 ```bash
