@@ -1,0 +1,545 @@
+{
+  "fps": 60,
+  "bpm": 126.0,
+  "sample_rate": 48000,
+  "duration_sec": 54.0,
+  "hard_cut": {
+    "beat": 109,
+    "frame": 3086,
+    "time": 51.43333333333333
+  },
+  "events": [
+    {
+      "name": "title_slam_memories",
+      "beat": 1,
+      "frame": 0,
+      "time": 0.0,
+      "sample": 0
+    },
+    {
+      "name": "title_slam_zero_cloud",
+      "beat": 3,
+      "frame": 57,
+      "time": 0.95,
+      "sample": 45600
+    },
+    {
+      "name": "title_slam_instant_recall",
+      "beat": 5,
+      "frame": 114,
+      "time": 1.9,
+      "sample": 91200
+    },
+    {
+      "name": "title_slam_meet",
+      "beat": 9,
+      "frame": 229,
+      "time": 3.816667,
+      "sample": 183200
+    },
+    {
+      "name": "flash_slice_0",
+      "beat": 7.0,
+      "frame": 171,
+      "time": 2.85,
+      "sample": 136800
+    },
+    {
+      "name": "flash_slice_1",
+      "beat": 7.25,
+      "frame": 179,
+      "time": 2.983333,
+      "sample": 143200
+    },
+    {
+      "name": "flash_slice_2",
+      "beat": 7.5,
+      "frame": 186,
+      "time": 3.1,
+      "sample": 148800
+    },
+    {
+      "name": "flash_slice_3",
+      "beat": 7.75,
+      "frame": 193,
+      "time": 3.216667,
+      "sample": 154400
+    },
+    {
+      "name": "flash_slice_4",
+      "beat": 8.0,
+      "frame": 200,
+      "time": 3.333333,
+      "sample": 160000
+    },
+    {
+      "name": "flash_slice_5",
+      "beat": 8.25,
+      "frame": 207,
+      "time": 3.45,
+      "sample": 165600
+    },
+    {
+      "name": "flash_slice_6",
+      "beat": 8.5,
+      "frame": 214,
+      "time": 3.566667,
+      "sample": 171200
+    },
+    {
+      "name": "flash_slice_7",
+      "beat": 8.75,
+      "frame": 221,
+      "time": 3.683333,
+      "sample": 176800
+    },
+    {
+      "name": "hero_window_whoosh",
+      "beat": 13,
+      "frame": 343,
+      "time": 5.716667,
+      "sample": 274400
+    },
+    {
+      "name": "hero_low_impact",
+      "beat": 13,
+      "frame": 343,
+      "time": 5.716667,
+      "sample": 274400
+    },
+    {
+      "name": "type_neon_0",
+      "beat": 32,
+      "frame": 886,
+      "time": 14.766667,
+      "sample": 708800
+    },
+    {
+      "name": "type_neon_1",
+      "beat": 32,
+      "frame": 890,
+      "time": 14.833333,
+      "sample": 712000
+    },
+    {
+      "name": "type_neon_2",
+      "beat": 32,
+      "frame": 895,
+      "time": 14.916667,
+      "sample": 716000
+    },
+    {
+      "name": "type_neon_3",
+      "beat": 32,
+      "frame": 899,
+      "time": 14.983333,
+      "sample": 719200
+    },
+    {
+      "name": "diagonal_slice_neon",
+      "beat": 32,
+      "frame": 906,
+      "time": 15.1,
+      "sample": 724800
+    },
+    {
+      "name": "card_pop_neon_0",
+      "beat": 32,
+      "frame": 910,
+      "time": 15.166667,
+      "sample": 728000
+    },
+    {
+      "name": "card_pop_neon_1",
+      "beat": 32,
+      "frame": 914,
+      "time": 15.233333,
+      "sample": 731200
+    },
+    {
+      "name": "card_pop_neon_2",
+      "beat": 32,
+      "frame": 917,
+      "time": 15.283333,
+      "sample": 733600
+    },
+    {
+      "name": "card_pop_neon_3",
+      "beat": 32,
+      "frame": 921,
+      "time": 15.35,
+      "sample": 736800
+    },
+    {
+      "name": "whip_pan_whoosh",
+      "beat": 38,
+      "frame": 1057,
+      "time": 17.616667,
+      "sample": 845600
+    },
+    {
+      "name": "type_mountain_0",
+      "beat": 38,
+      "frame": 1063,
+      "time": 17.716667,
+      "sample": 850400
+    },
+    {
+      "name": "type_mountain_1",
+      "beat": 38,
+      "frame": 1066,
+      "time": 17.766667,
+      "sample": 852800
+    },
+    {
+      "name": "type_mountain_2",
+      "beat": 38,
+      "frame": 1070,
+      "time": 17.833333,
+      "sample": 856000
+    },
+    {
+      "name": "type_mountain_3",
+      "beat": 38,
+      "frame": 1073,
+      "time": 17.883333,
+      "sample": 858400
+    },
+    {
+      "name": "type_mountain_4",
+      "beat": 38,
+      "frame": 1076,
+      "time": 17.933333,
+      "sample": 860800
+    },
+    {
+      "name": "type_mountain_5",
+      "beat": 38,
+      "frame": 1079,
+      "time": 17.983333,
+      "sample": 863200
+    },
+    {
+      "name": "type_mountain_6",
+      "beat": 38,
+      "frame": 1083,
+      "time": 18.05,
+      "sample": 866400
+    },
+    {
+      "name": "type_mountain_7",
+      "beat": 38,
+      "frame": 1086,
+      "time": 18.1,
+      "sample": 868800
+    },
+    {
+      "name": "reverse_slice_mountain",
+      "beat": 38,
+      "frame": 1094,
+      "time": 18.233333,
+      "sample": 875200
+    },
+    {
+      "name": "type_coffee_0",
+      "beat": 44,
+      "frame": 1229,
+      "time": 20.483333,
+      "sample": 983200
+    },
+    {
+      "name": "type_coffee_1",
+      "beat": 44,
+      "frame": 1232,
+      "time": 20.533333,
+      "sample": 985600
+    },
+    {
+      "name": "type_coffee_2",
+      "beat": 44,
+      "frame": 1235,
+      "time": 20.583333,
+      "sample": 988000
+    },
+    {
+      "name": "type_coffee_3",
+      "beat": 44,
+      "frame": 1238,
+      "time": 20.633333,
+      "sample": 990400
+    },
+    {
+      "name": "type_coffee_4",
+      "beat": 44,
+      "frame": 1241,
+      "time": 20.683333,
+      "sample": 992800
+    },
+    {
+      "name": "type_coffee_5",
+      "beat": 44,
+      "frame": 1245,
+      "time": 20.75,
+      "sample": 996000
+    },
+    {
+      "name": "type_cat_0",
+      "beat": 44,
+      "frame": 1251,
+      "time": 20.85,
+      "sample": 1000800
+    },
+    {
+      "name": "type_cat_1",
+      "beat": 44,
+      "frame": 1254,
+      "time": 20.9,
+      "sample": 1003200
+    },
+    {
+      "name": "type_cat_2",
+      "beat": 44,
+      "frame": 1258,
+      "time": 20.966667,
+      "sample": 1006400
+    },
+    {
+      "name": "split_snap_0",
+      "beat": 44,
+      "frame": 1262,
+      "time": 21.033333,
+      "sample": 1009600
+    },
+    {
+      "name": "split_snap_1",
+      "beat": 44,
+      "frame": 1265,
+      "time": 21.083333,
+      "sample": 1012000
+    },
+    {
+      "name": "tri_split_snap_0",
+      "beat": 50,
+      "frame": 1400,
+      "time": 23.333333,
+      "sample": 1120000
+    },
+    {
+      "name": "tri_split_snap_1",
+      "beat": 51,
+      "frame": 1429,
+      "time": 23.816667,
+      "sample": 1143200
+    },
+    {
+      "name": "tri_split_snap_2",
+      "beat": 52,
+      "frame": 1457,
+      "time": 24.283333,
+      "sample": 1165600
+    },
+    {
+      "name": "search_punch",
+      "beat": 54,
+      "frame": 1514,
+      "time": 25.233333,
+      "sample": 1211200
+    },
+    {
+      "name": "dolly_whoosh",
+      "beat": 59,
+      "frame": 1657,
+      "time": 27.616667,
+      "sample": 1325600
+    },
+    {
+      "name": "ai_tag_pill_0",
+      "beat": 60,
+      "frame": 1686,
+      "time": 28.1,
+      "sample": 1348800
+    },
+    {
+      "name": "ai_tag_pill_1",
+      "beat": 61,
+      "frame": 1714,
+      "time": 28.566667,
+      "sample": 1371200
+    },
+    {
+      "name": "ai_tag_pill_2",
+      "beat": 62,
+      "frame": 1743,
+      "time": 29.05,
+      "sample": 1394400
+    },
+    {
+      "name": "ai_tag_pill_3",
+      "beat": 63,
+      "frame": 1771,
+      "time": 29.516667,
+      "sample": 1416800
+    },
+    {
+      "name": "ai_tag_pill_4",
+      "beat": 64,
+      "frame": 1800,
+      "time": 30.0,
+      "sample": 1440000
+    },
+    {
+      "name": "ai_tag_pill_5",
+      "beat": 65,
+      "frame": 1829,
+      "time": 30.483333,
+      "sample": 1463200
+    },
+    {
+      "name": "ai_tag_pill_6",
+      "beat": 66,
+      "frame": 1857,
+      "time": 30.95,
+      "sample": 1485600
+    },
+    {
+      "name": "flip_3d_whoosh",
+      "beat": 70,
+      "frame": 1971,
+      "time": 32.85,
+      "sample": 1576800
+    },
+    {
+      "name": "spec_card_snap_0",
+      "beat": 83,
+      "frame": 2343,
+      "time": 39.05,
+      "sample": 1874400
+    },
+    {
+      "name": "spec_card_snap_1",
+      "beat": 83,
+      "frame": 2347,
+      "time": 39.116667,
+      "sample": 1877600
+    },
+    {
+      "name": "spec_card_snap_2",
+      "beat": 83,
+      "frame": 2351,
+      "time": 39.183333,
+      "sample": 1880800
+    },
+    {
+      "name": "spec_card_snap_3",
+      "beat": 83,
+      "frame": 2356,
+      "time": 39.266667,
+      "sample": 1884800
+    },
+    {
+      "name": "spec_card_snap_4",
+      "beat": 83,
+      "frame": 2360,
+      "time": 39.333333,
+      "sample": 1888000
+    },
+    {
+      "name": "spec_card_snap_5",
+      "beat": 83,
+      "frame": 2364,
+      "time": 39.4,
+      "sample": 1891200
+    },
+    {
+      "name": "dual_window_fan_l",
+      "beat": 90,
+      "frame": 2543,
+      "time": 42.383333,
+      "sample": 2034400
+    },
+    {
+      "name": "dual_window_fan_r",
+      "beat": 90,
+      "frame": 2545,
+      "time": 42.416667,
+      "sample": 2036000
+    },
+    {
+      "name": "data_beam_pulse",
+      "beat": 90,
+      "frame": 2549,
+      "time": 42.483333,
+      "sample": 2039200
+    },
+    {
+      "name": "gallery_burst_101",
+      "beat": 101,
+      "frame": 2857,
+      "time": 47.616667,
+      "sample": 2285600
+    },
+    {
+      "name": "gallery_burst_102",
+      "beat": 102,
+      "frame": 2886,
+      "time": 48.1,
+      "sample": 2308800
+    },
+    {
+      "name": "gallery_burst_103",
+      "beat": 103,
+      "frame": 2914,
+      "time": 48.566667,
+      "sample": 2331200
+    },
+    {
+      "name": "gallery_burst_104",
+      "beat": 104,
+      "frame": 2943,
+      "time": 49.05,
+      "sample": 2354400
+    },
+    {
+      "name": "gallery_burst_105",
+      "beat": 105,
+      "frame": 2971,
+      "time": 49.516667,
+      "sample": 2376800
+    },
+    {
+      "name": "gallery_burst_106",
+      "beat": 106,
+      "frame": 3000,
+      "time": 50.0,
+      "sample": 2400000
+    },
+    {
+      "name": "gallery_burst_107",
+      "beat": 107,
+      "frame": 3029,
+      "time": 50.483333,
+      "sample": 2423200
+    },
+    {
+      "name": "gallery_burst_108",
+      "beat": 108,
+      "frame": 3057,
+      "time": 50.95,
+      "sample": 2445600
+    },
+    {
+      "name": "hard_cut_sub_drop",
+      "beat": 109,
+      "frame": 3086,
+      "time": 51.433333,
+      "sample": 2468800
+    },
+    {
+      "name": "end_slate_piano_bell",
+      "beat": 109,
+      "frame": 3104,
+      "time": 51.733333,
+      "sample": 2483200
+    }
+  ]
+}
