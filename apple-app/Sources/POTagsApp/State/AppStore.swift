@@ -43,7 +43,6 @@ public final class AppStore {
     public var launchPhase: AppLaunchPhase = .onboarding
     public var hasCompletedInitialSetup: Bool = false
     public var isInitialScanning: Bool = false
-    @ObservationIgnored private var lastStreamScanRefreshAt: CFAbsoluteTime = 0
     public var scanProgress: Double = 0.0
     public var scanStageTitle: String = "准备扫描"
     public var scanFoundPhotos: Int = 0
@@ -185,14 +184,14 @@ public final class AppStore {
         let previous = self.rpcBackend
         self.daemonBridge.isEventStreamSubscribed = false
         self.rpcBackend = UnixSocketRPCBackend(socketPath: socketPath)
-        Task { await previous.closeTransport() }
+        previous.closeTransport()
     }
 
     func bindRPCBackend(_ backend: UnixSocketRPCBackend) {
         let previous = self.rpcBackend
         self.daemonBridge.isEventStreamSubscribed = false
         rpcBackend = backend
-        if previous !== backend { Task { await previous.closeTransport() } }
+        if previous !== backend { previous.closeTransport() }
     }
 
     public var activeClient: any POTagsBackendClient {
@@ -324,7 +323,7 @@ public final class AppStore {
         scanFoundPhotos = 0
         scanFoundVideos = 0
 
-        // 默认单一事实源：优先启动并绑定 Rust potagsd（.unixSocketRPC），避免双写与重复全盘扫描
+        // 默认单一事实源：以 Rust potagsd（.unixSocketRPC）为唯一生产引擎，失败即显式报错退出，绝不退回双写分裂模式
         if await tryConnectAndBindDaemonForWorkspace(
             libraryName: effectiveName,
             dbDir: dbDir,
@@ -338,101 +337,14 @@ public final class AppStore {
             return
         }
 
-        // 回退路径：仅在 potagsd 不可用或启动失败时启用本地预览引擎
-        dataSourceMode = .localFolder
-        scanStageTitle = "正在读取目录"
-
-        if rootPaths.isEmpty {
-            _ = await localBackend.loadLocalDirectories(libraryName: effectiveName, dbDir: dbDir, rootPaths: [])
-            let meta = await localBackend.currentLibraryMetadata()
-            activeLibraryId = meta.id
-            await refreshAll()
-            scanProgress = 1.0
-            scanStageTitle = "准备就绪"
-        } else {
-            // 零等待建库：立刻进入图库主界面，边扫边看（最新拍摄优先流式呈现）
-            isInitialScanning = true
-            hasCompletedInitialSetup = true
-            scanStageTitle = "正在扫描媒体文件"
-            lastStreamScanRefreshAt = 0
-            withAnimation(POTagsTheme.springPage) {
-                launchPhase = .workspace
-            }
-            _ = await localBackend.loadLocalDirectories(
-                libraryName: effectiveName,
-                dbDir: dbDir,
-                rootPaths: rootPaths,
-                onBatchReady: { [weak self] in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isInitialScanning else { return }
-                        let now = CFAbsoluteTimeGetCurrent()
-                        guard now - self.lastStreamScanRefreshAt >= 0.45 else { return }
-                        self.lastStreamScanRefreshAt = now
-                        let meta = await self.localBackend.currentLibraryMetadata()
-                        self.activeLibraryId = meta.id
-                        await self.refreshAll()
-                    }
-                },
-                onProgress: { [weak self] done, total, photos, videos in
-                    let ratio = min(0.95, Double(done) / Double(max(1, total)) * 0.95)
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        self.scanProgress = max(self.scanProgress, ratio)
-                        self.scanFoundPhotos = photos
-                        self.scanFoundVideos = videos
-                    }
-                }
-            )
-            if Task.isCancelled {
-                isInitialScanning = false
-                return
-            }
-
-            let meta = await localBackend.currentLibraryMetadata()
-            activeLibraryId = meta.id
-            let initialPolicy: JobPolicy = enableIdleAnalysis ? .auto : .paused
-            _ = try? await localBackend.jobsSetPolicy(JobsSetPolicyParams(libraryId: activeLibraryId, policy: initialPolicy))
-
-            scanStageTitle = "正在建立图库索引"
-            await refreshAll()
-            if Task.isCancelled {
-                isInitialScanning = false
-                return
-            }
-
-            scanFoundPhotos = photoCount
-            scanFoundVideos = videoCount
-            scanProgress = 1.0
-            scanStageTitle = "完成"
-            isInitialScanning = false
-
-            let warmTargets = gridItems.prefix(12).compactMap { item -> (String, MediaKind)? in
-                guard let path = item.filePath, item.mediaKind != .video else { return nil }
-                return (path, item.mediaKind)
-            }
-            ThumbnailCache.shared.prefetch(items: warmTargets, maxPixelSize: thumbnailBucketPixelSize)
-        }
-
-        if Task.isCancelled { return }
-        hasCompletedInitialSetup = true
-        launchPhase = .workspace
-        await analysisCache.configure(directoryPath: dbDir)
-        persistActiveLibrarySnapshotToRegistry()
-        ensureJobTickerRunning()
-        syncLocalToDaemonTask?.cancel()
-        syncLocalToDaemonTask = Task { await syncLocalLibraryToDaemon(rootPaths: rootPaths) }
-        if dataSourceMode == .localFolder && !assets.isEmpty {
-            showSuccessToast("导入照片目录已完成 · 共 \(assets.count) 项")
-            Task { await restorePersistedUserTags() }
-            startBackgroundAppleGeocoding()
-            startBackgroundThumbnailPrewarm()
-            if preferences.enableFaceRecognition { startBackgroundFaceDetection() }
-            if preferences.enableQualityAndDedup { startBackgroundQualityAndDedup() }
-            if preferences.enableIdleAnalysis && preferences.enableAutoOCR { startBackgroundAutoOCR() }
-        }
-        if !rootPaths.isEmpty && assets.isEmpty {
-            toastState.show("所选目录未发现支持的照片或视频", isError: false)
-        }
+        rpcConnected = false
+        isInitialScanning = false
+        scanStageTitle = "本地引擎未就绪"
+        let errorMessage = daemonBridge.lastDaemonError ?? "无法连接本地图库引擎 potagsd，请检查应用完整度或重试"
+        startupLibraryIssue = errorMessage
+        guard !Task.isCancelled else { return }
+        launchPhase = .libraryManager
+        showToast(errorMessage, isError: true)
     }
 
     public func skipOnboarding() async {

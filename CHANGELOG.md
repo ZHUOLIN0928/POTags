@@ -2,6 +2,24 @@
 
 All notable changes to **POTags v2** are documented in this file.
 
+## [2.3.0] — 2026-12-27
+
+### 1. 全栈安全、密码学与数据不变式加固
+- **原片不可变护栏与 Payload Hash**：备注写回原图默认关闭（`embed_exif = false`），避免破坏 `c2pa_verified` 签名及非 JPEG/PNG 原片 `b3:` 内容指纹；显式写回时强制拦截符号链接、只读文件与 C2PA 签名资产并保留原始权限；新增单遍流式 `hash_file_both` 消除非 JPEG/PNG 及大视频双倍全盘读取。
+- **4-Tier 后量子归档与保险箱恢复密钥**：新增 `POTAGSENC4` 双槽流式加密归档与私密保险箱 256-bit 离线恢复密钥（生成、轮换、恢复重置口令）；全链路改用 `ZeroizingKey`/`ZeroizingVec` 自动清零敏感密钥与明文缓冲，补齐改口令暴力退避、KDF 参数同步及合库跳过 `encrypted_vault` 隔离；客户端全面移除未加密假保险箱回退，全链路 Fail-Closed。
+- **MCP 隐私脱敏与安全过滤**：`mcp-server` 递归剥离 `primary_abs_path` 等全部宿主机绝对路径，落地 `safety_filter_mode`（`strict`/`moderate`/`off`），支持复用本机 `potagsd` UDS 共享模型内存并按闲置 TTL 回收。
+- **Obj-C FFI 并发与自更新安全**：`speech_asr.m`、`video_io.m` 补齐 `os_unfair_lock` 消除超时回调竞态，`image_io.m` 共享 `CIContext` 并加空指针保护；自更新器改为按托管 PID/目标路径精准停进程与 `0700` 私有临时目录，拒绝未签名回退包。
+
+### 2. 存储、多线程 SIMD 向量引擎与调度管线提速
+- **SQLite 存储与查询提速**：新库启用 `page_size=8192` 与 `auto_vacuum=INCREMENTAL`，清理 5 个严格冗余前缀索引、压缩已迁 BLOB 的 `embedding_json`、新增重开快路径与二维码/隐私部分索引；`albums()`、`jobs_status()` 与 `TRUTH_CACHE`（3.5s + 缓存 `capability_counts`）大幅削减大库扫描；新增轻量 `places.points` RPC 替代前端全库拉取。
+- **Epoch 向量缓存与混合检索**：修复增量追加条件恒假与隐私残留风险，引入 `Epoch` + `hidden_cnt` 指纹、Singleflight 锁与空闲 TTL 淘汰；SQ8 检索升级为固定容量堆 + 4 线程 SIMD 分片 + `json_each` 预编译重排；语义查询跳过全表 `LIKE '%...%'`，补齐混合中英数字词 bigram 召回。
+- **快慢双车道与零 TIFF 视频管线**：拆分 `fast_worker`（哈希/缩略图）与 `heavy_worker`（图像/视频 AI）独立车道并接入 `Notify` 唤醒与 `SIGTERM` 优雅停机；`vision_ocr` 改用 `CGImageRef` 直通消除 TIFF 往返拷贝；视频补跑 SigLIP2 跳过冗余 ASR/OCR/YOLOX/SFace；拆开 YuNet/SFace 双锁并为 CoreML 熔断增加 15 分钟冷却恢复。
+
+### 3. 持久多路复用 UDS、新交互工作流与零豁免工程治理
+- **传输与单数据源收口**：Swift 侧升级单连接持久多路复用 `MultiplexedUnixSocketTransport`（乱序按 ID 复接、真取消、`EINTR` 重试）并接入 `events.subscribe` 服务端推送；移除生产启动时的 `.localFolder` 脑裂回退与 400ms 暂停僵尸循环；完成 `ContractModels`、`LocalInteractiveBackend`、`RPCMethods` 模块拆分，全仓 319 个生产文件实现 **0 行数豁免**。
+- **新工作流**：新增 Command Palette（命令面板）、Fast Triage（快速初筛）、Storyboard（故事板）及私密保险箱恢复面板。
+- **云端与契约门禁**：Cloudflare Worker + D1 上线 `install_snapshots` 快照表、限流与 10m 心跳去重、去除 `datetime()` 恢复索引与边缘缓存；66 项 RPC 契约 100% 严格对齐并纳入 7 段式 `scripts/verify.sh` 门禁。
+
 ## [2.2.1] — 2026-12-20
 
 ### 原生自更新器与云端体验加固

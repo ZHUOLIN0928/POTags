@@ -68,7 +68,7 @@ struct LogAutoDetectAndSmartClassifierTests {
         #expect(nightRes.isFocusBlurry == false)
 
         // 3. 真实大失焦模糊图：将清晰图案经 CIGaussianBlur(radius: 10) 失焦 -> 精准检出 isFocusBlurry == true
-        let ciCtx = CIContext()
+        let ciCtx = CIContext(options: [.useSoftwareRenderer: true])
         let blurredCI = CIImage(cgImage: sharpBokeh)
             .clampedToExtent()
             .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 10.0])
@@ -128,7 +128,7 @@ struct LogAutoDetectAndSmartClassifierTests {
         let paddedRect = scaled.extent.insetBy(dx: -40, dy: -40)
         let whiteBg = CIImage(color: .white).cropped(to: paddedRect)
         let composed = scaled.composited(over: whiteBg)
-        let qrCG = try #require(CIContext().createCGImage(composed, from: paddedRect))
+        let qrCG = try #require(CIContext(options: [.useSoftwareRenderer: true]).createCGImage(composed, from: paddedRect))
 
         let payloads = DocumentAndQRClassifier.detectQRCodes(in: qrCG)
         #expect(payloads.contains("https://potags.app/demo-qr-2026"))

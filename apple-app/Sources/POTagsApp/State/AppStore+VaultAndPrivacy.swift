@@ -28,25 +28,19 @@ public extension AppStore {
     }
 
     func refreshVaultStatus() async {
-        let bio = VaultBiometricKeychain.probeBiometry()
-        if let libId = effectiveVaultLibraryId {
-            do {
-                let res = try await rpcBackend.vaultStatus(VaultStatusParams(libraryId: libId))
-                vaultState.status = res
-                if res.locked {
-                    vaultState.clearUnlockedData()
-                }
-                return
-            } catch {
-                // Fall back to local status when daemon is restarting or unavailable
-            }
+        guard let libId = effectiveVaultLibraryId else {
+            vaultState.status = VaultStatusResult()
+            vaultState.clearUnlockedData()
+            return
         }
-        vaultState.status = await localBackend.localVaultStatus(
-            libraryId: activeLibraryId,
-            touchIdSupported: bio.supported,
-            biometryType: bio.typeName
-        )
-        if vaultState.status.locked {
+        do {
+            let res = try await rpcBackend.vaultStatus(VaultStatusParams(libraryId: libId))
+            vaultState.status = res
+            if res.locked {
+                vaultState.clearUnlockedData()
+            }
+        } catch {
+            vaultState.status = VaultStatusResult()
             vaultState.clearUnlockedData()
         }
     }
@@ -174,8 +168,6 @@ public extension AppStore {
         vaultState.cancelAutoLockTimer()
         if let libId = effectiveVaultLibraryId {
             _ = try? await rpcBackend.vaultLock(VaultLockParams(libraryId: libId))
-        } else {
-            _ = await localBackend.localVaultLock()
         }
         withAnimation(POTagsTheme.springRecede) {
             vaultState.clearUnlockedData()
@@ -192,21 +184,19 @@ public extension AppStore {
         guard newTrimmed.count >= 4 else {
             return (false, "新口令至少需要 4 个字符")
         }
+        guard let libId = effectiveVaultLibraryId else {
+            let msg = "未连接本地后台引擎，请先启动或重连本地服务后再修改口令"
+            showToast(msg, isError: true)
+            return (false, msg)
+        }
         do {
-            if let libId = effectiveVaultLibraryId {
-                _ = try await rpcBackend.vaultChangePassphrase(
-                    VaultChangePassphraseParams(
-                        libraryId: libId,
-                        oldPassphrase: oldPassphrase,
-                        newPassphrase: newTrimmed
-                    )
-                )
-            } else {
-                _ = try await localBackend.localVaultChangePassphrase(
+            _ = try await rpcBackend.vaultChangePassphrase(
+                VaultChangePassphraseParams(
+                    libraryId: libId,
                     oldPassphrase: oldPassphrase,
                     newPassphrase: newTrimmed
                 )
-            }
+            )
             showSuccessToast("私密保险箱主口令已更新")
             return (true, "主口令已更新")
         } catch {
@@ -219,13 +209,13 @@ public extension AppStore {
             vaultState.clearUnlockedData()
             return
         }
+        guard let libId = effectiveVaultLibraryId else {
+            vaultState.clearUnlockedData()
+            vaultState.errorMessage = "未连接本地后台引擎，无法加载私密保险箱内容"
+            return
+        }
         do {
-            let res: VaultListResult
-            if let libId = effectiveVaultLibraryId {
-                res = try await rpcBackend.vaultList(VaultListParams(libraryId: libId, limit: 500))
-            } else {
-                res = try await localBackend.localVaultList()
-            }
+            let res = try await rpcBackend.vaultList(VaultListParams(libraryId: libId, limit: 500))
             vaultState.items = res.items
             var paths = vaultState.previewPathsByAssetId
             let missingIds = res.items.map(\.assetId).filter { id in
@@ -235,15 +225,14 @@ public extension AppStore {
             vaultState.gridItems = res.items.map { AssetGridItem(asset: $0, filePath: paths[$0.assetId]) }
 
             if !missingIds.isEmpty {
-                let libId = effectiveVaultLibraryId; let rpc = rpcBackend; let local = localBackend
+                let rpc = rpcBackend
                 await withTaskGroup(of: (String, String?).self) { group in
                     var nextIndex = 0
                     func enqueueNext() {
                         guard nextIndex < missingIds.count else { return }
                         let id = missingIds[nextIndex]; nextIndex += 1
                         group.addTask {
-                            if let libId { return (id, (try? await rpc.vaultPreview(VaultPreviewParams(libraryId: libId, assetId: id)))?.previewPath) }
-                            return (id, (try? await local.localVaultPreview(assetId: id))?.previewPath)
+                            return (id, (try? await rpc.vaultPreview(VaultPreviewParams(libraryId: libId, assetId: id)))?.previewPath)
                         }
                     }
                     for _ in 0..<min(6, missingIds.count) { enqueueNext() }
@@ -268,13 +257,12 @@ public extension AppStore {
            FileManager.default.fileExists(atPath: cached) {
             return cached
         }
+        guard let libId = effectiveVaultLibraryId else {
+            vaultState.errorMessage = "未连接本地后台引擎，无法预览私密保险箱内容"
+            return nil
+        }
         do {
-            let res: VaultPreviewResult
-            if let libId = effectiveVaultLibraryId {
-                res = try await rpcBackend.vaultPreview(VaultPreviewParams(libraryId: libId, assetId: assetId))
-            } else {
-                res = try await localBackend.localVaultPreview(assetId: assetId)
-            }
+            let res = try await rpcBackend.vaultPreview(VaultPreviewParams(libraryId: libId, assetId: assetId))
             vaultState.previewPathsByAssetId[assetId] = res.previewPath
             return res.previewPath
         } catch {
@@ -343,6 +331,10 @@ public extension AppStore {
 
     func moveAssetsOutOfVault(_ vaultAssetIds: [String]) async {
         guard !vaultAssetIds.isEmpty else { return }
+        guard let libId = effectiveVaultLibraryId else {
+            showToast("未连接本地后台引擎，请先启动或重连本地服务后再移出保险箱", isError: true)
+            return
+        }
         vaultState.isBusy = true
         defer { vaultState.isBusy = false }
 
@@ -353,19 +345,13 @@ public extension AppStore {
         )
 
         do {
-            let restoredCount: Int
-            if let libId = effectiveVaultLibraryId {
-                let res = try await rpcBackend.vaultMoveOut(VaultMoveParams(libraryId: libId, assetIds: vaultAssetIds))
-                restoredCount = res.movedOut
-                if dataSourceMode != .unixSocketRPC {
-                    let matchingLocalIds = cachedAllAssets
-                        .filter { targetFilenames.contains($0.primaryFilename.lowercased()) }
-                        .map(\.assetId)
-                    await localBackend.markAssetsVaulted(matchingLocalIds, vaulted: false)
-                }
-            } else {
-                let res = try await localBackend.localVaultMoveOut(assetIds: vaultAssetIds)
-                restoredCount = res.movedOut
+            let res = try await rpcBackend.vaultMoveOut(VaultMoveParams(libraryId: libId, assetIds: vaultAssetIds))
+            let restoredCount = res.movedOut
+            if dataSourceMode != .unixSocketRPC {
+                let matchingLocalIds = cachedAllAssets
+                    .filter { targetFilenames.contains($0.primaryFilename.lowercased()) }
+                    .map(\.assetId)
+                await localBackend.markAssetsVaulted(matchingLocalIds, vaulted: false)
             }
             if let activeLb = vaultState.activeVaultLightboxAssetId, vaultAssetIds.contains(activeLb) {
                 vaultState.activeVaultLightboxAssetId = nil

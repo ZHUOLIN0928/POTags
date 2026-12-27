@@ -30,7 +30,13 @@ export XDG_DATA_HOME="$_potags_dev_dir/xdg-data"
 export XDG_CONFIG_HOME="$_potags_dev_dir/xdg-config"
 
 export CARGO_HOME="$_potags_dev_dir/cargo"
-export RUSTUP_HOME="$_potags_dev_dir/rustup"
+if [[ -d "$_potags_dev_dir/rustup/toolchains" ]] && [[ -n "$(ls -A "$_potags_dev_dir/rustup/toolchains" 2>/dev/null)" ]]; then
+  export RUSTUP_HOME="$_potags_dev_dir/rustup"
+elif [[ -d "/Volumes/ZHUOLIN/AppData/Rust/.rustup/toolchains" ]] && [[ -n "$(ls -A "/Volumes/ZHUOLIN/AppData/Rust/.rustup/toolchains" 2>/dev/null)" ]]; then
+  export RUSTUP_HOME="/Volumes/ZHUOLIN/AppData/Rust/.rustup"
+else
+  export RUSTUP_HOME="$_potags_dev_dir/rustup"
+fi
 export CARGO_TARGET_DIR="$_potags_dev_dir/cargo-target"
 
 export PIP_CACHE_DIR="$_potags_dev_dir/pip"
@@ -44,9 +50,11 @@ case ":$PATH:" in
   *) export PATH="$CARGO_HOME/bin:$_potags_dev_dir/bin:$PATH" ;;
 esac
 
-if ! command -v cargo >/dev/null 2>&1 && [[ -x "/Volumes/ZHUOLIN/AppData/Rust/.cargo/bin/cargo" ]]; then
-  export RUSTUP_HOME="/Volumes/ZHUOLIN/AppData/Rust/.rustup"
-  export PATH="/Volumes/ZHUOLIN/AppData/Rust/.cargo/bin:$PATH"
+if [[ -x "/Volumes/ZHUOLIN/AppData/Rust/.cargo/bin/cargo" ]]; then
+  case ":$PATH:" in
+    *":/Volumes/ZHUOLIN/AppData/Rust/.cargo/bin:"*) ;;
+    *) export PATH="/Volumes/ZHUOLIN/AppData/Rust/.cargo/bin:$PATH" ;;
+  esac
 fi
 
 mkdir -p "$TMPDIR" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" \

@@ -99,6 +99,9 @@ public extension AppStore {
             dbDir: stdDbDir,
             rootPaths: normalizedRoots
         )
+        guard rpcConnected else {
+            return startupLibraryIssue ?? "无法连接本地引擎"
+        }
 
         knownLibraries = libraryRegistry.upsert(
             name: effectiveName,
@@ -135,21 +138,24 @@ public extension AppStore {
         daemonBridge.resetForNewLibrary()
         rpcConnected = false
         startupLibraryIssue = nil
-        showLibraryManagerSheet = false
-
-        knownLibraries = libraryRegistry.upsert(
-            name: resolvedName,
-            dbDir: stdDbDir,
-            rootPaths: rootPaths,
-            assetCount: inspected?.assetCount ?? 0,
-            markActive: true
-        )
 
         await startLibraryScanAndEnter(
             libraryName: resolvedName,
             dbDir: stdDbDir,
             rootPaths: rootPaths
         )
+        guard rpcConnected else {
+            return startupLibraryIssue ?? "无法连接本地引擎"
+        }
+
+        knownLibraries = libraryRegistry.upsert(
+            name: resolvedName,
+            dbDir: stdDbDir,
+            rootPaths: rootPaths,
+            assetCount: max(totalLibraryAssetCount, inspected?.assetCount ?? 0),
+            markActive: true
+        )
+        showLibraryManagerSheet = false
         return nil
     }
 

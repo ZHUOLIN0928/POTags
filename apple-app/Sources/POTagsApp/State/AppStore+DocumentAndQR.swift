@@ -59,6 +59,30 @@ public extension AppStore {
         }
     }
 
+    /// 将 Apple Vision 二维码识别结果持久化至 Rust `potagsd`（仅在 `.unixSocketRPC` 且已连接时写入）
+    func persistQRCodeToDaemonIfConnected(assetId: String, payloads: [String]) async {
+        guard rpcConnected, dataSourceMode == .unixSocketRPC, !payloads.isEmpty else { return }
+        do {
+            _ = try await rpcBackend.assetsUpsertSignal(
+                AssetsUpsertSignalParams(
+                    assetId: assetId,
+                    signalType: "ocr_text",
+                    extractorName: "apple_vision_qr",
+                    extractorVersion: "1",
+                    confidence: 0.99,
+                    textSummary: payloads.joined(separator: "\n"),
+                    payloadJson: .object([
+                        "has_qr_code": .bool(true),
+                        "count": .number(Double(payloads.count)),
+                        "payloads": .array(payloads.map { .string($0) })
+                    ])
+                )
+            )
+        } catch {
+            NSLog("[POTags] persistQRCodeToDaemonIfConnected failed (%@): %@", assetId, error.localizedDescription)
+        }
+    }
+
     /// 后台高速 Apple Vision 二维码扫描（优先命中外置盘缓存 0ms 恢复，结果自动归入侧边栏「二维码」分类）
     func runBackgroundQRCodeScan(
         batch: [AssetSummary],
@@ -89,7 +113,14 @@ public extension AppStore {
         }
 
         if !restoredQRSignals.isEmpty {
-            await localBackend.applyQRCodeSignals(restoredQRSignals)
+            if dataSourceMode == .unixSocketRPC {
+                for (aid, sig) in restoredQRSignals {
+                    let payloads = sig.payloadJson?.objectValue?["payloads"]?.arrayValue?.compactMap(\.stringValue) ?? []
+                    await persistQRCodeToDaemonIfConnected(assetId: aid, payloads: payloads)
+                }
+            } else {
+                await localBackend.applyQRCodeSignals(restoredQRSignals)
+            }
             patchLocalQRSignals(restoredQRSignals)
             await refreshSmartAlbumsAndPeopleLight()
         }
@@ -114,12 +145,15 @@ public extension AppStore {
                     assetId: item.asset.assetId,
                     payloads: payloads
                 )
+                await persistQRCodeToDaemonIfConnected(assetId: item.asset.assetId, payloads: payloads)
             }
             scanned += 1
             if scanned % 20 == 0 {
                 await analysisCache.flush()
                 if !pendingBatch.isEmpty {
-                    await localBackend.applyQRCodeSignals(pendingBatch)
+                    if dataSourceMode != .unixSocketRPC {
+                        await localBackend.applyQRCodeSignals(pendingBatch)
+                    }
                     patchLocalQRSignals(pendingBatch)
                     pendingBatch.removeAll(keepingCapacity: true)
                     await refreshSmartAlbumsAndPeopleLight()
@@ -130,7 +164,9 @@ public extension AppStore {
 
         await analysisCache.flush()
         if !pendingBatch.isEmpty, !Task.isCancelled {
-            await localBackend.applyQRCodeSignals(pendingBatch)
+            if dataSourceMode != .unixSocketRPC {
+                await localBackend.applyQRCodeSignals(pendingBatch)
+            }
             patchLocalQRSignals(pendingBatch)
             await refreshSmartAlbumsAndPeopleLight()
             if case .album(let id) = selection, id == "smart-qrcodes" {

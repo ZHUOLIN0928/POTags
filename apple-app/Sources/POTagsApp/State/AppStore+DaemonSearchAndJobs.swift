@@ -8,7 +8,7 @@ public extension AppStore {
     /// 订阅 `potagsd` 持久多路复用 UDS 服务端推送通知（`events.jobs_changed`），大幅降低前台轮询频率
     func subscribeToDaemonEvents() async {
         guard rpcConnected else { return }
-        await rpcBackend.setEventNotificationHandler { [weak self] _ in
+        rpcBackend.setEventNotificationHandler { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleDaemonPushEvent()
             }

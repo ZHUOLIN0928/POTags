@@ -249,7 +249,7 @@ public extension AppStore {
     /// 真实 Apple Vision 人脸检测与特征聚类（优先复用外置盘持久化特征，避免重复推理）
     func startBackgroundFaceDetection(forceAll: Bool = false) {
         faceDetectTask?.cancel()
-        guard preferences.enableFaceRecognition else { return }
+        guard preferences.enableFaceRecognition, dataSourceMode != .unixSocketRPC else { return }
         let batch = cachedAllAssets.filter {
             $0.mediaKind != .video && allFilePathMap[$0.assetId] != nil
         }
