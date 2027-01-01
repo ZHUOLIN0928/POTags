@@ -16,14 +16,32 @@ APP_VERSION="${POTAGS_APP_VERSION:-2.3.0}"
 INSTALL_DIR="${POTAGS_DEV_APP_DIR:-$HOME/Applications}"
 APP_BUNDLE="$INSTALL_DIR/${APP_NAME}.app"
 
-# 1. 自动寻找最新编译的 POTagsApp 二进制（优先显式参数 -> release -> debug）
+# 1. 自动寻找最新编译的 POTagsApp 二进制（优先显式参数 -> 所有 release 产物中最新 -> debug 产物中最新）
 BIN_PATH="${1:-}"
 if [[ -z "$BIN_PATH" ]]; then
-  if [[ -x "$POTAGS_SWIFT_BUILD/release/POTagsApp" ]]; then
-    BIN_PATH="$POTAGS_SWIFT_BUILD/release/POTagsApp"
-  elif [[ -x "$POTAGS_SWIFT_BUILD/debug/POTagsApp" ]]; then
-    BIN_PATH="$POTAGS_SWIFT_BUILD/debug/POTagsApp"
-  else
+  pick_newest_bin() {
+    local best=""
+    local cand=""
+    for cand in "$@"; do
+      if [[ -x "$cand" ]]; then
+        if [[ -z "$best" || "$cand" -nt "$best" ]]; then
+          best="$cand"
+        fi
+      fi
+    done
+    printf '%s' "$best"
+  }
+  BIN_PATH="$(pick_newest_bin \
+    "$POTAGS_SWIFT_BUILD/release/POTagsApp" \
+    "$CODE_ROOT/apple-app/.build/release/POTagsApp" \
+    "$CODE_ROOT/apple-app/.build/arm64-apple-macosx/release/POTagsApp")"
+  if [[ -z "$BIN_PATH" ]]; then
+    BIN_PATH="$(pick_newest_bin \
+      "$POTAGS_SWIFT_BUILD/debug/POTagsApp" \
+      "$CODE_ROOT/apple-app/.build/debug/POTagsApp" \
+      "$CODE_ROOT/apple-app/.build/arm64-apple-macosx/debug/POTagsApp")"
+  fi
+  if [[ -z "$BIN_PATH" ]]; then
     echo "[ERROR] 未找到已编译的 POTagsApp，请先执行 swift build。" >&2
     exit 1
   fi
