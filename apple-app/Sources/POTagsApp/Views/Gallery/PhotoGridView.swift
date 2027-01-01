@@ -185,19 +185,21 @@ public struct PhotoGridView: View {
                             }
                             PhotoGridScopedSearchFooter(store: store)
                         }
-                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("photoGridViewport")).minY } action: { minY in
-                            stickyHeaderState.updateViewportScroll(
-                                contentMinY: minY,
-                                isFlatGrid: !store.preferences.groupByMonth && !isDuplicatesGroupedView && !store.gridItems.isEmpty,
-                                anchorTracker: anchorTracker, assets: store.assets, indexById: store.assetIndexById,
-                                flatTopThreshold: hasTopBanner ? 110.0 : 44.0
-                            )
-                        }
                         .animation(POTagsTheme.springSelect, value: store.preferences.groupByMonth)
                         .overlay { MarqueeSelectionBoxOverlay(state: marqueeOverlay) }
                         .coordinateSpace(name: "photoGridSpace")
                         .contentShape(Rectangle())
                         .simultaneousGesture(store.selectionState.isMultiSelectMode && !store.preferences.groupByMonth ? marqueeSelectionGesture : nil)
+                    }
+                    .onScrollGeometryChange(for: CGFloat.self) { geo in
+                        geo.contentOffset.y + geo.contentInsets.top
+                    } action: { _, newOffsetY in
+                        stickyHeaderState.updateScrollGeometry(
+                            scrollOffsetY: newOffsetY,
+                            isFlatGrid: !store.preferences.groupByMonth && !isDuplicatesGroupedView && !store.gridItems.isEmpty,
+                            anchorTracker: anchorTracker, assets: store.assets, indexById: store.assetIndexById,
+                            topThreshold: hasTopBanner ? 110.0 : 32.0
+                        )
                     }
                     .coordinateSpace(name: "photoGridViewport")
                     .simultaneousGesture(gridPinchGesture)

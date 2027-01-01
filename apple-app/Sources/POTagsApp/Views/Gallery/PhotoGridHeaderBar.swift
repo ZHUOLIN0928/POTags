@@ -215,8 +215,11 @@ struct PhotoGridHeaderBar: View {
     }
 }
 
-/// Isolated header title observer supporting State A (at top), State B (scroll down -> date promoted),
-/// and State C (scroll up while down -> primary title emerges while date glides down into pill).
+/// Isolated header title observer supporting:
+/// - State A (at top): primary category/library title at full crispness
+/// - State B (scrolling down): active date smoothly promoted into headline
+/// - State C (scrolling up mid-list): primary title smoothly emerges back on top while date
+///   glides downward & scales into `HeaderActiveDatePillView` directly underneath.
 private struct HeaderDynamicTitleView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -226,57 +229,36 @@ private struct HeaderDynamicTitleView: View {
 
     var body: some View {
         let activeMonth = isStickyMonthEnabled ? stickyHeaderState?.activeMonthTitle : nil
-        let incomingMonth = isStickyMonthEnabled ? stickyHeaderState?.incomingMonthTitle : nil
         let isRevealing = isStickyMonthEnabled && (stickyHeaderState?.isRevealingPrimaryTitle ?? false) && activeMonth != nil
-        let progress: CGFloat = (isStickyMonthEnabled && !reduceMotion && !isRevealing) ? (stickyHeaderState?.pushProgress ?? 0) : 0
-        let rowHeight: CGFloat = 32
+        let showDateHeadline = activeMonth != nil && !isRevealing
+        let displayedText = showDateHeadline ? (activeMonth ?? defaultTitle) : defaultTitle
         let shadowColor = colorScheme == .dark ? Color.black.opacity(0.45) : Color.white.opacity(0.85)
 
         ZStack(alignment: .leading) {
-            if let activeMonth {
-                Text(defaultTitle)
-                    .font(POTagsTheme.fontTitle2).tracking(-0.4).foregroundStyle(.primary)
-                    .shadow(color: shadowColor, radius: 2, y: 0.5).lineLimit(1)
-                    .scaleEffect(isRevealing || reduceMotion ? 1.0 : 0.94, anchor: .leading)
-                    .offset(y: isRevealing ? 0 : (reduceMotion ? 0 : -16))
-                    .opacity(isRevealing ? 1.0 : 0.0)
-
-                Text(activeMonth)
-                    .font(POTagsTheme.fontTitle2).tracking(-0.4).foregroundStyle(.primary)
-                    .shadow(color: shadowColor, radius: 2, y: 0.5).lineLimit(1)
-                    .scaleEffect(isRevealing && !reduceMotion ? 0.62 : 1.0, anchor: .leading)
-                    .offset(y: isRevealing ? (reduceMotion ? 0 : 24) : (incomingMonth != nil ? -progress * rowHeight : 0))
-                    .opacity(isRevealing ? 0.0 : (incomingMonth != nil ? Double(max(0, 1 - progress * 1.15)) : 1.0))
-
-                if let incomingMonth, !isRevealing, progress > 0.02 {
-                    Text(incomingMonth)
-                        .font(POTagsTheme.fontTitle2).tracking(-0.4).foregroundStyle(.primary)
-                        .shadow(color: shadowColor, radius: 2, y: 0.5).lineLimit(1)
-                        .offset(y: (1 - progress) * rowHeight).opacity(Double(min(1, progress * 1.15)))
-                        .frame(height: rowHeight, alignment: .leading).clipped()
-                }
-            } else {
-                ZStack(alignment: .leading) {
-                    Text(defaultTitle)
-                        .font(POTagsTheme.fontTitle2).tracking(-0.4).foregroundStyle(.primary)
-                        .shadow(color: shadowColor, radius: 2, y: 0.5).lineLimit(1)
-                        .offset(y: incomingMonth != nil ? -progress * rowHeight : 0)
-                        .opacity(incomingMonth != nil ? Double(max(0, 1 - progress * 1.15)) : 1)
-
-                    if let incomingMonth, progress > 0.02 {
-                        Text(incomingMonth)
-                            .font(POTagsTheme.fontTitle2).tracking(-0.4).foregroundStyle(.primary)
-                            .shadow(color: shadowColor, radius: 2, y: 0.5).lineLimit(1)
-                            .offset(y: (1 - progress) * rowHeight).opacity(Double(min(1, progress * 1.15)))
-                    }
-                }
-                .frame(height: rowHeight, alignment: .leading)
-                .clipped()
-            }
+            Text(displayedText)
+                .id(showDateHeadline ? "date-\(displayedText)" : "primary-\(displayedText)")
+                .font(POTagsTheme.fontTitle2)
+                .tracking(-0.4)
+                .foregroundStyle(.primary)
+                .shadow(color: shadowColor, radius: 2, y: 0.5)
+                .lineLimit(1)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .asymmetric(
+                            insertion: .offset(y: showDateHeadline ? 14 : -14)
+                                .combined(with: .scale(scale: 0.96, anchor: .leading))
+                                .combined(with: .opacity),
+                            removal: .offset(y: showDateHeadline ? -14 : 14)
+                                .combined(with: .scale(scale: showDateHeadline ? 0.96 : 0.88, anchor: .leading))
+                                .combined(with: .opacity)
+                        )
+                )
         }
-        .frame(height: rowHeight, alignment: .leading)
-        .animation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion), value: isRevealing)
-        .animation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion), value: activeMonth != nil)
+        .frame(height: 32, alignment: .leading)
+        .clipped()
+        .animation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion), value: showDateHeadline)
+        .animation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion), value: displayedText)
     }
 }
 
@@ -294,18 +276,18 @@ private struct HeaderActiveDatePillView: View {
                 Text(activeMonth)
                     .font(POTagsTheme.fontMicro)
                     .monospacedDigit()
-                    .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.90 : 0.85))
+                    .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.92 : 0.86))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(Capsule(style: .continuous).fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08)))
+                    .background(Capsule(style: .continuous).fill(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.09)))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .transition(
                         reduceMotion
                             ? .opacity
                             : .asymmetric(
-                                insertion: .offset(y: -14).combined(with: .scale(scale: 1.22, anchor: .leading)).combined(with: .opacity),
-                                removal: .offset(y: -14).combined(with: .scale(scale: 1.22, anchor: .leading)).combined(with: .opacity)
+                                insertion: .offset(y: -8).combined(with: .scale(scale: 1.15, anchor: .leading)).combined(with: .opacity),
+                                removal: .offset(y: -8).combined(with: .scale(scale: 1.15, anchor: .leading)).combined(with: .opacity)
                             )
                     )
             }

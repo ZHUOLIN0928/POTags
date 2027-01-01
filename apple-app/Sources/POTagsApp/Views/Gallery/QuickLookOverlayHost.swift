@@ -11,9 +11,7 @@ struct QuickLookOverlayHost: View {
 
     @ViewState private var presentedAssetId: String?
     @ViewState private var isExpanded: Bool = false
-    @ViewState private var isInfoRevealed: Bool = false
     @ViewState private var expandTask: Task<Void, Never>?
-    @ViewState private var infoRevealTask: Task<Void, Never>?
     @ViewState private var collapseTask: Task<Void, Never>?
 
     var body: some View {
@@ -37,7 +35,6 @@ struct QuickLookOverlayHost: View {
                     asset: qlAsset,
                     originFrame: heroState.originFrame(for: qlAsset.assetId),
                     isExpanded: isExpanded,
-                    isInfoRevealed: isInfoRevealed,
                     isPlaybackActive: heroState.quickLookAssetId == qlAsset.assetId && isExpanded,
                     onDismiss: dismiss,
                     onOpenDetail: { heroState.openLightboxWithHero(assetId: $0, store: store, reduceMotion: reduceMotion) }
@@ -52,7 +49,6 @@ struct QuickLookOverlayHost: View {
                 cancelTasks()
                 presentedAssetId = nil
                 isExpanded = false
-                isInfoRevealed = false
                 heroState.quickLookPresentedAssetId = nil
             }
         }
@@ -64,13 +60,11 @@ struct QuickLookOverlayHost: View {
                 heroState.quickLookPresentedAssetId = newId
                 if wasOpen {
                     isExpanded = true
-                    isInfoRevealed = true
                 } else {
                     var instant = Transaction()
                     instant.disablesAnimations = true
                     withTransaction(instant) {
                         isExpanded = false
-                        isInfoRevealed = false
                     }
                     // Yield one frame so SwiftUI commits the exact originating grid cell rect before springing open.
                     expandTask = Task { @MainActor in
@@ -80,22 +74,8 @@ struct QuickLookOverlayHost: View {
                             isExpanded = true
                         }
                     }
-                    infoRevealTask = Task { @MainActor in
-                        if !reduceMotion {
-                            try? await Task.sleep(for: .milliseconds(50))
-                        } else {
-                            await Task.yield()
-                        }
-                        guard !Task.isCancelled, heroState.quickLookAssetId == newId else { return }
-                        withAnimation(POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion)) {
-                            isInfoRevealed = true
-                        }
-                    }
                 }
             } else {
-                withAnimation(reduceMotion ? .easeOut(duration: 0.1) : .easeOut(duration: 0.15)) {
-                    isInfoRevealed = false
-                }
                 withAnimation(POTagsTheme.motion(POTagsTheme.springRecede, reduceMotion: reduceMotion)) {
                     isExpanded = false
                 }
@@ -134,8 +114,6 @@ struct QuickLookOverlayHost: View {
     private func cancelTasks() {
         expandTask?.cancel()
         expandTask = nil
-        infoRevealTask?.cancel()
-        infoRevealTask = nil
         collapseTask?.cancel()
         collapseTask = nil
     }

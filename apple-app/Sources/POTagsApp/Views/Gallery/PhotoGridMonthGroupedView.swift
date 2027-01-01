@@ -198,7 +198,7 @@ private struct MonthBucketHeaderRow: View {
         .opacity(headerOpacity)
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("photoGridViewport")).minY } action: { minY in
             let threshold = GridStickyHeaderState.defaultThreshold
-            let band = GridStickyHeaderState.pushBand
+            let band = GridStickyHeaderState.fadeBand
             stickyHeaderState?.updateHeaderMinY(minY, for: bucketId, threshold: threshold)
             let fade: Double
             if minY >= threshold + band {
