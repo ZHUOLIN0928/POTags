@@ -137,9 +137,17 @@ public struct VideoTimelinePresentation: Equatable, Sendable {
             let audioActive = seg["has_audio_activity"]?.boolValue ?? false
             let rawOCR = seg["ocr_text"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
             let ocrText = (rawOCR?.isEmpty == false) ? rawOCR : nil
-            let objects = seg["objects"]?.arrayValue?
+            let rawObjects = seg["objects"]?.arrayValue?
                 .compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty } ?? []
+            var objects: [String] = []
+            objects.reserveCapacity(rawObjects.count)
+            for raw in rawObjects {
+                let localized = localizeDetectedObject(raw)
+                if !localized.isEmpty && !objects.contains(localized) {
+                    objects.append(localized)
+                }
+            }
 
             parsedSegments.append(
                 VideoTimelineSegmentPresentation(
@@ -187,6 +195,9 @@ public struct VideoTimelinePresentation: Equatable, Sendable {
             let startMs = intVal(s["start_ms"]) ?? 0
             let endMs = intVal(s["end_ms"]) ?? startMs
             let conf = doubleVal(s["confidence"]) ?? 0.85
+            if isLikelyCorruptedTranscript(text: text, locale: locale, confidence: conf) {
+                continue
+            }
             segs.append(
                 VideoTranscriptSegmentPresentation(
                     index: idx,
@@ -197,10 +208,62 @@ public struct VideoTimelinePresentation: Equatable, Sendable {
                 )
             )
         }
-        let fullText = (obj["full_text"]?.stringValue ?? sig.textSummary ?? segs.map(\.text).joined(separator: " "))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawFull = (obj["full_text"]?.stringValue ?? sig.textSummary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let fullText: String
+        if !segs.isEmpty {
+            fullText = segs.map(\.text).joined(separator: " ")
+        } else if !rawFull.isEmpty && !isLikelyCorruptedTranscript(text: rawFull, locale: locale, confidence: 0.5) {
+            fullText = rawFull
+        } else {
+            fullText = ""
+        }
         return VideoTranscriptPresentation(status: status, locale: locale, fullText: fullText, segments: segs)
     }
+
+    /// 过滤旧版 zh-CN ASR 对外语/噪声产生的日文假名混杂乱码（如「中山大学員の料団…」）
+    private static func isLikelyCorruptedTranscript(text: String, locale: String, confidence: Double) -> Bool {
+        if confidence < 0.38 { return true }
+        let lowerLocale = locale.lowercased()
+        let hasKana = text.unicodeScalars.contains { ($0.value >= 0x3040 && $0.value <= 0x30FF) }
+        let hasHangul = text.unicodeScalars.contains { ($0.value >= 0xAC00 && $0.value <= 0xD7AF) }
+        if lowerLocale.hasPrefix("zh") && (hasKana || hasHangul) {
+            return true
+        }
+        if lowerLocale.hasPrefix("en") && (hasKana || hasHangul) {
+            return true
+        }
+        return false
+    }
+
+    /// COCO 80 类英文物体标签本地化（兼容已入库旧数据，彻底消除时间轴里裸露的英文 `person` 等）
+    private static func localizeDetectedObject(_ raw: String) -> String {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return cocoZhMap[key] ?? raw
+    }
+
+    private static let cocoZhMap: [String: String] = [
+        "person": "人物", "bicycle": "自行车", "car": "汽车", "motorcycle": "摩托车",
+        "airplane": "飞机", "bus": "公交车", "train": "火车", "truck": "卡车",
+        "boat": "船只", "traffic light": "红绿灯", "fire hydrant": "消防栓",
+        "stop sign": "停车标志", "parking meter": "停车计时器", "bench": "长椅",
+        "bird": "鸟", "cat": "猫", "dog": "狗", "horse": "马", "sheep": "羊",
+        "cow": "牛", "elephant": "大象", "bear": "熊", "zebra": "斑马", "giraffe": "长颈鹿",
+        "backpack": "背包", "umbrella": "雨伞", "handbag": "手提包", "tie": "领带",
+        "suitcase": "行李箱", "frisbee": "飞盘", "skis": "滑雪板", "snowboard": "单板滑雪",
+        "sports ball": "球类", "kite": "风筝", "baseball bat": "棒球棒",
+        "baseball glove": "棒球手套", "skateboard": "滑板", "surfboard": "冲浪板",
+        "tennis racket": "网球拍", "bottle": "瓶子", "wine glass": "红酒杯",
+        "cup": "杯子", "fork": "叉子", "knife": "餐刀", "spoon": "勺子", "bowl": "碗",
+        "banana": "香蕉", "apple": "苹果", "sandwich": "三明治", "orange": "橙子",
+        "broccoli": "西兰花", "carrot": "胡萝卜", "hot dog": "热狗", "pizza": "披萨",
+        "donut": "甜甜圈", "cake": "蛋糕", "chair": "椅子", "couch": "沙发",
+        "potted plant": "盆栽", "bed": "床", "dining table": "餐桌", "toilet": "马桶",
+        "tv": "电视", "laptop": "笔记本电脑", "mouse": "鼠标", "remote": "遥控器",
+        "keyboard": "键盘", "cell phone": "手机", "microwave": "微波炉", "oven": "烤箱",
+        "toaster": "烤面包机", "sink": "水槽", "refrigerator": "冰箱", "book": "书籍",
+        "clock": "时钟", "vase": "花瓶", "scissors": "剪刀", "teddy bear": "毛绒玩具",
+        "hair drier": "吹风机", "toothbrush": "牙刷"
+    ]
 
     private static func intVal(_ v: JSONValue?) -> Int? {
         guard let v else { return nil }

@@ -64,12 +64,37 @@ public extension AppStore {
 
     // MARK: - Create / Open / Switch / Remove Library
 
+    /// 当前活跃资源库的自定义 SF Symbol 图标名
+    var activeLibraryIconSymbol: String {
+        let std = POTagsDaemonPaths.standardizeDirectory(activeLibraryDbDir)
+        return knownLibraries.first(where: {
+            POTagsDaemonPaths.standardizeDirectory($0.dbDir) == std
+        })?.resolvedIconSymbol ?? KnownLibraryRecord.defaultIconSymbol
+    }
+
+    /// 更新指定资源库的自定义图标（持久化到注册表并即时刷新侧栏/设置）
+    func updateLibraryIcon(dbDir: String, iconSymbol: String) {
+        let std = POTagsDaemonPaths.standardizeDirectory(dbDir)
+        guard !std.isEmpty else { return }
+        if !knownLibraries.contains(where: { POTagsDaemonPaths.standardizeDirectory($0.dbDir) == std }) {
+            knownLibraries = libraryRegistry.upsert(
+                name: activeLibraryName,
+                dbDir: std,
+                iconSymbol: iconSymbol,
+                markActive: std == POTagsDaemonPaths.standardizeDirectory(activeLibraryDbDir)
+            )
+        } else {
+            knownLibraries = libraryRegistry.updateIcon(dbDir: std, iconSymbol: iconSymbol)
+        }
+    }
+
     /// 新建独立资源库（选名称 + 数据库目录 + 初始只读原图目录）并优雅重启 `potagsd`
     @discardableResult
     func createAndOpenLibrary(
         name rawName: String,
         dbDir rawDbDir: String,
-        rootPaths: [String]
+        rootPaths: [String],
+        iconSymbol: String? = nil
     ) async -> String? {
         let stdDbDir = POTagsDaemonPaths.standardizeDirectory(rawDbDir)
         guard !stdDbDir.isEmpty else {
@@ -108,6 +133,7 @@ public extension AppStore {
             dbDir: stdDbDir,
             rootPaths: normalizedRoots,
             assetCount: max(totalLibraryAssetCount, cachedAllAssets.count),
+            iconSymbol: iconSymbol,
             markActive: true
         )
         showLibraryManagerSheet = false

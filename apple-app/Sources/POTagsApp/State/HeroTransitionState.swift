@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import CoreGraphics
 import POTagsCore
 
@@ -70,8 +71,15 @@ public final class HeroTransitionState {
     public var detailContentRect: CGRect = .zero
     public var windowBounds: CGRect = .zero
 
-    /// Non-observed cell frames in `"potagsWindowRoot"` coordinate space (zero redraw overhead during scroll).
+    private final class WeakNSViewBox {
+        weak var view: NSView?
+        init(_ view: NSView) { self.view = view }
+    }
+
+    /// Non-observed cell frames in `"potagsWindowRoot"` coordinate space (fallback when no live NSView anchor).
     @ObservationIgnored private var cellFrames: [String: CGRect] = [:]
+    /// Live AppKit view anchors for hovered/selected/active cells so coordinate lookup is 0.0px exact across scroll & safe areas.
+    @ObservationIgnored private var cellAnchors: [String: WeakNSViewBox] = [:]
     /// Currently hovered grid cell assetId for hover-to-peek Spacebar QuickLook (non-observed: zero redraw overhead).
     @ObservationIgnored public var hoveredAssetId: String? = nil
     @ObservationIgnored private var transitionTask: Task<Void, Never>?
@@ -96,11 +104,45 @@ public final class HeroTransitionState {
         cellFrames[assetId] = frame
     }
 
+    public func registerCellAnchor(_ view: NSView, for assetId: String) {
+        cellAnchors[assetId] = WeakNSViewBox(view)
+    }
+
+    public func unregisterCellAnchor(_ view: NSView, for assetId: String) {
+        if cellAnchors[assetId]?.view === view {
+            cellAnchors.removeValue(forKey: assetId)
+        }
+    }
+
+    /// Live pixel-exact cell rect converted directly into `overlayView`'s flipped coordinate space via AppKit.
+    /// Eliminates scroll staleness, titlebar safe-area drift, and sidebar offset mismatch completely.
+    public func liveOriginRect(for assetId: String, relativeTo overlayView: NSView) -> CGRect? {
+        guard let cellView = cellAnchors[assetId]?.view,
+              let cellWindow = cellView.window,
+              let overlayWindow = overlayView.window,
+              cellWindow === overlayWindow,
+              cellView.bounds.width > 12,
+              cellView.bounds.height > 12 else {
+            return nil
+        }
+        let converted = cellView.convert(cellView.bounds, to: overlayView)
+        guard converted.width > 12, converted.height > 12 else { return nil }
+        let overlayBounds = overlayView.bounds
+        guard overlayBounds.width > 100, overlayBounds.height > 100,
+              converted.intersects(overlayBounds) else {
+            return nil
+        }
+        return converted
+    }
+
     public func removeCellFrame(for assetId: String) {
         if assetId == activeAssetId || assetId == quickLookAssetId || assetId == quickLookPresentedAssetId {
             return
         }
         cellFrames.removeValue(forKey: assetId)
+        if cellAnchors[assetId]?.view == nil {
+            cellAnchors.removeValue(forKey: assetId)
+        }
     }
 
     public func originFrame(for assetId: String) -> CGRect? {

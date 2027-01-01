@@ -32,8 +32,8 @@ struct QuickLookOverlayHost: View {
 
                 QuickLookCardOverlay(
                     store: store,
+                    heroState: heroState,
                     asset: qlAsset,
-                    originFrame: heroState.originFrame(for: qlAsset.assetId),
                     isExpanded: isExpanded,
                     isPlaybackActive: heroState.quickLookAssetId == qlAsset.assetId && isExpanded,
                     onDismiss: dismiss,
@@ -66,9 +66,14 @@ struct QuickLookOverlayHost: View {
                     withTransaction(instant) {
                         isExpanded = false
                     }
-                    // Yield one frame so SwiftUI commits the exact originating grid cell rect before springing open.
+                    // Wait one real display commit (~28ms) so Frame 0 actually renders at the originating grid cell
+                    // before springing to the centered preview card (Task.yield alone coalesces on macOS SwiftUI).
                     expandTask = Task { @MainActor in
-                        await Task.yield()
+                        if !reduceMotion {
+                            try? await Task.sleep(for: .milliseconds(28))
+                        } else {
+                            await Task.yield()
+                        }
                         guard !Task.isCancelled, heroState.quickLookAssetId == newId else { return }
                         withAnimation(POTagsTheme.motion(POTagsTheme.springEmerge, reduceMotion: reduceMotion)) {
                             isExpanded = true

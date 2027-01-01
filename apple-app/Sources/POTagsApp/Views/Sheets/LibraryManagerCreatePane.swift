@@ -13,6 +13,7 @@ struct LibraryManagerCreatePane: View {
 
     @ViewState private var dbDir: String = ""
     @ViewState private var rootPaths: [String] = []
+    @ViewState private var iconSymbol: String = KnownLibraryRecord.defaultIconSymbol
     @ViewState private var isCreating: Bool = false
     @ViewState private var errorMessage: String?
     @FocusState private var isNameFocused: Bool
@@ -37,15 +38,18 @@ struct LibraryManagerCreatePane: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("资源库名称")
+                        Text("图标与名称")
                             .font(POTagsTheme.fontCaptionSemibold)
                             .foregroundStyle(.secondary)
-                        TextField("例如：个人主库 / 旅拍精选", text: $name)
-                            .textFieldStyle(.plain)
-                            .font(POTagsTheme.fontBody)
-                            .focused($isNameFocused)
-                            .padding(11)
-                            .potagsFieldChrome(isFocused: isNameFocused, cornerRadius: 10)
+                        HStack(spacing: 10) {
+                            LibraryIconPickerButton(selectedSymbol: iconSymbol, size: 38) { iconSymbol = $0 }
+                            TextField("例如：个人主库 / 旅拍精选", text: $name)
+                                .textFieldStyle(.plain)
+                                .font(POTagsTheme.fontBody)
+                                .focused($isNameFocused)
+                                .padding(11)
+                                .potagsFieldChrome(isFocused: isNameFocused, cornerRadius: 10)
+                        }
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
@@ -166,8 +170,9 @@ struct LibraryManagerCreatePane: View {
         let targetName = name
         let targetDir = dbDir
         let targetRoots = rootPaths
+        let targetIcon = iconSymbol
         Task {
-            let err = await store.createAndOpenLibrary(name: targetName, dbDir: targetDir, rootPaths: targetRoots)
+            let err = await store.createAndOpenLibrary(name: targetName, dbDir: targetDir, rootPaths: targetRoots, iconSymbol: targetIcon)
             isCreating = false
             if let err {
                 errorMessage = err

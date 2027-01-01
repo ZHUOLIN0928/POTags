@@ -55,7 +55,7 @@ pub fn probe_speech_capability() -> SpeechCapability {
             2 => "restricted",
             _ => "not_determined",
         };
-        let on_device_locales = ["zh-CN", "en-US"]
+        let on_device_locales = ["zh-CN", "en-US", "ja-JP"]
             .into_iter()
             .filter(|lid| CString::new(*lid).is_ok_and(|c| unsafe { potags_speech_on_device_ready(c.as_ptr()) }))
             .collect();
@@ -131,18 +131,21 @@ pub fn transcribe_video_offline(path: &Path, duration_ms: u64, has_audio_activit
         };
 
         let first = run_locale(primary_locale);
-        // 若主语言（如 zh-CN）未识别到文本、置信度偏低（<0.50）或出现混杂/乱码脚本，且备选语言（如 en-US）就绪，自动双语回退择优
+        let mut best = first.clone();
+        // 若主语言（如 zh-CN）未识别到文本、置信度偏低或出现混杂/外语脚本（如日文假名乱码），
+        // 依次探测所有已安装的离线语言（en-US / ja-JP 等）并按质量打分择优，最后严格丢弃乱码幻觉。
         if should_try_fallback(&first, primary_locale) {
-            if let Some(alt_locale) = cap.on_device_locales.iter().copied().find(|&l| l == "en-US" && l != primary_locale)
-                .or_else(|| cap.on_device_locales.iter().copied().find(|&l| l != primary_locale))
-            {
-                let second = run_locale(alt_locale);
-                if prefer_fallback_transcript(&first, &second) {
-                    return second;
+            for &alt_locale in &cap.on_device_locales {
+                if alt_locale == primary_locale {
+                    continue;
+                }
+                let candidate = run_locale(alt_locale);
+                if prefer_fallback_transcript(&best, &candidate) {
+                    best = candidate;
                 }
             }
         }
-        first
+        sanitize_or_reject_transcript(best)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -155,28 +158,71 @@ fn transcript_avg_conf(t: &VideoTranscript) -> f32 {
     if t.segments.is_empty() { 0.0 } else { t.segments.iter().map(|s| s.confidence).sum::<f32>() / t.segments.len() as f32 }
 }
 
+fn segment_has_foreign_script_for_locale(text: &str, locale: &str) -> bool {
+    let lower = locale.to_ascii_lowercase();
+    let has_kana = text.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}'));
+    let has_hangul = text.chars().any(|c| matches!(c, '\u{ac00}'..='\u{d7af}'));
+    if lower.starts_with("zh") || lower.starts_with("en") {
+        has_kana || has_hangul
+    } else if lower.starts_with("ja") {
+        has_hangul
+    } else {
+        false
+    }
+}
+
 fn looks_garbled_or_mixed(t: &VideoTranscript) -> bool {
     let ascii_alpha = t.full_text.chars().filter(|c| c.is_ascii_alphabetic()).count();
     let has_cjk = t.full_text.chars().any(|c| matches!(c, '\u{4e00}'..='\u{9fff}'));
-    let has_foreign = t.full_text.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}'));
-    has_foreign || (ascii_alpha >= 2 && has_cjk)
-        || (!t.segments.is_empty() && t.segments.iter().filter(|s| s.confidence < 0.45).count() * 2 > t.segments.len())
+    let has_foreign = segment_has_foreign_script_for_locale(&t.full_text, &t.locale);
+    let low_conf_majority = !t.segments.is_empty()
+        && t.segments.iter().filter(|s| s.confidence < 0.48).count() * 2 > t.segments.len();
+    has_foreign || (t.locale.starts_with("zh") && ascii_alpha >= 2 && has_cjk) || low_conf_majority
 }
 
 fn should_try_fallback(first: &VideoTranscript, primary_locale: &str) -> bool {
     first.status == "no_speech_detected"
         || (first.status == "completed"
-            && (transcript_avg_conf(first) < 0.50 || first.full_text.is_ascii()
-                || (primary_locale == "zh-CN" && looks_garbled_or_mixed(first))))
+            && (transcript_avg_conf(first) < 0.58 || first.full_text.is_ascii()
+                || (primary_locale.starts_with("zh") && looks_garbled_or_mixed(first))))
 }
 
-fn prefer_fallback_transcript(first: &VideoTranscript, second: &VideoTranscript) -> bool {
-    if second.status != "completed" { return false; }
-    let (c1, c2) = (transcript_avg_conf(first), transcript_avg_conf(second));
-    first.status != "completed"
+fn prefer_fallback_transcript(current: &VideoTranscript, candidate: &VideoTranscript) -> bool {
+    if candidate.status != "completed" { return false; }
+    let (c1, c2) = (transcript_avg_conf(current), transcript_avg_conf(candidate));
+    let (g1, g2) = (looks_garbled_or_mixed(current), looks_garbled_or_mixed(candidate));
+    if g1 && !g2 && c2 >= 0.42 {
+        return true;
+    }
+    if !g1 && g2 {
+        return false;
+    }
+    current.status != "completed"
         || c2 > c1 + 0.03
-        || (looks_garbled_or_mixed(first) && !looks_garbled_or_mixed(second) && c2 + 0.05 >= c1)
-        || (first.full_text.is_ascii() && c2 >= c1)
+        || (current.full_text.is_ascii() && candidate.locale.starts_with("en") && c2 >= c1)
+}
+
+/// 过滤明显幻觉段；若清洗后已无有效内容或整体仍是低置信混杂乱码，直接置为 no_speech_detected 绝不入库污染检索与 UI。
+fn sanitize_or_reject_transcript(mut t: VideoTranscript) -> VideoTranscript {
+    if t.status != "completed" {
+        return t;
+    }
+    t.segments.retain(|s| {
+        let trimmed = s.text.trim();
+        !trimmed.is_empty()
+            && s.confidence >= 0.40
+            && !segment_has_foreign_script_for_locale(trimmed, &t.locale)
+    });
+    if t.segments.is_empty() {
+        return empty_transcript("no_speech_detected", &t.locale);
+    }
+    t.full_text = t.segments.iter().map(|s| s.text.trim()).collect::<Vec<_>>().join(" ");
+    if segment_has_foreign_script_for_locale(&t.full_text, &t.locale)
+        || (transcript_avg_conf(&t) < 0.44 && t.segments.len() <= 2)
+    {
+        return empty_transcript("no_speech_detected", &t.locale);
+    }
+    t
 }
 
 #[derive(Deserialize)]

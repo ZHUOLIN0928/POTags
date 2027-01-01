@@ -141,7 +141,14 @@ struct PhotoGridCell: View, Equatable {
             .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
             .overlay {
                 if let heroState {
-                    HeroCellFrameObserver(assetId: item.assetId, heroState: heroState)
+                    HeroCellFrameObserver(
+                        assetId: item.assetId,
+                        heroState: heroState,
+                        needsLiveAnchor: isHovered
+                            || selectionState.primarySelectedAssetId == item.assetId
+                            || heroState.quickLookPresentedAssetId == item.assetId
+                            || heroState.activeAssetId == item.assetId
+                    )
                 }
             }
             .overlay(alignment: .topLeading) {
@@ -361,24 +368,5 @@ private struct SelectionRingOverlay: View {
                 lineWidth: isSelected ? 2.0 : 1.0
             )
             .allowsHitTesting(false)
-    }
-}
-
-/// 隔离的 Hero 坐标采集器：写入非观测字典，零 SwiftUI 重绘开销，覆盖所有可见单元格
-private struct HeroCellFrameObserver: View {
-    let assetId: String; let heroState: HeroTransitionState
-    var body: some View {
-        Color.clear.allowsHitTesting(false)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("potagsWindowRoot")) } action: {
-                heroState.recordCellFrame($0, for: assetId)
-            }
-    }
-}
-
-/// 隔离的源单元格隐藏修饰器：仅当该资产正由 QuickLook 或 Hero 浮层接管时隐藏原位（避免重影）
-private struct HeroCellHiddenSourceModifier: ViewModifier {
-    let assetId: String; let heroState: HeroTransitionState?
-    func body(content: Content) -> some View {
-        content.opacity(heroState?.hiddenSourceAssetId == assetId ? 0 : 1)
     }
 }

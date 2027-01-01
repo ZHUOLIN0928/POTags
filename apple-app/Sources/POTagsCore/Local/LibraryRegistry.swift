@@ -79,6 +79,31 @@ public enum LibraryHealthStatus: Equatable, Sendable {
 }
 
 public struct KnownLibraryRecord: Codable, Identifiable, Hashable, Sendable {
+    public static let defaultIconSymbol = "books.vertical"
+
+    public static let iconChoices: [(symbol: String, label: String)] = [
+        ("books.vertical", "图库"),
+        ("photo.on.rectangle.angled", "照片"),
+        ("camera.aperture", "摄影"),
+        ("film.stack", "影像"),
+        ("sparkles", "精选"),
+        ("star", "收藏"),
+        ("heart", "挚爱"),
+        ("folder", "文件夹"),
+        ("externaldrive", "外置盘"),
+        ("mountain.2", "风景"),
+        ("person.2", "人物"),
+        ("airplane", "旅行"),
+        ("pawprint", "宠物"),
+        ("music.note", "音乐"),
+        ("gamecontroller", "游戏"),
+        ("book.closed", "书册"),
+        ("briefcase", "工作"),
+        ("house", "家庭"),
+        ("globe.asia.australia", "世界"),
+        ("archivebox", "归档")
+    ]
+
     public let id: String
     public var name: String
     public var dbDir: String
@@ -86,6 +111,7 @@ public struct KnownLibraryRecord: Codable, Identifiable, Hashable, Sendable {
     public var cachedRootPaths: [String]
     public var cachedAssetCount: Int
     public var bookmarkData: Data?
+    public var iconSymbol: String?
 
     public init(
         id: String? = nil,
@@ -94,7 +120,8 @@ public struct KnownLibraryRecord: Codable, Identifiable, Hashable, Sendable {
         lastOpenedAt: Date = Date(),
         cachedRootPaths: [String] = [],
         cachedAssetCount: Int = 0,
-        bookmarkData: Data? = nil
+        bookmarkData: Data? = nil,
+        iconSymbol: String? = nil
     ) {
         let std = POTagsDaemonPaths.standardizeDirectory(dbDir)
         self.id = id ?? std
@@ -104,6 +131,12 @@ public struct KnownLibraryRecord: Codable, Identifiable, Hashable, Sendable {
         self.cachedRootPaths = cachedRootPaths
         self.cachedAssetCount = cachedAssetCount
         self.bookmarkData = bookmarkData
+        self.iconSymbol = iconSymbol
+    }
+
+    public var resolvedIconSymbol: String {
+        let trimmed = iconSymbol?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? Self.defaultIconSymbol : trimmed
     }
 
     public var databaseFilePath: String {
@@ -314,6 +347,7 @@ public final class LibraryRegistryStore: @unchecked Sendable {
         dbDir: String,
         rootPaths: [String]? = nil,
         assetCount: Int? = nil,
+        iconSymbol: String? = nil,
         markActive: Bool = true
     ) -> [KnownLibraryRecord] {
         let std = POTagsDaemonPaths.standardizeDirectory(dbDir)
@@ -333,6 +367,7 @@ public final class LibraryRegistryStore: @unchecked Sendable {
             if let rootPaths { records[idx].cachedRootPaths = rootPaths }
             if let assetCount { records[idx].cachedAssetCount = assetCount }
             if let bookmark { records[idx].bookmarkData = bookmark }
+            if let iconSymbol { records[idx].iconSymbol = iconSymbol }
         } else {
             records.insert(
                 KnownLibraryRecord(
@@ -341,7 +376,8 @@ public final class LibraryRegistryStore: @unchecked Sendable {
                     lastOpenedAt: Date(),
                     cachedRootPaths: rootPaths ?? [],
                     cachedAssetCount: assetCount ?? 0,
-                    bookmarkData: bookmark
+                    bookmarkData: bookmark,
+                    iconSymbol: iconSymbol
                 ),
                 at: 0
             )
@@ -349,6 +385,20 @@ public final class LibraryRegistryStore: @unchecked Sendable {
         saveRecords(records)
         if markActive {
             saveActiveDbDir(std)
+        }
+        return loadRecords()
+    }
+
+    @discardableResult
+    public func updateIcon(dbDir: String, iconSymbol: String) -> [KnownLibraryRecord] {
+        let std = POTagsDaemonPaths.standardizeDirectory(dbDir)
+        guard !std.isEmpty else { return loadRecords() }
+        var records = loadRecords()
+        let trimmed = iconSymbol.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = trimmed.isEmpty ? KnownLibraryRecord.defaultIconSymbol : trimmed
+        if let idx = records.firstIndex(where: { POTagsDaemonPaths.standardizeDirectory($0.dbDir) == std }) {
+            records[idx].iconSymbol = resolved
+            saveRecords(records)
         }
         return loadRecords()
     }

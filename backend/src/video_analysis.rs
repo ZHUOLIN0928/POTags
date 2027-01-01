@@ -219,15 +219,25 @@ fn analyze_video_batch_phase2(batch: Vec<VideoPhase1>, workers: usize) -> Vec<An
 
         for (local_idx, (seg, ocr_text)) in segs_in.into_iter().zip(ocrs_in.into_iter()).enumerate() {
             let embedding = vec_iter.next().flatten();
-            let objects: Vec<String> = if run_yolo && !p1.siglip_only {
+            let raw_objects: Vec<String> = if run_yolo && !p1.siglip_only {
                 onnx_analysis::detect_objects(&seg.frame)
                     .map(|ds| ds.into_iter().map(|d| d.label).collect::<BTreeSet<_>>().into_iter().collect())
                     .unwrap_or_default()
             } else {
                 Vec::new()
             };
-            objects.iter().for_each(|o| { all_objects.insert(o.clone()); });
-            if !p1.siglip_only && (run_faces || run_nsfw) && (!run_yolo || objects.iter().any(|o| o == "person")) {
+            let has_person = raw_objects.iter().any(|o| o == "person");
+            raw_objects.iter().for_each(|o| { all_objects.insert(o.clone()); });
+            let objects: Vec<String> = raw_objects
+                .into_iter()
+                .map(|o| {
+                    let (zh, _) = crate::tag_lexicon::coco_zh_aliases(&o);
+                    if zh.is_empty() { o } else { zh.to_string() }
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if !p1.siglip_only && (run_faces || run_nsfw) && (!run_yolo || has_person) {
                 person_cands.push((global_offset + local_idx, seg.sharpness_score, seg.frame));
             }
             if let Some(ref v) = embedding {

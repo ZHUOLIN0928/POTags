@@ -170,3 +170,55 @@ func resolvePhotoGridDragURLs(for item: AssetGridItem, store: AppStore) -> [URL]
     }
     return [URL(fileURLWithPath: path)]
 }
+
+/// 隔离的 Hero 坐标采集器：写入非观测字典，零 SwiftUI 重绘开销；对悬停/选中/预览源格挂载实时 AppKit 锚点消除滚动与安全区偏移
+struct HeroCellFrameObserver: View {
+    let assetId: String
+    let heroState: HeroTransitionState
+    let needsLiveAnchor: Bool
+
+    var body: some View {
+        ZStack {
+            Color.clear.allowsHitTesting(false)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("potagsWindowRoot")) } action: {
+                    heroState.recordCellFrame($0, for: assetId)
+                }
+            if needsLiveAnchor {
+                HeroCellLiveAnchorView(assetId: assetId, heroState: heroState)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+private final class HeroPassthroughAnchorNSView: NSView {
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct HeroCellLiveAnchorView: NSViewRepresentable {
+    let assetId: String
+    let heroState: HeroTransitionState
+
+    func makeNSView(context: Context) -> HeroPassthroughAnchorNSView {
+        let view = HeroPassthroughAnchorNSView(frame: .zero)
+        heroState.registerCellAnchor(view, for: assetId)
+        return view
+    }
+
+    func updateNSView(_ nsView: HeroPassthroughAnchorNSView, context: Context) {
+        heroState.registerCellAnchor(nsView, for: assetId)
+    }
+
+    static func dismantleNSView(_ nsView: HeroPassthroughAnchorNSView, coordinator: ()) {}
+}
+
+/// 隔离的源单元格隐藏修饰器：仅当该资产正由 QuickLook 或 Hero 浮层接管时隐藏原位（避免重影）
+struct HeroCellHiddenSourceModifier: ViewModifier {
+    let assetId: String
+    let heroState: HeroTransitionState?
+
+    func body(content: Content) -> some View {
+        content.opacity(heroState?.hiddenSourceAssetId == assetId ? 0 : 1)
+    }
+}

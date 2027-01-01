@@ -27,7 +27,7 @@ public struct SidebarLibrarySwitcherRow: View {
         } label: {
             HStack(spacing: 8) {
                 ZStack(alignment: .bottomTrailing) {
-                    Image(systemName: "books.vertical")
+                    Image(systemName: store.activeLibraryIconSymbol)
                         .font(POTagsTheme.iconRegular)
                         .foregroundStyle(POTagsTheme.primaryText(for: colorScheme))
                         .frame(width: 18, height: 18)
@@ -112,7 +112,7 @@ public struct SidebarLibrarySwitcherRow: View {
                                 switchToLibrary(rec)
                             } label: {
                                 HStack(spacing: 8) {
-                                    Image(systemName: isCurrent ? "checkmark" : "books.vertical")
+                                    Image(systemName: rec.resolvedIconSymbol)
                                         .font(POTagsTheme.iconSmall)
                                         .foregroundStyle(isCurrent ? Color.accentColor : POTagsTheme.secondaryText(for: colorScheme))
                                         .frame(width: 16)
@@ -129,6 +129,11 @@ public struct SidebarLibrarySwitcherRow: View {
                                             .truncationMode(.middle)
                                     }
                                     Spacer(minLength: 4)
+                                    if isCurrent {
+                                        Image(systemName: "checkmark")
+                                            .font(POTagsTheme.iconMicro)
+                                            .foregroundStyle(Color.accentColor)
+                                    }
                                 }
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 6)

@@ -23,9 +23,16 @@ struct LibraryManagerSidebarRow: View {
     var body: some View {
         Button(action: onSelect) {
             HStack(spacing: 9) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 7, height: 7)
+                ZStack(alignment: .bottomTrailing) {
+                    Image(systemName: record.resolvedIconSymbol)
+                        .font(POTagsTheme.iconSmall)
+                        .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                        .frame(width: 18, height: 18)
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 6, height: 6)
+                        .offset(x: 2, y: 2)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(record.name)
@@ -112,6 +119,7 @@ struct SettingsLibrariesSection: View {
     @ViewState private var showCreateForm: Bool = false
     @ViewState private var newName: String = "我的资源库"
     @ViewState private var newDbDir: String = ""
+    @ViewState private var newIconSymbol: String = KnownLibraryRecord.defaultIconSymbol
     @ViewState private var pendingRemove: KnownLibraryRecord?
     @FocusState private var isNewNameFocused: Bool
 
@@ -178,8 +186,9 @@ struct SettingsLibrariesSection: View {
     private var createCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                Text("名称").font(POTagsTheme.fontBody)
+                Text("图标与名称").font(POTagsTheme.fontBody)
                 Spacer()
+                LibraryIconPickerButton(selectedSymbol: newIconSymbol, size: 32) { newIconSymbol = $0 }
                 TextField("例如：个人主库", text: $newName)
                     .textFieldStyle(.plain)
                     .font(POTagsTheme.fontBody)
@@ -230,6 +239,12 @@ struct SettingsLibrariesSection: View {
             }
         }()
         return HStack(spacing: 10) {
+            LibraryIconPickerButton(
+                selectedSymbol: record?.resolvedIconSymbol ?? store.activeLibraryIconSymbol,
+                size: 32
+            ) { symbol in
+                store.updateLibraryIcon(dbDir: dbDir, iconSymbol: symbol)
+            }
             Circle().fill(dotColor).frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).font(POTagsTheme.fontBodyMedium).lineLimit(1)
@@ -285,8 +300,9 @@ struct SettingsLibrariesSection: View {
         isCreating = true
         let targetName = newName
         let targetDir = newDbDir
+        let targetIcon = newIconSymbol
         Task {
-            let err = await store.createAndOpenLibrary(name: targetName, dbDir: targetDir, rootPaths: [])
+            let err = await store.createAndOpenLibrary(name: targetName, dbDir: targetDir, rootPaths: [], iconSymbol: targetIcon)
             isCreating = false
             if let err {
                 onFeedback("创建资源库失败：\(err)", true)

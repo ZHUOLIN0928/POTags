@@ -1,15 +1,16 @@
 import SwiftUI
+import AppKit
 import CoreGraphics
 import POTagsCore
 
-/// Pure media-only QuickLook overlay: expands directly from the originating grid cell (4pt corners)
-/// into a centered full-aspect rounded card (18pt corners) with zero side details panel.
+/// Pure media-only QuickLook overlay: expands directly from the live AppKit grid-cell rect (4pt corners)
+/// into a centered full-aspect rounded card (18pt corners) with zero downward drift on collapse.
 struct QuickLookCardOverlay: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var store: AppStore
+    let heroState: HeroTransitionState
     let asset: AssetSummary
-    let originFrame: CGRect?
     let isExpanded: Bool
     let isPlaybackActive: Bool
     let onDismiss: () -> Void
@@ -23,6 +24,8 @@ struct QuickLookCardOverlay: View {
     @ViewState private var panOffset: CGSize = .zero
     @ViewState private var dragOffset: CGSize = .zero
     @ViewState private var isHoveringCard: Bool = false
+    @ViewState private var overlayAnchorView: NSView?
+    @ViewState private var liveOriginRect: CGRect?
 
     private var effectiveZoom: CGFloat { max(1.0, min(6.0, zoomScale * pinchScale)) }
     private var isZoomedIn: Bool { effectiveZoom > 1.01 }
@@ -43,6 +46,22 @@ struct QuickLookCardOverlay: View {
         return 1.33
     }
 
+    private func resolveOriginRect(geo: GeometryProxy) -> CGRect? {
+        if let overlayAnchorView,
+           let exact = heroState.liveOriginRect(for: asset.assetId, relativeTo: overlayAnchorView) {
+            return exact
+        }
+        if let liveOriginRect, liveOriginRect.width > 12, liveOriginRect.height > 12 {
+            return liveOriginRect
+        }
+        if let fallback = heroState.originFrame(for: asset.assetId) {
+            let rootFrame = geo.frame(in: .named("potagsWindowRoot"))
+            let adjusted = fallback.offsetBy(dx: -rootFrame.origin.x, dy: -rootFrame.origin.y)
+            if adjusted.width > 12, adjusted.height > 12 { return adjusted }
+        }
+        return nil
+    }
+
     var body: some View {
         let fastImg = cachedFastImage()
         GeometryReader { geo in
@@ -54,11 +73,7 @@ struct QuickLookCardOverlay: View {
             let mediaWidth = floor(max(220, fitWidth))
             let cardHeight = floor(max(220, fitHeight))
 
-            let rootFrame = geo.frame(in: .named("potagsWindowRoot"))
-            let localOrigin: CGRect? = originFrame.flatMap { rect in
-                guard rect.width > 12, rect.height > 12 else { return nil }
-                return rect.offsetBy(dx: -rootFrame.origin.x, dy: -rootFrame.origin.y)
-            }
+            let localOrigin = resolveOriginRect(geo: geo)
             let hasOrigin = localOrigin != nil && !reduceMotion
             let targetOriginX = floor((geo.size.width - mediaWidth) * 0.5)
             let targetOriginY = floor((geo.size.height - cardHeight) * 0.5)
@@ -70,6 +85,16 @@ struct QuickLookCardOverlay: View {
             let activeCornerRadius: CGFloat = (isExpanded || !hasOrigin) ? 18 : 4
 
             ZStack(alignment: .topLeading) {
+                QuickLookOverlayAnchorView { nsView in
+                    if overlayAnchorView !== nsView {
+                        overlayAnchorView = nsView
+                    }
+                    if let exact = heroState.liveOriginRect(for: asset.assetId, relativeTo: nsView) {
+                        liveOriginRect = exact
+                    }
+                }
+                .allowsHitTesting(false)
+
                 mediaPane(width: activeWidth, height: activeHeight, fastImg: fastImg)
                     .frame(width: activeWidth, height: activeHeight)
                     .clipShape(RoundedRectangle(cornerRadius: activeCornerRadius, style: .continuous))
@@ -98,9 +123,24 @@ struct QuickLookCardOverlay: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .ignoresSafeArea()
-        .onChange(of: asset.assetId) { _, _ in resetZoom() }
-        .onChange(of: isExpanded) { _, expanded in if !expanded { resetZoom() } }
+        .onChange(of: asset.assetId) { _, _ in
+            resetZoom()
+            refreshLiveOrigin()
+        }
+        .onChange(of: isExpanded) { _, expanded in
+            if !expanded {
+                resetZoom()
+                refreshLiveOrigin()
+            }
+        }
         .task(id: asset.assetId) { await loadPreview() }
+    }
+
+    private func refreshLiveOrigin() {
+        guard let overlayAnchorView else { return }
+        if let exact = heroState.liveOriginRect(for: asset.assetId, relativeTo: overlayAnchorView) {
+            liveOriginRect = exact
+        }
     }
 
     private func mediaPane(width: CGFloat, height: CGFloat, fastImg: CGImage?) -> some View {
@@ -263,5 +303,24 @@ struct QuickLookCardOverlay: View {
                 previewImage = hi
             }
         }
+    }
+}
+
+private final class QuickLookFlippedOverlayNSView: NSView {
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private struct QuickLookOverlayAnchorView: NSViewRepresentable {
+    let onAttach: (NSView) -> Void
+
+    func makeNSView(context: Context) -> QuickLookFlippedOverlayNSView {
+        let view = QuickLookFlippedOverlayNSView(frame: .zero)
+        Task { @MainActor in onAttach(view) }
+        return view
+    }
+
+    func updateNSView(_ nsView: QuickLookFlippedOverlayNSView, context: Context) {
+        Task { @MainActor in onAttach(nsView) }
     }
 }

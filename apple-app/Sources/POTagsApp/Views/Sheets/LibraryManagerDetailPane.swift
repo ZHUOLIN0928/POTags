@@ -81,6 +81,9 @@ struct LibraryManagerDetailPane: View {
     private func headerSection(health: LibraryHealthStatus) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
+                LibraryIconPickerButton(selectedSymbol: record.resolvedIconSymbol, size: 34) { symbol in
+                    store.updateLibraryIcon(dbDir: record.dbDir, iconSymbol: symbol)
+                }
                 Text(record.name)
                     .font(POTagsTheme.fontTitle2)
                     .lineLimit(1)
