@@ -85,7 +85,7 @@ struct PhotoGridMonthGroupedView: View {
             stickyHeaderState?.reset()
         }
         .padding(.horizontal, 10)
-        .padding(.top, hasTopBanner ? 4 : 76)
+        .padding(.top, hasTopBanner ? 4 : 92)
         .padding(.bottom, 84)
     }
 
@@ -160,7 +160,10 @@ struct PhotoGridMonthGroupedView: View {
         .id(item.assetId)
         .onAppear {
             anchorTracker?.markAppeared(item.assetId)
-            store.prefetchAround(assetId: item.assetId)
+            store.prefetchDirectionallyAround(
+                assetId: item.assetId,
+                isScrollingDown: stickyHeaderState?.currentScrollDirectionIsDown ?? true
+            )
         }
         .onDisappear {
             anchorTracker?.markDisappeared(item.assetId)
@@ -194,21 +197,23 @@ private struct MonthBucketHeaderRow: View {
         .padding(.horizontal, 4)
         .opacity(headerOpacity)
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("photoGridViewport")).minY } action: { minY in
-            stickyHeaderState?.updateHeaderMinY(minY, for: bucketId, threshold: 56)
+            let threshold = GridStickyHeaderState.defaultThreshold
+            let band = GridStickyHeaderState.pushBand
+            stickyHeaderState?.updateHeaderMinY(minY, for: bucketId, threshold: threshold)
             let fade: Double
-            if minY >= 90 {
+            if minY >= threshold + band {
                 fade = 1.0
-            } else if minY <= 62 {
+            } else if minY <= threshold {
                 fade = 0.0
             } else {
-                fade = Double((minY - 62) / 28)
+                fade = Double((minY - threshold) / band)
             }
             if abs(headerOpacity - fade) > 0.02 {
                 headerOpacity = fade
             }
         }
         .onDisappear {
-            stickyHeaderState?.removeHeaderMinY(for: bucketId, threshold: 56)
+            stickyHeaderState?.removeHeaderMinY(for: bucketId, threshold: GridStickyHeaderState.defaultThreshold)
         }
     }
 }

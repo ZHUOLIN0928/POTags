@@ -1,7 +1,9 @@
 import SwiftUI
 import POTagsCore
 
-/// 大图底部交互式缩放控制液态玻璃胶囊（支持 1×–8× 连续精调、对数手感滑轨、± 步进与一键还原）
+/// 大图底部交互式缩放液态玻璃胶囊：
+/// - Apple Watch 计时器刻度波浪尺（中心最高、两侧渐矮渐隐，1:1 拖拽对数缩放 + 1×/2×/4×/8× 磁吸触感）
+/// - 左右 `-` / `+` 按钮触发可打断弹簧缩放动画，实时倍率读数与一键还原。
 struct LightboxZoomCapsule: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let zoomScale: CGFloat
@@ -12,11 +14,8 @@ struct LightboxZoomCapsule: View {
     let onZoomIn: () -> Void
     let onReset: () -> Void
 
-    @ViewState private var isExpanded: Bool = false
-    @ViewState private var collapseTask: Task<Void, Never>?
-
-    /// 对数映射让 1×–3× 常用区间拥有更细腻的手感，同时平滑延伸至 8×
-    private var normalizedSliderValue: Double {
+    /// 对数映射让 1×–4× 常用区间拥有更细腻的手感，且 1×/2×/4×/8× 均匀落于 0、1/3、2/3、1
+    private var normalizedValue: Double {
         let clamped = max(Double(minScale), min(Double(maxScale), Double(zoomScale)))
         return log2(clamped) / log2(Double(maxScale))
     }
@@ -27,14 +26,8 @@ struct LightboxZoomCapsule: View {
     }
 
     private func formattedZoomLabel(_ scale: CGFloat) -> String {
-        let rounded = (Double(scale) * 100.0).rounded() / 100.0
-        if abs(rounded - rounded.rounded()) < 0.005 {
-            return String(format: "%.0f×", rounded)
-        } else if abs(rounded * 10.0 - (rounded * 10.0).rounded()) < 0.05 {
-            return String(format: "%.1f×", rounded)
-        } else {
-            return String(format: "%.2f×", rounded)
-        }
+        let rounded = (Double(scale) * 10.0).rounded() / 10.0
+        return String(format: "%.1f×", max(1.0, rounded))
     }
 
     var body: some View {
@@ -48,21 +41,14 @@ struct LightboxZoomCapsule: View {
             .disabled(zoomScale <= minScale + 0.02)
             .help("缩小 (⌘-)")
 
-            ZStack {
-                if isExpanded {
-                    ZoomCapsuleTrackSlider(
-                        value: normalizedSliderValue,
-                        onChange: { next in
-                            let s = scale(fromNormalized: next)
-                            onSetScale(s < 1.06 ? 1.0 : s)
-                        }
-                    )
-                    .frame(width: 112)
-                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .center)))
+            LightboxWaveZoomRuler(
+                value: normalizedValue,
+                onChange: { next in
+                    let s = scale(fromNormalized: next)
+                    onSetScale(s < 1.04 ? 1.0 : s)
                 }
-            }
-            .frame(width: isExpanded ? 112 : 0)
-            .clipped()
+            )
+            .frame(width: 148)
 
             Button(action: onReset) {
                 HStack(spacing: 4) {
@@ -70,19 +56,24 @@ struct LightboxZoomCapsule: View {
                         .font(POTagsTheme.fontFootnoteMedium)
                         .monospacedDigit()
                         .numericRollTransition()
-                        .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: Int((zoomScale * 100).rounded()))
+                        .animation(
+                            POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion),
+                            value: Int((zoomScale * 10).rounded())
+                        )
                     if zoomScale > 1.05 {
                         Text("还原")
                             .font(POTagsTheme.fontCaption)
                             .foregroundStyle(.secondary)
+                            .transition(.opacity)
                     }
                 }
-                .padding(.horizontal, 6)
-                .frame(minWidth: 56)
+                .padding(.horizontal, 7)
+                .frame(minWidth: zoomScale > 1.05 ? 74 : 46)
                 .frame(height: 26)
             }
             .buttonStyle(SubtleCardButtonStyle(cornerRadius: 12, fillWhenIdle: false))
-            .help("点击还原 1× (⌘0)")
+            .disabled(zoomScale <= 1.02)
+            .help("点击还原 1.0× (⌘0)")
 
             Button(action: onZoomIn) {
                 Image(systemName: "plus.magnifyingglass")
@@ -94,71 +85,43 @@ struct LightboxZoomCapsule: View {
             .help("放大 (⌘+)")
         }
         .padding(.horizontal, 10)
-        .frame(height: 40)
+        .frame(height: 42)
         .nativeLiquidGlassCapsule(interactive: true, clear: false)
-        // Symmetrical hover hit pad prevents cursor overshoot from collapsing the slider mid-drag.
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            collapseTask?.cancel()
-            if hovering {
-                withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
-                    isExpanded = true
-                }
-            } else {
-                collapseTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(160))
-                    guard !Task.isCancelled else { return }
-                    withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
-                        isExpanded = false
-                    }
-                }
-            }
-        }
-        .onDisappear {
-            collapseTask?.cancel()
-            collapseTask = nil
-        }
+        .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: zoomScale > 1.05)
     }
 }
 
-private struct ZoomCapsuleTrackSlider: View {
-    let value: Double
-    let onChange: (Double) -> Void
-    @ViewState private var isDragging: Bool = false
+/// 大图右下角实况文本高亮切换液态玻璃圆形按钮
+struct LightboxLiveTextFloatingButton: View {
+    let isHighlighted: Bool
+    let isOCRSearchHit: Bool
+    let onToggle: () -> Void
 
     var body: some View {
-        let ratio = max(0.0, min(1.0, value))
-        let h: CGFloat = isDragging ? 8 : 6
-
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Capsule(style: .continuous)
-                    .fill(Color.primary.opacity(0.18))
-                    .frame(height: h)
-
-                Capsule(style: .continuous)
-                    .fill(Color.primary.opacity(0.86))
-                    .frame(width: max(h, geo.size.width * ratio), height: h)
+        VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                Button(action: onToggle) {
+                    Image(systemName: "text.viewfinder")
+                        .font(POTagsTheme.iconRegular)
+                        .foregroundStyle(
+                            isOCRSearchHit
+                                ? POTagsTheme.searchHighlightInk
+                                : (isHighlighted ? Color.accentColor : Color.primary)
+                        )
+                        .frame(width: 38, height: 38)
+                        .background {
+                            if isOCRSearchHit {
+                                Circle().fill(POTagsTheme.searchHighlightYellow)
+                            }
+                        }
+                }
+                .buttonStyle(FloatingGlassControlButtonStyle(isCircle: true, size: 38))
+                .help(isHighlighted ? "取消高亮图中文字" : "实况文本 · 高亮并选取图中文字")
+                .padding(.trailing, 20)
+                .padding(.bottom, 18)
             }
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { drag in
-                        isDragging = true
-                        let pct = max(0.0, min(1.0, drag.location.x / max(1, geo.size.width)))
-                        onChange(pct)
-                    }
-                    .onEnded { drag in
-                        let pct = max(0.0, min(1.0, drag.location.x / max(1, geo.size.width)))
-                        onChange(pct)
-                        isDragging = false
-                    }
-            )
-            .animation(POTagsTheme.springHover, value: isDragging)
         }
-        .frame(height: 24)
     }
 }

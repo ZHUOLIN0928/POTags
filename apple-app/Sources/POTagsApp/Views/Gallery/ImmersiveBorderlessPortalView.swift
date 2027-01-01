@@ -10,17 +10,38 @@ struct ImmersiveBorderlessPortalView: View {
     let assetId: String
     let cgImage: CGImage
     let insetScale: CGFloat
+    let animateEntrance: Bool
 
-    init(assetId: String = "", cgImage: CGImage, insetScale: CGFloat = 0.88) {
+    init(
+        assetId: String = "",
+        cgImage: CGImage,
+        insetScale: CGFloat = 0.88,
+        animateEntrance: Bool = true
+    ) {
         self.assetId = assetId
         self.cgImage = cgImage
         self.insetScale = insetScale
+        self.animateEntrance = animateEntrance
     }
 
     var body: some View {
         if ImmersivePortalMetalPipeline.isAvailable {
-            ImmersivePortalMetalView(assetId: assetId, cgImage: cgImage, insetScale: insetScale)
-                .allowsHitTesting(false)
+            ZStack {
+                if !animateEntrance {
+                    Image(decorative: cgImage, scale: 1.0)
+                        .resizable()
+                        .scaledToFit()
+                        .scaleEffect(insetScale)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                ImmersivePortalMetalView(
+                    assetId: assetId,
+                    cgImage: cgImage,
+                    insetScale: insetScale,
+                    animateEntrance: animateEntrance
+                )
+            }
+            .allowsHitTesting(false)
         } else {
             ImmersivePortalFallbackView(cgImage: cgImage, insetScale: insetScale)
                 .allowsHitTesting(false)
@@ -62,6 +83,7 @@ private struct ImmersivePortalMetalView: NSViewRepresentable {
     let assetId: String
     let cgImage: CGImage
     let insetScale: CGFloat
+    let animateEntrance: Bool
 
     func makeCoordinator() -> ImmersivePortalMetalCoordinator {
         ImmersivePortalMetalCoordinator()
@@ -83,12 +105,14 @@ private struct ImmersivePortalMetalView: NSViewRepresentable {
 
         context.coordinator.attach(view: view)
         context.coordinator.insetScale = Float(insetScale)
+        context.coordinator.animateInitialEntrance = animateEntrance
         context.coordinator.setImage(cgImage, assetId: assetId)
         return view
     }
 
     func updateNSView(_ nsView: MTKView, context: Context) {
         context.coordinator.insetScale = Float(insetScale)
+        context.coordinator.animateInitialEntrance = animateEntrance
         context.coordinator.setImage(cgImage, assetId: assetId)
     }
 

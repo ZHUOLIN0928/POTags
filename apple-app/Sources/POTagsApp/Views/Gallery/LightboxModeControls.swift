@@ -13,24 +13,49 @@ struct LightboxModeControls: View {
 
     @ViewState private var showLUTPopover: Bool = false
 
+    private var isLUTBusy: Bool {
+        store.lutState.isBusy(for: asset.assetId)
+    }
+
     private var lutButtonTitle: String {
+        if isLUTBusy && !isLUTActive {
+            return "还原中…"
+        }
         if isLUTActive {
-            return "LUT 已还原"
+            return "自动还原"
+        }
+        return "原片色彩"
+    }
+
+    private var lutHelpText: String {
+        if isLUTBusy && !isLUTActive {
+            return "正在检测拍摄设备并应用 3D LUT 色彩还原…"
+        }
+        if isLUTActive {
+            let name = activeLUT?.name ?? "LUT"
+            return "已应用 \(name)（点击切换为原片色彩）"
         }
         if detectedColorProfile?.isLogFootage == true {
-            return store.preferences.enableAutoLUTRestore ? "Log 待匹配" : "原片 Log"
+            return activeLUT != nil
+                ? "检测到 Log 灰片（点击开启自动还原）"
+                : "检测到 Log 灰片但未匹配到 LUT（点击选择或下载 LUT）"
         }
-        return store.preferences.enableAutoLUTRestore ? "自动 LUT" : "LUT 关"
+        return "当前显示原片色彩（点击浏览或手动应用 LUT）"
     }
 
     var body: some View {
-        if activeLUT != nil || detectedColorProfile?.isLogFootage == true || !store.lutState.discoveredLUTs.isEmpty {
+        if activeLUT != nil || detectedColorProfile != nil || isLUTBusy || !store.lutState.discoveredLUTs.isEmpty {
             HStack(spacing: 0) {
                 Button(action: onToggleGlobalLUT) {
                     HStack(spacing: 5) {
-                        Image(systemName: "camera.filters")
-                            .font(POTagsTheme.iconSmall)
-                            .foregroundStyle(isLUTActive ? Color.accentColor : Color.primary)
+                        if isLUTBusy && !isLUTActive {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "camera.filters")
+                                .font(POTagsTheme.iconSmall)
+                                .foregroundStyle(isLUTActive ? Color.accentColor : Color.primary)
+                        }
                         Text(lutButtonTitle)
                             .font(POTagsTheme.fontFootnoteMedium)
                             .foregroundStyle(isLUTActive ? Color.accentColor : Color.primary)
@@ -40,9 +65,7 @@ struct LightboxModeControls: View {
                     .frame(height: 40)
                 }
                 .buttonStyle(GhostIconButtonStyle(size: 40))
-                .help(store.preferences.enableAutoLUTRestore
-                      ? "全局 LUT 还原模式已开启（点击切换为关闭，查看 Log 原片）"
-                      : "全局 LUT 还原模式已关闭（点击开启，自动检测并还原 Log 画面）")
+                .help(lutHelpText)
 
                 Divider()
                     .frame(height: 16)
@@ -73,6 +96,11 @@ struct LightboxModeControls: View {
             .frame(height: 40)
             .fixedSize()
             .nativeLiquidGlassCapsule(interactive: true, clear: false)
+            .onChange(of: store.lutState.openPopoverRequestNonce) { _, _ in
+                if store.lutState.openPopoverTargetAssetId == asset.assetId {
+                    showLUTPopover = true
+                }
+            }
         }
     }
 }

@@ -2,9 +2,7 @@ import SwiftUI
 import POTagsCore
 
 /// 自适应液态玻璃顶栏：
-/// - 顶栏空白区域承接窗口拖拽并 100% 阻断点击穿透到下方照片；
-/// - 取消与侧边栏重复的 4 项分段胶囊，升级为克制的多维「筛选」图标 Popover；
-/// - 所有图标按钮严格统一 34×34 居中对齐，动态自适应底层明暗保证高可读性。
+/// - 顶栏空白区域承接窗口拖拽并阻断点击穿透；支持滚动方向感知的标题/日期交互层级切换。
 struct PhotoGridHeaderBar: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -47,61 +45,11 @@ struct PhotoGridHeaderBar: View {
                         .opacity((onBackFromPerson != nil && !headerTitleAppeared) ? 0 : 1)
 
                         HStack(spacing: 8) {
-                            let isSearching = !store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            let favPeopleCount = (store.selection == .album("smart-favorites") && !isSearching) ? store.favoritePeople.count : 0
-                            HStack(spacing: 0) {
-                                if isSearching {
-                                    Text("已搜索到 ")
-                                    Text("\(store.totalAssetCount)")
-                                        .numericRollTransition()
-                                        .animation(POTagsTheme.springSelect, value: store.totalAssetCount)
-                                    Text(" 个结果")
-                                    if store.totalAssetCount > 0 {
-                                        Text(" · \(store.mediaCountSubtitle)")
-                                    }
-                                    if store.searchHighlightState.isDeepSearching {
-                                        Text(" · 语义补全中…")
-                                            .foregroundStyle(.tertiary)
-                                    }
-                                } else if favPeopleCount > 0 || store.photoCount > 0 || store.videoCount > 0 {
-                                    if favPeopleCount > 0 {
-                                        Text("\(favPeopleCount)")
-                                            .numericRollTransition()
-                                            .animation(POTagsTheme.springSelect, value: favPeopleCount)
-                                        Text(" 位人物")
-                                        if store.photoCount > 0 || store.videoCount > 0 {
-                                            Text(" · ")
-                                        }
-                                    }
-                                    if store.photoCount > 0 {
-                                        Text("\(store.photoCount)")
-                                            .numericRollTransition()
-                                            .animation(POTagsTheme.springSelect, value: store.photoCount)
-                                        Text(" 张照片")
-                                    }
-                                    if store.photoCount > 0 && store.videoCount > 0 {
-                                        Text(" · ")
-                                    }
-                                    if store.videoCount > 0 {
-                                        Text("\(store.videoCount)")
-                                            .numericRollTransition()
-                                            .animation(POTagsTheme.springSelect, value: store.videoCount)
-                                        Text(" 个视频")
-                                    }
-                                } else {
-                                    Text("暂无项目")
-                                }
-                                if store.isInitialScanning {
-                                    Text(" · 后台扫描中…")
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                            .font(POTagsTheme.fontFootnoteMedium)
-                            .monospacedDigit()
-                            .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.80 : 0.72))
-                            .shadow(color: colorScheme == .dark ? .black.opacity(0.45) : .white.opacity(0.85), radius: 2, y: 0.5)
-                            .lineLimit(1)
-
+                            HeaderActiveDatePillView(
+                                stickyHeaderState: stickyHeaderState,
+                                isStickyMonthEnabled: isStickyMonthEnabled
+                            )
+                            subtitleSummaryView
                             SelectionCountBadge(selectionState: store.selectionState)
                         }
                         .frame(height: 18)
@@ -110,7 +58,6 @@ struct PhotoGridHeaderBar: View {
                 }
 
                 Spacer(minLength: 10)
-
                 toolbarCluster
             }
             .padding(.leading, 20 + leadingSafeInset)
@@ -130,6 +77,43 @@ struct PhotoGridHeaderBar: View {
         }
     }
 
+    private var subtitleSummaryView: some View {
+        let isSearching = !store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let favPeopleCount = (store.selection == .album("smart-favorites") && !isSearching) ? store.favoritePeople.count : 0
+        return HStack(spacing: 0) {
+            if isSearching {
+                Text("已搜索到 ")
+                Text("\(store.totalAssetCount)").numericRollTransition().animation(POTagsTheme.springSelect, value: store.totalAssetCount)
+                Text(" 个结果")
+                if store.totalAssetCount > 0 { Text(" · \(store.mediaCountSubtitle)") }
+                if store.searchHighlightState.isDeepSearching { Text(" · 语义补全中…").foregroundStyle(.tertiary) }
+            } else if favPeopleCount > 0 || store.photoCount > 0 || store.videoCount > 0 {
+                if favPeopleCount > 0 {
+                    Text("\(favPeopleCount)").numericRollTransition().animation(POTagsTheme.springSelect, value: favPeopleCount)
+                    Text(" 位人物")
+                    if store.photoCount > 0 || store.videoCount > 0 { Text(" · ") }
+                }
+                if store.photoCount > 0 {
+                    Text("\(store.photoCount)").numericRollTransition().animation(POTagsTheme.springSelect, value: store.photoCount)
+                    Text(" 张照片")
+                }
+                if store.photoCount > 0 && store.videoCount > 0 { Text(" · ") }
+                if store.videoCount > 0 {
+                    Text("\(store.videoCount)").numericRollTransition().animation(POTagsTheme.springSelect, value: store.videoCount)
+                    Text(" 个视频")
+                }
+            } else {
+                Text("暂无项目")
+            }
+            if store.isInitialScanning { Text(" · 后台扫描中…").foregroundStyle(Color.accentColor) }
+        }
+        .font(POTagsTheme.fontFootnoteMedium)
+        .monospacedDigit()
+        .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.80 : 0.72))
+        .shadow(color: colorScheme == .dark ? .black.opacity(0.45) : .white.opacity(0.85), radius: 2, y: 0.5)
+        .lineLimit(1)
+    }
+
     private var activePersonCluster: PersonCluster? {
         guard case .person(let pid) = store.selection else { return nil }
         return store.people.first(where: { $0.personId == pid })
@@ -143,10 +127,8 @@ struct PhotoGridHeaderBar: View {
                         store.openPersonConfirmMoreSheet(personId: person.personId)
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: "person.crop.circle.badge.questionmark")
-                                .font(POTagsTheme.iconSmall)
-                            Text("确认更多照片")
-                                .font(POTagsTheme.fontBodyMedium)
+                            Image(systemName: "person.crop.circle.badge.questionmark").font(POTagsTheme.iconSmall)
+                            Text("确认更多照片").font(POTagsTheme.fontBodyMedium)
                         }
                         .padding(.horizontal, 14)
                     }
@@ -161,8 +143,7 @@ struct PhotoGridHeaderBar: View {
                                 .font(POTagsTheme.iconSmall)
                                 .foregroundStyle(person.isFavorite ? Color.red : Color.primary)
                                 .symbolEffect(.bounce, value: person.isFavorite)
-                            Text(person.isFavorite ? "已收藏" : "收藏人物")
-                                .font(POTagsTheme.fontBodyMedium)
+                            Text(person.isFavorite ? "已收藏" : "收藏人物").font(POTagsTheme.fontBodyMedium)
                         }
                         .padding(.horizontal, 14)
                     }
@@ -174,9 +155,7 @@ struct PhotoGridHeaderBar: View {
                 MultiSelectModeButton(store: store, selectionState: store.selectionState)
 
                 HStack(alignment: .center, spacing: 2) {
-                    Button {
-                        showFilterPopover.toggle()
-                    } label: {
+                    Button { showFilterPopover.toggle() } label: {
                         Image(systemName: store.gridFilter.isActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                             .font(POTagsTheme.iconRegular)
                             .foregroundStyle(store.gridFilter.isActive ? Color.accentColor : Color.primary)
@@ -185,40 +164,27 @@ struct PhotoGridHeaderBar: View {
                     .buttonStyle(ToolbarIconButtonStyle(isActive: showFilterPopover || store.gridFilter.isActive))
                     .help("筛选")
                     .overlay(alignment: .bottom) {
-                        Color.clear
-                            .frame(width: 1, height: 1)
-                            .offset(y: 8)
-                            .popover(isPresented: $showFilterPopover, arrowEdge: .bottom) {
-                                GridFilterPopoverView(store: store)
-                            }
+                        Color.clear.frame(width: 1, height: 1).offset(y: 8)
+                            .popover(isPresented: $showFilterPopover, arrowEdge: .bottom) { GridFilterPopoverView(store: store) }
                     }
 
                     Button {
                         store.exportInitialTab = 0
                         store.showExportSheet = true
                     } label: {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(POTagsTheme.iconRegular)
-                            .frame(width: 20, height: 20)
+                        Image(systemName: "square.and.arrow.up").font(POTagsTheme.iconRegular).frame(width: 20, height: 20)
                     }
                     .buttonStyle(ToolbarIconButtonStyle())
                     .disabled(store.totalAssetCount == 0)
                     .help("导出 (⌘E)")
 
-                    Button {
-                        showDensityPopover.toggle()
-                    } label: {
-                        Image(systemName: "square.grid.2x2")
-                            .font(POTagsTheme.iconRegular)
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: 20, height: 20)
+                    Button { showDensityPopover.toggle() } label: {
+                        Image(systemName: "square.grid.2x2").font(POTagsTheme.iconRegular).aspectRatio(contentMode: .fit).frame(width: 20, height: 20)
                     }
                     .buttonStyle(ToolbarIconButtonStyle(isActive: showDensityPopover))
                     .help("网格密度")
                     .overlay(alignment: .bottom) {
-                        Color.clear
-                            .frame(width: 1, height: 1)
-                            .offset(y: 8)
+                        Color.clear.frame(width: 1, height: 1).offset(y: 8)
                             .popover(isPresented: $showDensityPopover, arrowEdge: .bottom) {
                                 GridDensityPopoverView(store: store, isPresented: $showDensityPopover, containerWidth: containerWidth)
                             }
@@ -233,9 +199,7 @@ struct PhotoGridHeaderBar: View {
                             store.showInspector.toggle()
                         }
                     } label: {
-                        Image(systemName: "sidebar.right")
-                            .font(POTagsTheme.iconRegular)
-                            .frame(width: 20, height: 20)
+                        Image(systemName: "sidebar.right").font(POTagsTheme.iconRegular).frame(width: 20, height: 20)
                     }
                     .buttonStyle(ToolbarIconButtonStyle(isActive: store.showInspector))
                     .disabled(store.totalAssetCount == 0)
@@ -251,7 +215,8 @@ struct PhotoGridHeaderBar: View {
     }
 }
 
-/// Isolated header title observer with continuous scroll-driven push-up replacement.
+/// Isolated header title observer supporting State A (at top), State B (scroll down -> date promoted),
+/// and State C (scroll up while down -> primary title emerges while date glides down into pill).
 private struct HeaderDynamicTitleView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -262,34 +227,91 @@ private struct HeaderDynamicTitleView: View {
     var body: some View {
         let activeMonth = isStickyMonthEnabled ? stickyHeaderState?.activeMonthTitle : nil
         let incomingMonth = isStickyMonthEnabled ? stickyHeaderState?.incomingMonthTitle : nil
-        let progress: CGFloat = (isStickyMonthEnabled && !reduceMotion) ? (stickyHeaderState?.pushProgress ?? 0) : 0
-        let currentTitle = activeMonth ?? defaultTitle
+        let isRevealing = isStickyMonthEnabled && (stickyHeaderState?.isRevealingPrimaryTitle ?? false) && activeMonth != nil
+        let progress: CGFloat = (isStickyMonthEnabled && !reduceMotion && !isRevealing) ? (stickyHeaderState?.pushProgress ?? 0) : 0
         let rowHeight: CGFloat = 32
-        let textShadowColor = colorScheme == .dark ? Color.black.opacity(0.45) : Color.white.opacity(0.85)
+        let shadowColor = colorScheme == .dark ? Color.black.opacity(0.45) : Color.white.opacity(0.85)
 
         ZStack(alignment: .leading) {
-            Text(currentTitle)
-                .font(POTagsTheme.fontTitle2)
-                .tracking(-0.4)
-                .foregroundStyle(.primary)
-                .shadow(color: textShadowColor, radius: 2, y: 0.5)
-                .lineLimit(1)
-                .offset(y: incomingMonth != nil ? -progress * rowHeight : 0)
-                .opacity(incomingMonth != nil ? Double(max(0, 1 - progress * 1.15)) : 1)
+            if let activeMonth {
+                Text(defaultTitle)
+                    .font(POTagsTheme.fontTitle2).tracking(-0.4).foregroundStyle(.primary)
+                    .shadow(color: shadowColor, radius: 2, y: 0.5).lineLimit(1)
+                    .scaleEffect(isRevealing || reduceMotion ? 1.0 : 0.94, anchor: .leading)
+                    .offset(y: isRevealing ? 0 : (reduceMotion ? 0 : -16))
+                    .opacity(isRevealing ? 1.0 : 0.0)
 
-            if let incomingMonth, progress > 0.02 {
-                Text(incomingMonth)
-                    .font(POTagsTheme.fontTitle2)
-                    .tracking(-0.4)
-                    .foregroundStyle(.primary)
-                    .shadow(color: textShadowColor, radius: 2, y: 0.5)
-                    .lineLimit(1)
-                    .offset(y: (1 - progress) * rowHeight)
-                    .opacity(Double(min(1, progress * 1.15)))
+                Text(activeMonth)
+                    .font(POTagsTheme.fontTitle2).tracking(-0.4).foregroundStyle(.primary)
+                    .shadow(color: shadowColor, radius: 2, y: 0.5).lineLimit(1)
+                    .scaleEffect(isRevealing && !reduceMotion ? 0.62 : 1.0, anchor: .leading)
+                    .offset(y: isRevealing ? (reduceMotion ? 0 : 24) : (incomingMonth != nil ? -progress * rowHeight : 0))
+                    .opacity(isRevealing ? 0.0 : (incomingMonth != nil ? Double(max(0, 1 - progress * 1.15)) : 1.0))
+
+                if let incomingMonth, !isRevealing, progress > 0.02 {
+                    Text(incomingMonth)
+                        .font(POTagsTheme.fontTitle2).tracking(-0.4).foregroundStyle(.primary)
+                        .shadow(color: shadowColor, radius: 2, y: 0.5).lineLimit(1)
+                        .offset(y: (1 - progress) * rowHeight).opacity(Double(min(1, progress * 1.15)))
+                        .frame(height: rowHeight, alignment: .leading).clipped()
+                }
+            } else {
+                ZStack(alignment: .leading) {
+                    Text(defaultTitle)
+                        .font(POTagsTheme.fontTitle2).tracking(-0.4).foregroundStyle(.primary)
+                        .shadow(color: shadowColor, radius: 2, y: 0.5).lineLimit(1)
+                        .offset(y: incomingMonth != nil ? -progress * rowHeight : 0)
+                        .opacity(incomingMonth != nil ? Double(max(0, 1 - progress * 1.15)) : 1)
+
+                    if let incomingMonth, progress > 0.02 {
+                        Text(incomingMonth)
+                            .font(POTagsTheme.fontTitle2).tracking(-0.4).foregroundStyle(.primary)
+                            .shadow(color: shadowColor, radius: 2, y: 0.5).lineLimit(1)
+                            .offset(y: (1 - progress) * rowHeight).opacity(Double(min(1, progress * 1.15)))
+                    }
+                }
+                .frame(height: rowHeight, alignment: .leading)
+                .clipped()
             }
         }
         .frame(height: rowHeight, alignment: .leading)
-        .clipped()
+        .animation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion), value: isRevealing)
+        .animation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion), value: activeMonth != nil)
+    }
+}
+
+private struct HeaderActiveDatePillView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let stickyHeaderState: GridStickyHeaderState?
+    let isStickyMonthEnabled: Bool
+
+    var body: some View {
+        let activeMonth = isStickyMonthEnabled ? stickyHeaderState?.activeMonthTitle : nil
+        let isRevealing = isStickyMonthEnabled && (stickyHeaderState?.isRevealingPrimaryTitle ?? false) && activeMonth != nil
+        Group {
+            if isRevealing, let activeMonth {
+                Text(activeMonth)
+                    .font(POTagsTheme.fontMicro)
+                    .monospacedDigit()
+                    .foregroundStyle(.primary.opacity(colorScheme == .dark ? 0.90 : 0.85))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule(style: .continuous).fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08)))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .asymmetric(
+                                insertion: .offset(y: -14).combined(with: .scale(scale: 1.22, anchor: .leading)).combined(with: .opacity),
+                                removal: .offset(y: -14).combined(with: .scale(scale: 1.22, anchor: .leading)).combined(with: .opacity)
+                            )
+                    )
+            }
+        }
+        .animation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion), value: isRevealing)
+        .animation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion), value: activeMonth)
     }
 }
 
@@ -302,16 +324,10 @@ private struct MultiSelectModeButton: View {
         let active = selectionState.isMultiSelectMode
         Button {
             withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
-                if active {
-                    selectionState.exitMultiSelect()
-                } else {
-                    selectionState.enterMultiSelect()
-                }
+                if active { selectionState.exitMultiSelect() } else { selectionState.enterMultiSelect() }
             }
         } label: {
-            Text(active ? "完成" : "选择")
-                .font(POTagsTheme.fontBodyMedium)
-                .padding(.horizontal, 14)
+            Text(active ? "完成" : "选择").font(POTagsTheme.fontBodyMedium).padding(.horizontal, 14)
         }
         .buttonStyle(FloatingGlassControlButtonStyle(size: 40))
         .disabled(store.totalAssetCount == 0 && !active)
@@ -319,7 +335,6 @@ private struct MultiSelectModeButton: View {
     }
 }
 
-/// 多选态下并列于「完成」旁的同等 40pt 液态玻璃「全选 / 取消全选」胶囊按钮
 private struct SelectAllToolbarButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let store: AppStore
@@ -330,16 +345,10 @@ private struct SelectAllToolbarButton: View {
             let allSelected = store.totalAssetCount > 0 && selectionState.selectionCount >= store.totalAssetCount
             Button {
                 withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
-                    if allSelected {
-                        selectionState.selectedAssetIds.removeAll()
-                    } else {
-                        store.selectAllGridAssets()
-                    }
+                    if allSelected { selectionState.selectedAssetIds.removeAll() } else { store.selectAllGridAssets() }
                 }
             } label: {
-                Text(allSelected ? "取消全选" : "全选")
-                    .font(POTagsTheme.fontBodyMedium)
-                    .padding(.horizontal, 14)
+                Text(allSelected ? "取消全选" : "全选").font(POTagsTheme.fontBodyMedium).padding(.horizontal, 14)
             }
             .buttonStyle(FloatingGlassControlButtonStyle(size: 40))
             .disabled(store.totalAssetCount == 0)
@@ -358,9 +367,7 @@ private struct SelectionCountBadge: View {
                 Text("· ")
                 if selectionState.selectionCount > 0 {
                     Text("已选 ")
-                    Text("\(selectionState.selectionCount)")
-                        .numericRollTransition()
-                        .animation(POTagsTheme.springSelect, value: selectionState.selectionCount)
+                    Text("\(selectionState.selectionCount)").numericRollTransition().animation(POTagsTheme.springSelect, value: selectionState.selectionCount)
                     Text(" 项")
                 } else {
                     Text("拖动可框选")

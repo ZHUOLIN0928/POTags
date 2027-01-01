@@ -236,13 +236,21 @@ public extension AppStore {
         }
     }
 
-    func openLightbox(assetId: String) {
+    func openLightbox(assetId: String, animated: Bool = true) {
         guard assetIndexById[assetId] != nil else { return }
         recordFeatureUsage(.heroLightbox)
         ThumbnailCache.shared.cancelAllPrefetches()
         prefetchLightboxNeighbors(around: assetId)
-        withAnimation(POTagsTheme.springEmerge) {
-            lightboxAssetId = assetId
+        if animated {
+            withAnimation(POTagsTheme.springEmerge) {
+                lightboxAssetId = assetId
+            }
+        } else {
+            var instant = Transaction()
+            instant.disablesAnimations = true
+            withTransaction(instant) {
+                lightboxAssetId = assetId
+            }
         }
         // Focus for inspector AFTER setting lightboxAssetId (no grid scroll jump, no multi-select checkbox!)
         selectionState.focusSingle(assetId)
@@ -252,12 +260,23 @@ public extension AppStore {
         }
     }
 
-    func closeLightbox() {
+    func closeLightbox(animated: Bool = true) {
         guard lightboxAssetId != nil else { return }
-        withAnimation(POTagsTheme.springRecede) {
-            isImmersivePreview = false
-            showInspector = false
-            lightboxAssetId = nil
+        let resetState = {
+            self.isImmersivePreview = false
+            self.showInspector = false
+            self.lightboxAssetId = nil
+        }
+        if animated {
+            withAnimation(POTagsTheme.springRecede) {
+                resetState()
+            }
+        } else {
+            var instant = Transaction()
+            instant.disablesAnimations = true
+            withTransaction(instant) {
+                resetState()
+            }
         }
         Task { @MainActor in
             if let window = NSApp.keyWindow ?? NSApp.mainWindow,
@@ -267,28 +286,16 @@ public extension AppStore {
         }
     }
 
-    /// 单击照片画布：仅切换沉浸式隐藏/显示界面控件（窗口态与全屏态严格独立，绝不误退系统全屏）
+    /// 独立切换沉浸预览（无边框氛围光效与控件显隐，与系统全屏完全解耦）
     func toggleImmersivePreview() {
         withAnimation(POTagsTheme.springEmerge) {
             isImmersivePreview.toggle()
         }
     }
 
-    /// 点击右上角全屏/退出全屏按钮：延后至下一 RunLoop 帧安全切换 macOS 系统全屏
-    /// - 进入全屏：同步进入全屏沉浸态（纯图无控件，悬停右上角现极简缩小键；单击画面只显隐控件不退全屏）
-    /// - 退出全屏：退回窗口正常大图态
+    /// 独立切换 macOS 系统全屏：不强行改写用户的沉浸预览开关状态
     func toggleSystemFullscreenPreview() {
         guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
-        let isCurrentlyFS = window.styleMask.contains(.fullScreen)
-        if isCurrentlyFS {
-            withAnimation(POTagsTheme.springRecede) {
-                isImmersivePreview = false
-            }
-        } else {
-            withAnimation(POTagsTheme.springEmerge) {
-                isImmersivePreview = true
-            }
-        }
         Task { @MainActor [weak window] in
             guard let window else { return }
             window.toggleFullScreen(nil)
@@ -298,11 +305,6 @@ public extension AppStore {
     func handleWindowFullScreenChange(isFullScreen: Bool) {
         if isSystemFullScreen != isFullScreen {
             isSystemFullScreen = isFullScreen
-        }
-        if !isFullScreen && isImmersivePreview {
-            withAnimation(POTagsTheme.springRecede) {
-                isImmersivePreview = false
-            }
         }
     }
 

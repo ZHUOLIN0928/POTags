@@ -159,10 +159,12 @@ final class ImmersivePortalMetalCoordinator: NSObject, MTKViewDelegate {
     private var textureLoadTask: Task<Void, Never>?
     private var currentTexture: MTLTexture?
     private var hasRenderedFirstFrame: Bool = false
+    private var hasCompletedInitialEntrance: Bool = false
     private var animStartTime: CFTimeInterval = 0
     private var isRamping: Bool = false
     private let rampDuration: CFTimeInterval = 0.42
     var insetScale: Float = 0.88
+    var animateInitialEntrance: Bool = true
 
     func attach(view: MTKView) {
         self.mtkView = view
@@ -178,6 +180,7 @@ final class ImmersivePortalMetalCoordinator: NSObject, MTKViewDelegate {
         currentImageRef = nil
         currentAssetId = nil
         hasRenderedFirstFrame = false
+        hasCompletedInitialEntrance = false
     }
 
     func setImage(_ image: CGImage, assetId: String) {
@@ -193,7 +196,11 @@ final class ImmersivePortalMetalCoordinator: NSObject, MTKViewDelegate {
         }
 
         let isSameAssetUpgrade = (currentAssetId != nil && currentAssetId == normalizedId)
-        let shouldAnimateRamp = !isSameAssetUpgrade || !hasRenderedFirstFrame
+        let isAssetChange = (currentAssetId != nil && currentAssetId != normalizedId)
+        if isAssetChange {
+            hasCompletedInitialEntrance = true
+        }
+        let shouldAnimateRamp = animateInitialEntrance && !hasCompletedInitialEntrance && !hasRenderedFirstFrame
 
         currentImageRef = image
         currentAssetId = normalizedId
@@ -213,12 +220,16 @@ final class ImmersivePortalMetalCoordinator: NSObject, MTKViewDelegate {
                 guard let self, self.imageToken == token, let view = self.mtkView else { return }
                 self.currentTexture = boxed.texture
                 self.hasRenderedFirstFrame = true
-                if shouldAnimateRamp {
+                if shouldAnimateRamp && !self.hasCompletedInitialEntrance {
+                    self.hasCompletedInitialEntrance = true
                     self.animStartTime = CACurrentMediaTime()
                     self.isRamping = true
                     view.enableSetNeedsDisplay = false
                     view.isPaused = false
+                } else if self.isRamping && isSameAssetUpgrade {
+                    view.isPaused = false
                 } else {
+                    self.hasCompletedInitialEntrance = true
                     self.isRamping = false
                     view.isPaused = true
                     view.enableSetNeedsDisplay = true

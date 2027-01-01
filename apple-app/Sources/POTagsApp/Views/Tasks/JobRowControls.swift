@@ -1,11 +1,10 @@
 import SwiftUI
 import POTagsCore
 
+/// 任务行行内控制：默认仅提供暂停/继续；仅当存在失败项时显示重试按钮，避免平时堆砌维护按钮
 struct JobRowControls: View {
     @Bindable var store: AppStore
     let job: BackgroundJob
-    @ViewState private var confirmRerun = false
-    @ViewState private var confirmationScope: AppStore.JobScope?
 
     var body: some View {
         let scope = store.jobScope
@@ -13,6 +12,7 @@ struct JobRowControls: View {
         let canReanalyze = store.dataSourceMode == .unixSocketRPC
             ? job.supportsRPCRerun : (store.dataSourceMode == .localFolder && job.supportsLocalRerun)
         let globallyPaused = store.jobsState.status.globalPolicy == .paused
+        let hasFailure = job.failedItems > 0 || job.status == .failed
 
         Group {
             if !job.isFinishedSuccessfully && !job.isTerminalFailure, target != nil {
@@ -25,41 +25,31 @@ struct JobRowControls: View {
                         .font(POTagsTheme.iconSmall)
                 }
                 .buttonStyle(GhostIconButtonStyle(size: 30, filledBackground: true))
-                .accessibilityLabel("\(action)「\(job.title)」")
+                .accessibilityLabel("\(action)「\(job.displayTitle)」")
                 .help(globallyPaused ? "请先恢复全局调度" : "\(action)此任务")
             }
 
-            if job.isTerminalFailure && target != nil {
-                Button {
-                    Task { await store.changeJob(job, retry: true, scope: scope) }
-                } label: {
-                    Image(systemName: "arrow.clockwise").font(POTagsTheme.iconSmall)
-                }
-                .buttonStyle(GhostIconButtonStyle(size: 30, filledBackground: true))
-                .accessibilityLabel("重试「\(job.title)」")
-                .help("重试此任务")
-            } else if canReanalyze && !job.isTerminalFailure {
-                Button {
-                    if job.isFinishedSuccessfully {
-                        confirmationScope = scope
-                        confirmRerun = true
-                    } else {
+            if hasFailure {
+                if job.isTerminalFailure, target != nil {
+                    Button {
+                        Task { await store.changeJob(job, retry: true, scope: scope) }
+                    } label: {
+                        Label("重试失败项", systemImage: "arrow.clockwise")
+                            .font(POTagsTheme.fontCaptionSemibold)
+                    }
+                    .buttonStyle(QuietSecondaryButtonStyle())
+                    .accessibilityLabel("重试「\(job.displayTitle)」失败项")
+                    .help("仅重试失败项")
+                } else if canReanalyze {
+                    Button {
                         Task { await store.reanalyzeJob(job, forceAll: false, scope: scope) }
+                    } label: {
+                        Label("补做失败项", systemImage: "arrow.clockwise")
+                            .font(POTagsTheme.fontCaptionSemibold)
                     }
-                } label: {
-                    Image(systemName: "arrow.clockwise").font(POTagsTheme.iconSmall)
-                }
-                .buttonStyle(GhostIconButtonStyle(size: 30, filledBackground: true))
-                .accessibilityLabel("\(job.isFinishedSuccessfully ? "重新处理全部" : "补做缺失项")：\(job.title)")
-                .help(job.isFinishedSuccessfully ? "重新处理全部项目…" : "补做缺失与失败项")
-                .confirmationDialog("重新处理「\(job.title)」的全部项目？", isPresented: $confirmRerun) {
-                    Button("重新处理全部", role: .destructive) {
-                        guard let original = confirmationScope else { return }
-                        Task { await store.reanalyzeJob(job, forceAll: true, scope: original) }
-                    }
-                    Button("取消", role: .cancel) {}
-                } message: {
-                    Text("将重建此任务的已有分析结果，不会修改原片。")
+                    .buttonStyle(QuietSecondaryButtonStyle())
+                    .accessibilityLabel("补做「\(job.displayTitle)」失败项")
+                    .help("补做失败或跳过项")
                 }
             }
         }

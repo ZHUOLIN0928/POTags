@@ -27,7 +27,7 @@ public final class ThumbnailCache: @unchecked Sendable {
     private let detailMemoryCache = NSCache<NSString, BoxedCGImage>()
     private let faceMemoryCache = NSCache<NSString, BoxedCGImage>()
     private let diskCacheDir: URL?
-    private let limiter = PriorityDecodeLimiter(maxTotal: 10, maxPrefetch: 4, maxRaw: 2)
+    private let limiter = PriorityDecodeLimiter(maxTotal: 12, maxPrefetch: 4, maxRaw: 2)
     private let inFlight = InFlightRegistry()
     private let decodeQueue = DispatchQueue(label: "potags.thumb.decode", qos: .userInitiated, attributes: .concurrent)
     private let diskWriteQueue = DispatchQueue(label: "potags.thumb.diskwrite", qos: .background)
@@ -43,8 +43,8 @@ public final class ThumbnailCache: @unchecked Sendable {
     private let fileStatCacheLock = OSAllocatedUnfairLock(initialState: FileStatCache())
 
     public init(diskCachePath: String? = nil) {
-        gridMemoryCache.countLimit = 2500
-        gridMemoryCache.totalCostLimit = 256 * 1024 * 1024
+        gridMemoryCache.countLimit = 4000
+        gridMemoryCache.totalCostLimit = 512 * 1024 * 1024
 
         detailMemoryCache.countLimit = 18
         detailMemoryCache.totalCostLimit = 144 * 1024 * 1024
@@ -86,10 +86,23 @@ public final class ThumbnailCache: @unchecked Sendable {
     }
 
     public func cachedMemoryImage(for filePath: String, maxPixelSize: Int, fallbackPixelSize: Int) -> CGImage? {
+        cachedImageIfPresent(for: filePath, maxPixelSize: maxPixelSize, fallbackPixelSizes: [fallbackPixelSize])
+    }
+
+    public func cachedImageIfPresent(
+        for filePath: String,
+        maxPixelSize: Int,
+        fallbackPixelSizes: [Int] = [360, 256]
+    ) -> CGImage? {
         if let exact = cachedMemoryImage(for: filePath, maxPixelSize: maxPixelSize) {
             return exact
         }
-        return cachedMemoryImage(for: filePath, maxPixelSize: fallbackPixelSize)
+        for fallbackSize in fallbackPixelSizes where fallbackSize != maxPixelSize {
+            if let hit = cachedMemoryImage(for: filePath, maxPixelSize: fallbackSize) {
+                return hit
+            }
+        }
+        return nil
     }
 
     public func cachedFaceImage(for filePath: String, maxPixelSize: Int, faceRect: FaceNormalizedRect) -> CGImage? {
@@ -165,7 +178,7 @@ public final class ThumbnailCache: @unchecked Sendable {
         var seen: Set<String> = []
         for item in items {
             // Never allocate a task per asset in a bulk prefetch request.
-            guard spawned.count < 48, !Task.isCancelled else { break }
+            guard spawned.count < 128, !Task.isCancelled else { break }
             guard seen.insert(item.path).inserted else { continue }
             let key = "\(item.path)#\(maxPixelSize)" as NSString
             if cache.object(forKey: key) != nil { continue }
@@ -184,8 +197,8 @@ public final class ThumbnailCache: @unchecked Sendable {
         prefetchTasksLock.withLock { existing in
             existing.removeAll(where: { $0.isCancelled })
             existing.append(contentsOf: newlySpawned)
-            if existing.count > 96 {
-                let overflow = existing.count - 96
+            if existing.count > 200 {
+                let overflow = existing.count - 200
                 for old in existing.prefix(overflow) { old.cancel() }
                 existing.removeFirst(overflow)
             }

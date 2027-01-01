@@ -10,6 +10,7 @@ struct LibraryManagerDetailPane: View {
     let record: KnownLibraryRecord
     let health: LibraryHealthStatus
     let isActiveLibrary: Bool
+    var reserveCloseButtonSpace: Bool = false
     let onSwitchAndOpen: () -> Void
     let onOpenInNewWindow: () -> Void
     let onRemoveFromList: () -> Void
@@ -106,6 +107,7 @@ struct LibraryManagerDetailPane: View {
                         .disabled(!health.isHealthy)
                 }
             }
+            .padding(.trailing, reserveCloseButtonSpace ? 36 : 0)
 
             HStack(spacing: 8) {
                 Image(systemName: "internaldrive")

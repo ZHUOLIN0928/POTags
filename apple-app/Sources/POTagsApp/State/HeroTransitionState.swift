@@ -55,6 +55,8 @@ public final class HeroTransitionState {
 
     // MARK: - QuickLook Overlay State
     public var quickLookAssetId: String?
+    /// Asset currently presented/animating in QuickLook so its originating grid cell stays lifted off (`opacity 0`).
+    public var quickLookPresentedAssetId: String?
 
     // MARK: - Hero Expand / Collapse State
     public var phase: Phase = .idle
@@ -63,6 +65,8 @@ public final class HeroTransitionState {
     public var targetRect: CGRect?
     public var heroImage: CGImage?
     public var progress: CGFloat = 0
+    public var overlayOpacity: Double = 1.0
+    public var lightboxOpacity: Double = 1.0
     public var detailContentRect: CGRect = .zero
     public var windowBounds: CGRect = .zero
 
@@ -79,12 +83,23 @@ public final class HeroTransitionState {
         phase != .idle
     }
 
+    /// Grid cell currently lifted off its slot by either a Hero flight or QuickLook card.
+    public var hiddenSourceAssetId: String? {
+        if phase != .idle, let activeAssetId {
+            return activeAssetId
+        }
+        return quickLookPresentedAssetId
+    }
+
     public func recordCellFrame(_ frame: CGRect, for assetId: String) {
         guard frame.width > 12, frame.height > 12 else { return }
         cellFrames[assetId] = frame
     }
 
     public func removeCellFrame(for assetId: String) {
+        if assetId == activeAssetId || assetId == quickLookAssetId || assetId == quickLookPresentedAssetId {
+            return
+        }
         cellFrames.removeValue(forKey: assetId)
     }
 
@@ -115,6 +130,7 @@ public final class HeroTransitionState {
         reduceMotion: Bool
     ) {
         closeQuickLook()
+        quickLookPresentedAssetId = nil
         guard store.assetIndexById[assetId] != nil else { return }
 
         guard !reduceMotion,
@@ -139,10 +155,12 @@ public final class HeroTransitionState {
             targetRect = detailContentRect
             heroImage = cachedImg
             progress = 0
+            overlayOpacity = 1.0
+            lightboxOpacity = 0.0
             phase = .expanding
         }
 
-        store.openLightbox(assetId: assetId)
+        store.openLightbox(assetId: assetId, animated: false)
 
         // Yield one frame so SwiftUI commits progress = 0 before starting the spring expansion.
         transitionTask = Task { [weak self] in
@@ -151,18 +169,22 @@ public final class HeroTransitionState {
             withAnimation(POTagsTheme.springEmerge) {
                 self.progress = 1
             }
-            try? await Task.sleep(for: .milliseconds(360))
+            try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled, self.transitionToken == token else { return }
-            var finishInstant = Transaction()
-            finishInstant.disablesAnimations = true
-            withTransaction(finishInstant) {
-                self.phase = .idle
-                self.activeAssetId = nil
-                self.heroImage = nil
-                self.originRect = nil
-                self.targetRect = nil
-                self.progress = 0
+            // Reveal Lightbox cleanly behind the opaque Hero overlay, then crossfade the overlay away (zero pop).
+            var revealInstant = Transaction()
+            revealInstant.disablesAnimations = true
+            withTransaction(revealInstant) {
+                self.lightboxOpacity = 1.0
             }
+            await Task.yield()
+            guard !Task.isCancelled, self.transitionToken == token else { return }
+            withAnimation(.easeOut(duration: 0.12)) {
+                self.overlayOpacity = 0.0
+            }
+            try? await Task.sleep(for: .milliseconds(130))
+            guard !Task.isCancelled, self.transitionToken == token else { return }
+            self.finishTransitionInstant()
         }
     }
 
@@ -191,6 +213,7 @@ public final class HeroTransitionState {
         transitionToken &+= 1
         let token = transitionToken
 
+        // Mount opaque Hero overlay at progress = 1 covering Lightbox BEFORE closing Lightbox (zero blink).
         var instant = Transaction()
         instant.disablesAnimations = true
         withTransaction(instant) {
@@ -199,30 +222,26 @@ public final class HeroTransitionState {
             targetRect = detailContentRect
             heroImage = cachedImg
             progress = 1
+            overlayOpacity = 1.0
+            lightboxOpacity = 1.0
             phase = .collapsing
         }
 
-        store.closeLightbox()
-
-        // Yield one frame so SwiftUI commits progress = 1 before starting the spring collapse.
         transitionTask = Task { [weak self] in
             await Task.yield()
             guard let self, !Task.isCancelled, self.transitionToken == token else { return }
+            var hideLightbox = Transaction()
+            hideLightbox.disablesAnimations = true
+            withTransaction(hideLightbox) {
+                self.lightboxOpacity = 0.0
+            }
+            store.closeLightbox(animated: false)
             withAnimation(POTagsTheme.springRecede) {
                 self.progress = 0
             }
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled, self.transitionToken == token else { return }
-            var finishInstant = Transaction()
-            finishInstant.disablesAnimations = true
-            withTransaction(finishInstant) {
-                self.phase = .idle
-                self.activeAssetId = nil
-                self.heroImage = nil
-                self.originRect = nil
-                self.targetRect = nil
-                self.progress = 0
-            }
+            self.finishTransitionInstant()
         }
     }
 
@@ -230,25 +249,37 @@ public final class HeroTransitionState {
         transitionTask?.cancel()
         transitionTask = nil
         transitionToken &+= 1
-        phase = .idle
-        activeAssetId = nil
-        heroImage = nil
-        originRect = nil
-        targetRect = nil
-        progress = 0
+        finishTransitionInstant()
+    }
+
+    private func finishTransitionInstant() {
+        var finishInstant = Transaction()
+        finishInstant.disablesAnimations = true
+        withTransaction(finishInstant) {
+            phase = .idle
+            activeAssetId = nil
+            heroImage = nil
+            originRect = nil
+            targetRect = nil
+            progress = 0
+            overlayOpacity = 1.0
+            lightboxOpacity = 1.0
+        }
     }
 
     private func cachedImage(for assetId: String, store: AppStore) -> CGImage? {
         guard let path = store.fastPreviewPath(for: assetId) else {
             return nil
         }
+        let bucket = store.thumbnailBucketPixelSize
         return ThumbnailCache.shared.cachedMemoryImage(
             for: path,
             maxPixelSize: store.preferences.lightboxQuality.maxPixelSize,
-            fallbackPixelSize: 512
+            fallbackPixelSize: max(512, bucket)
         ) ?? ThumbnailCache.shared.cachedMemoryImage(
             for: path,
-            maxPixelSize: 360
+            maxPixelSize: bucket,
+            fallbackPixelSize: 360
         )
     }
 }

@@ -2,7 +2,7 @@ import SwiftUI
 import POTagsCore
 
 /// 零 GeometryReader 高帧率异步缩略图组件：
-/// - 支持 `fallbackPixelSize`（0ms 内存占位零白闪）与人脸归一化区域精准居中裁剪（`faceRect`）；
+/// - 支持同步多分辨率内存缓存命中（0ms 首帧占位零白闪）与人脸归一化区域精准居中裁剪（`faceRect`）；
 /// - 严格校验 `loadedKey == currentKey` 杜绝视图复用串图；诚实呈现离线与加载失败态。
 public struct AsyncThumbnailView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -15,6 +15,7 @@ public struct AsyncThumbnailView: View {
 
     private struct Presentation {
         let key: String
+        let filePath: String
         let image: CGImage?
     }
 
@@ -50,24 +51,38 @@ public struct AsyncThumbnailView: View {
         return key
     }
 
+    private var fallbackSizes: [Int] {
+        var sizes: [Int] = []
+        if let fb = fallbackPixelSize { sizes.append(fb) }
+        if !sizes.contains(360) { sizes.append(360) }
+        if !sizes.contains(256) { sizes.append(256) }
+        if !sizes.contains(512) { sizes.append(512) }
+        return sizes
+    }
+
     private var immediateMemoryImage: CGImage? {
         guard let filePath else { return nil }
+        let cache = ThumbnailCache.shared
         if let faceRect {
-            return ThumbnailCache.shared.cachedFaceImage(for: filePath, maxPixelSize: maxPixelSize, faceRect: faceRect)
+            if let faceHit = cache.cachedFaceImage(for: filePath, maxPixelSize: maxPixelSize, faceRect: faceRect) {
+                return faceHit
+            }
+            return cache.cachedImageIfPresent(for: filePath, maxPixelSize: maxPixelSize, fallbackPixelSizes: fallbackSizes)
+                .map { Self.prepareDisplayImage($0, faceRect: faceRect) }
         }
-        if let fb = fallbackPixelSize {
-            return ThumbnailCache.shared.cachedMemoryImage(for: filePath, maxPixelSize: maxPixelSize, fallbackPixelSize: fb)
-        }
-        return ThumbnailCache.shared.cachedMemoryImage(for: filePath, maxPixelSize: maxPixelSize)
+        return cache.cachedImageIfPresent(for: filePath, maxPixelSize: maxPixelSize, fallbackPixelSizes: fallbackSizes)
     }
 
     public var body: some View {
         let key = currentKey
         let current = presentation?.key == key ? presentation : nil
+        let sameFileFallback = (current == nil && isOnline && faceRect == nil && presentation?.filePath == filePath)
+            ? presentation?.image
+            : nil
         ZStack {
             POTagsTheme.surface(for: colorScheme)
 
-            if let img = current?.image ?? immediateMemoryImage {
+            if let img = current?.image ?? immediateMemoryImage ?? sameFileFallback {
                 Color.clear
                     .overlay {
                         Image(decorative: img, scale: 1.0)
@@ -85,7 +100,6 @@ public struct AsyncThumbnailView: View {
                     .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme).opacity(0.6))
             }
         }
-        .onDisappear { presentation = nil }
         .task(id: key) {
             guard !Task.isCancelled else { return }
             guard let filePath else {
@@ -97,18 +111,27 @@ public struct AsyncThumbnailView: View {
             if let faceRect, let image = cache.cachedFaceImage(
                 for: filePath, maxPixelSize: maxPixelSize, faceRect: faceRect
             ) {
-                presentation = Presentation(key: key, image: image)
+                presentation = Presentation(key: key, filePath: filePath, image: image)
                 return
             }
             if let exact = cache.cachedMemoryImage(for: filePath, maxPixelSize: maxPixelSize) {
                 let image = Self.prepareAndCacheDisplayImage(exact, filePath: filePath, maxPixelSize: maxPixelSize, faceRect: faceRect)
-                presentation = Presentation(key: key, image: image)
+                presentation = Presentation(key: key, filePath: filePath, image: image)
                 return
             }
 
-            let fallback = fallbackPixelSize.flatMap { cache.cachedMemoryImage(for: filePath, maxPixelSize: $0) }
+            let fallback = cache.cachedImageIfPresent(
+                for: filePath,
+                maxPixelSize: maxPixelSize,
+                fallbackPixelSizes: fallbackSizes
+            )
             let placeholder = fallback.map { Self.prepareDisplayImage($0, faceRect: faceRect) }
-            presentation = placeholder.map { Presentation(key: key, image: $0) }
+                ?? (presentation?.filePath == filePath && isOnline && faceRect == nil ? presentation?.image : nil)
+            if let placeholder {
+                presentation = Presentation(key: key, filePath: filePath, image: placeholder)
+            } else if presentation?.filePath != filePath {
+                presentation = nil
+            }
             guard isOnline else { return }
 
             let loaded = await cache.thumbnail(
@@ -118,7 +141,7 @@ public struct AsyncThumbnailView: View {
             let image = loaded.map { Self.prepareAndCacheDisplayImage(
                 $0, filePath: filePath, maxPixelSize: maxPixelSize, faceRect: faceRect
             ) }
-            presentation = Presentation(key: key, image: image ?? placeholder)
+            presentation = Presentation(key: key, filePath: filePath, image: image ?? placeholder)
         }
     }
 

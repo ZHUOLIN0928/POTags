@@ -57,8 +57,8 @@ public actor LUTCatalogManager {
             id: "apple-log",
             brand: "Apple",
             title: "iPhone Pro · Apple Log",
-            logProfile: "Apple Log → Rec.709",
-            matchKeywords: ["apple log", "applelog", "iphone", "phantom neutral"],
+            logProfile: "Apple Log / Log 2 → Rec.709",
+            matchKeywords: ["apple log 2", "applelog2", "apple log", "applelog", "iphone", "phantom neutral"],
             githubSearchQuery: "Apple Log Rec709 cube LUT"
         ),
         LUTDevicePack(
@@ -97,8 +97,8 @@ public actor LUTCatalogManager {
             id: "sony-slog3",
             brand: "Sony",
             title: "Sony Alpha / FX · S-Log3",
-            logProfile: "S-Log3 / S-Gamut3.Cine → Rec.709",
-            matchKeywords: ["sony", "slog3", "s-log3", "s-log", "sgamut"],
+            logProfile: "S-Log3 / S-Log2 → Rec.709",
+            matchKeywords: ["sony", "slog3", "s-log3", "slog2", "s-log2", "s-log", "sgamut"],
             githubSearchQuery: "Sony S-Log3 Rec709 cube LUT"
         ),
         LUTDevicePack(
@@ -113,7 +113,7 @@ public actor LUTCatalogManager {
             id: "canon-clog3",
             brand: "Canon",
             title: "Canon EOS R · C-Log3",
-            logProfile: "C-Log3 / C-Log2 → Rec.709",
+            logProfile: "C-Log3 / C-Log2 / C-Log → Rec.709",
             matchKeywords: ["canon", "c-log", "clog"],
             githubSearchQuery: "Canon C-Log3 Rec709 cube LUT"
         ),
@@ -132,6 +132,22 @@ public actor LUTCatalogManager {
             logProfile: "V-Log → Rec.709",
             matchKeywords: ["panasonic", "lumix", "v-log", "vlog"],
             githubSearchQuery: "Panasonic V-Log Rec709 cube LUT"
+        ),
+        LUTDevicePack(
+            id: "arri-logc",
+            brand: "ARRI",
+            title: "ARRI Alexa · LogC3 / LogC4",
+            logProfile: "LogC3 / LogC4 → Rec.709",
+            matchKeywords: ["arri", "logc4", "logc3", "logc", "log-c", "alexa"],
+            githubSearchQuery: "ARRI LogC Rec709 cube LUT"
+        ),
+        LUTDevicePack(
+            id: "red-log3g10",
+            brand: "RED",
+            title: "RED IPP2 · Log3G10",
+            logProfile: "Log3G10 / RWG → Rec.709",
+            matchKeywords: ["log3g10", "redwidegamut", "ipp2", "komodo", "v-raptor"],
+            githubSearchQuery: "RED Log3G10 IPP2 Rec709 cube LUT"
         )
     ]
 
@@ -212,6 +228,48 @@ public actor LUTCatalogManager {
 
     public func currentDiscoveredLUTs() -> [DiscoveredLUTItem] {
         discoveredLUTs
+    }
+
+    /// 查找媒体同目录的 Sidecar `.cube`（优先同名 `<stem>.cube`，其次同前缀或同目录 `.cube`）
+    public func findSidecarLUT(forMediaPath filePath: String) -> (item: DiscoveredLUTItem, isExactStemMatch: Bool)? {
+        let mediaURL = URL(fileURLWithPath: filePath).standardizedFileURL
+        let dirURL = mediaURL.deletingLastPathComponent()
+        let stem = mediaURL.deletingPathExtension().lastPathComponent.lowercased()
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: dirURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+
+        let cubes = entries
+            .filter { $0.pathExtension.lowercased() == "cube" && fm.isReadableFile(atPath: $0.path) }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        guard !cubes.isEmpty else { return nil }
+
+        let toItem: (URL, String) -> DiscoveredLUTItem = { url, label in
+            let name = url.deletingPathExtension().lastPathComponent
+            let packId = Self.inferDevicePackId(fromLowerPath: name.lowercased())
+            return DiscoveredLUTItem(name: name, filePath: url.path, devicePackId: packId, sourceLabel: label)
+        }
+
+        if let exact = cubes.first(where: { $0.deletingPathExtension().lastPathComponent.lowercased() == stem }) {
+            return (toItem(exact, "同目录同名 Sidecar LUT"), true)
+        }
+        if !stem.isEmpty,
+           let prefixed = cubes.first(where: {
+               let cStem = $0.deletingPathExtension().lastPathComponent.lowercased()
+               return cStem.hasPrefix(stem + "_") || cStem.hasPrefix(stem + "-") || cStem.hasPrefix(stem + " ")
+           }) {
+            return (toItem(prefixed, "同目录同名 Sidecar LUT"), true)
+        }
+        let preferredFolder = cubes.first(where: {
+            let lower = $0.lastPathComponent.lowercased()
+            return lower.contains("rec709") || lower.contains("rec.709") || lower.contains("neutral")
+        }) ?? cubes[0]
+        return (toItem(preferredFolder, "同目录 Sidecar LUT"), false)
     }
 
     /// 按拍摄设备与用户偏好自动匹配最佳还原 LUT

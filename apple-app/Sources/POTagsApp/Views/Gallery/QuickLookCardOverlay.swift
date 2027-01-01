@@ -10,6 +10,7 @@ struct QuickLookCardOverlay: View {
     let asset: AssetSummary
     let originFrame: CGRect?
     let isExpanded: Bool
+    let isInfoRevealed: Bool
     let isPlaybackActive: Bool
     let onDismiss: () -> Void
     let onOpenDetail: (String) -> Void
@@ -55,10 +56,10 @@ struct QuickLookCardOverlay: View {
 
     private func resolvedAspectRatio(fastImg: CGImage?) -> CGFloat {
         if let img = (loadedAssetId == asset.assetId ? previewImage : nil) ?? fastImg, img.height > 0 {
-            return max(0.52, min(1.85, CGFloat(img.width) / CGFloat(img.height)))
+            return max(0.48, min(1.95, CGFloat(img.width) / CGFloat(img.height)))
         }
         if let w = asset.width, let h = asset.height, w > 0, h > 0 {
-            return max(0.52, min(1.85, CGFloat(w) / CGFloat(h)))
+            return max(0.48, min(1.95, CGFloat(w) / CGFloat(h)))
         }
         return 1.33
     }
@@ -74,42 +75,65 @@ struct QuickLookCardOverlay: View {
             let rawCardHeight = min(maxCardHeight, max(360, rawMediaWidth / aspect))
             let mediaWidth = floor(max(240, min(maxMediaWidth, rawCardHeight * aspect)))
             let cardHeight = floor(rawCardHeight)
-            let cardWidth = mediaWidth + infoWidth + 0.5
+            let fullCardWidth = mediaWidth + infoWidth + 0.5
             let rootFrame = geo.frame(in: .named("potagsWindowRoot"))
-            let targetCenter = CGPoint(x: rootFrame.midX, y: rootFrame.midY)
-            let origin = originFrame.flatMap { $0.width > 12 && $0.height > 12 ? $0 : nil }
-            let collapsedScaleX: CGFloat = origin.map { max(0.12, min(0.85, $0.width / max(1, mediaWidth))) } ?? 0.90
-            let collapsedScaleY: CGFloat = origin.map { max(0.12, min(0.85, $0.height / max(1, cardHeight))) } ?? 0.90
-            let collapsedScale = min(collapsedScaleX, collapsedScaleY)
-            let mediaCenterX = targetCenter.x + (mediaWidth - cardWidth) * 0.5
-            let collapsedOffsetX: CGFloat = origin.map { $0.midX - (targetCenter.x + (mediaCenterX - targetCenter.x) * collapsedScale) } ?? 0
-            let collapsedOffsetY: CGFloat = origin.map { $0.midY - targetCenter.y } ?? 0
+            let localOrigin: CGRect? = originFrame.flatMap { rect in
+                guard rect.width > 12, rect.height > 12 else { return nil }
+                return rect.offsetBy(dx: -rootFrame.origin.x, dy: -rootFrame.origin.y)
+            }
+            let hasOrigin = localOrigin != nil && !reduceMotion
+            let targetOriginX = floor((geo.size.width - fullCardWidth) * 0.5)
+            let targetOriginY = floor((geo.size.height - cardHeight) * 0.5)
 
-            ZStack {
+            let activeMediaWidth = (isExpanded || !hasOrigin) ? mediaWidth : localOrigin!.width
+            let activeCardHeight = (isExpanded || !hasOrigin) ? cardHeight : localOrigin!.height
+            let activeOriginX = (isExpanded || !hasOrigin) ? targetOriginX : localOrigin!.minX
+            let activeOriginY = (isExpanded || !hasOrigin) ? targetOriginY : localOrigin!.minY
+            let revealedInfoWidth: CGFloat = (hasOrigin ? isInfoRevealed : true) ? (infoWidth + 0.5) : 0
+            let activeCardWidth = activeMediaWidth + revealedInfoWidth
+            let activeCornerRadius: CGFloat = (isExpanded || !hasOrigin) ? 20 : 4
+
+            ZStack(alignment: .topLeading) {
                 HStack(spacing: 0) {
-                    mediaPane(width: mediaWidth, height: cardHeight, fastImg: fastImg)
+                    mediaPane(width: activeMediaWidth, height: activeCardHeight, fastImg: fastImg)
 
-                    Rectangle()
-                        .fill(POTagsTheme.hairline(for: colorScheme))
-                        .frame(width: 0.5, height: cardHeight)
-                        .opacity(isExpanded ? 1 : 0)
+                    HStack(spacing: 0) {
+                        Rectangle()
+                            .fill(POTagsTheme.hairline(for: colorScheme))
+                            .frame(width: 0.5, height: activeCardHeight)
 
-                    infoStrip(width: infoWidth, height: cardHeight)
-                        .opacity(isExpanded ? 1 : 0)
+                        infoStrip(width: infoWidth, height: cardHeight)
+                            .offset(x: isInfoRevealed || !hasOrigin ? 0 : -14)
+                    }
+                    .frame(width: revealedInfoWidth, height: activeCardHeight, alignment: .leading)
+                    .clipped()
+                    .opacity(isInfoRevealed || !hasOrigin ? 1 : 0)
                 }
-                .frame(width: cardWidth, height: cardHeight)
-                .background(RoundedRectangle(cornerRadius: isExpanded ? 22 : 10, style: .continuous).fill(POTagsTheme.surface(for: colorScheme)))
-                .overlay(RoundedRectangle(cornerRadius: isExpanded ? 22 : 10, style: .continuous).strokeBorder(POTagsTheme.hairline(for: colorScheme), lineWidth: 0.8))
-                .clipShape(RoundedRectangle(cornerRadius: isExpanded ? 22 : 10, style: .continuous))
-                .shadow(color: Color.black.opacity(isExpanded ? (colorScheme == .dark ? 0.42 : 0.18) : 0.04), radius: isExpanded ? 22 : 6, x: 0, y: isExpanded ? 10 : 2)
-                .compositingGroup()
-                .scaleEffect(isExpanded || reduceMotion ? 1.0 : collapsedScale)
-                .offset(x: (isExpanded || reduceMotion) ? 0 : collapsedOffsetX, y: (isExpanded || reduceMotion) ? 0 : collapsedOffsetY)
-                .opacity(origin != nil ? (isExpanded ? 1.0 : 0.96) : (isExpanded ? 1.0 : 0.0))
-                .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .frame(width: activeCardWidth, height: activeCardHeight, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: activeCornerRadius, style: .continuous)
+                        .fill(POTagsTheme.surface(for: colorScheme))
+                        .opacity(isInfoRevealed || !hasOrigin ? 1 : 0)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: activeCornerRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: activeCornerRadius, style: .continuous)
+                        .strokeBorder(POTagsTheme.hairline(for: colorScheme), lineWidth: 0.8)
+                        .opacity(isExpanded ? 1 : 0)
+                )
+                .shadow(
+                    color: Color.black.opacity(isExpanded ? (colorScheme == .dark ? 0.42 : 0.18) : 0.0),
+                    radius: isExpanded ? 22 : 0,
+                    x: 0,
+                    y: isExpanded ? 10 : 0
+                )
+                .scaleEffect(hasOrigin ? 1.0 : (isExpanded ? 1.0 : 0.92))
+                .opacity(hasOrigin ? 1.0 : (isExpanded ? 1.0 : 0.0))
+                .offset(x: activeOriginX, y: activeOriginY)
+                .contentShape(RoundedRectangle(cornerRadius: activeCornerRadius, style: .continuous))
                 .onTapGesture {}
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .ignoresSafeArea()
         .onChange(of: asset.assetId) { _, _ in resetZoom() }
@@ -131,7 +155,7 @@ struct QuickLookCardOverlay: View {
                 } else if let img = displayedImg {
                     Image(decorative: img, scale: 1.0)
                         .resizable()
-                        .scaledToFit()
+                        .scaledToFill()
                         .blur(radius: isSensitiveProtected ? 28 : 0)
                         .frame(width: width, height: height)
                 } else {
@@ -342,18 +366,10 @@ struct QuickLookCardOverlay: View {
     private func metaRow(symbol: String, label: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
-                Image(systemName: symbol)
-                    .font(POTagsTheme.iconMicro)
-                    .foregroundStyle(.tertiary)
-                Text(label)
-                    .font(POTagsTheme.fontMicro)
-                    .foregroundStyle(.tertiary)
+                Image(systemName: symbol).font(POTagsTheme.iconMicro).foregroundStyle(.tertiary)
+                Text(label).font(POTagsTheme.fontMicro).foregroundStyle(.tertiary)
             }
-            Text(value)
-                .font(POTagsTheme.fontFootnote)
-                .monospacedDigit()
-                .foregroundStyle(.primary)
-                .lineLimit(2)
+            Text(value).font(POTagsTheme.fontFootnote).monospacedDigit().foregroundStyle(.primary).lineLimit(2)
         }
     }
 
@@ -371,12 +387,10 @@ struct QuickLookCardOverlay: View {
         let path = await store.resolveLocalFilePath(for: targetId)
         guard !Task.isCancelled, asset.assetId == targetId else { return }
         if let path {
-            if asset.mediaKind == .video {
-                resolvedVideoPath = path
-            } else {
-                let hi = await ThumbnailCache.shared.thumbnail(for: path, mediaKind: asset.mediaKind, maxPixelSize: 1600, priority: .visible)
-                guard !Task.isCancelled, asset.assetId == targetId else { return }
-                if let hi { previewImage = hi }
+            if asset.mediaKind == .video { resolvedVideoPath = path }
+            else if let hi = await ThumbnailCache.shared.thumbnail(for: path, mediaKind: asset.mediaKind, maxPixelSize: 1600, priority: .visible),
+                    !Task.isCancelled, asset.assetId == targetId {
+                previewImage = hi
             }
         }
         if store.selectionState.validDetail(for: targetId) == nil { store.triggerSelectedAssetDetailRefresh() }

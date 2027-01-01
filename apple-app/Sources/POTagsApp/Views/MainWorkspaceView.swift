@@ -82,7 +82,9 @@ public struct MainWorkspaceView: View {
             }
             .zIndex(50)
             .animation(
-                POTagsTheme.motion(store.isLightboxOpen ? POTagsTheme.springEmerge : POTagsTheme.springRecede, reduceMotion: reduceMotion),
+                heroState.isAnimating
+                    ? nil
+                    : POTagsTheme.motion(store.isLightboxOpen ? POTagsTheme.springEmerge : POTagsTheme.springRecede, reduceMotion: reduceMotion),
                 value: store.isLightboxOpen
             )
             .animation(
@@ -255,7 +257,9 @@ private struct LightboxHostView: View {
         if let activeLightboxAsset = store.lightboxAsset {
             let isEdgeToEdge = store.isImmersivePreview || store.isSystemFullScreen
             let effectiveLeading = isEdgeToEdge ? 0 : (isSidebarHidden ? 0 : detailColumnLeadingOffset)
-            let topBarSafeInset = isEdgeToEdge ? 0 : (isSidebarHidden ? dynamicLeadingSafeInset : 0)
+            let topBarSafeInset: CGFloat = store.isSystemFullScreen
+                ? 0
+                : (store.isImmersivePreview ? max(dynamicLeadingSafeInset, 76) : (isSidebarHidden ? dynamicLeadingSafeInset : 0))
             HeroLightboxOpacityWrapper(heroState: heroState) {
                 ZStack(alignment: .trailing) {
                     LightboxDetailView(
@@ -271,7 +275,7 @@ private struct LightboxHostView: View {
                 .ignoresSafeArea()
                 .padding(.leading, effectiveLeading)
             }
-            .transition(.opacity)
+            .transition(heroState.isAnimating ? .identity : .opacity)
         }
     }
 }
@@ -282,7 +286,7 @@ private struct HeroLightboxOpacityWrapper<Content: View>: View {
 
     var body: some View {
         content()
-            .opacity(heroState.phase == .expanding ? 0 : 1)
+            .opacity(heroState.lightboxOpacity)
     }
 }
 

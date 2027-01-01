@@ -119,6 +119,27 @@ struct LightboxLUTPopover: View {
                         }
                         .buttonStyle(SubtleCardButtonStyle(cornerRadius: 8, isSelected: !isLUTActive, fillWhenIdle: false))
 
+                        if let recent = store.lutState.lastUsedManualLUT, recent.id != activeLUT?.id || !isLUTActive {
+                            Button {
+                                onSelectLUT(recent)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(POTagsTheme.iconSmall)
+                                        .foregroundStyle(Color.accentColor)
+                                        .frame(width: 16)
+                                    Text("最近使用：\(recent.name)")
+                                        .font(POTagsTheme.fontSubheadline)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                            }
+                            .buttonStyle(SubtleCardButtonStyle(cornerRadius: 8, isSelected: false, fillWhenIdle: false))
+                        }
+
                         if filteredGroups.isEmpty {
                             Text("未找到匹配的设备或 LUT")
                                 .font(POTagsTheme.fontCaption)
@@ -229,11 +250,12 @@ struct LightboxLUTPopover: View {
     }
 
     private var detectionSubtitle: String {
-        guard let profile else { return "正在检测拍摄设备与色彩曲线..." }
+        guard let profile else { return "正在检测拍摄设备与色彩空间..." }
         if profile.isLogFootage {
             let reason = profile.logConfidenceReason ?? "检测到 Log 灰片"
             return "\(profile.displayDeviceLabel) · \(reason)"
         }
-        return "\(profile.displayDeviceLabel) · 标准 Rec.709（已自动跳过）"
+        let csLabel = profile.colorSpaceSummary ?? "标准 Rec.709"
+        return "\(profile.displayDeviceLabel) · \(csLabel)（原片色彩）"
     }
 }

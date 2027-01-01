@@ -139,6 +139,11 @@ struct PhotoGridCell: View, Equatable {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .overlay {
+                if let heroState {
+                    HeroCellFrameObserver(assetId: item.assetId, heroState: heroState)
+                }
+            }
             .overlay(alignment: .topLeading) {
                 HStack(spacing: 5) {
                     SelectionCheckButton(
@@ -257,11 +262,7 @@ struct PhotoGridCell: View, Equatable {
             .overlay {
                 SelectionRingOverlay(selectionState: selectionState, token: selectionState.token(for: item.assetId), isHovered: isHovered)
             }
-            .overlay {
-                if let heroState {
-                    HeroCellFrameObserver(assetId: item.assetId, selectionState: selectionState, isHovered: isHovered, heroState: heroState)
-                }
-            }
+            .modifier(HeroCellHiddenSourceModifier(assetId: item.assetId, heroState: heroState))
             .contentShape(Rectangle())
             .onDisappear {
                 if heroState?.hoveredAssetId == item.assetId {
@@ -293,12 +294,8 @@ struct PhotoGridCell: View, Equatable {
     private func badgePill<Content: View>(highlighted: Bool = false, @ViewBuilder content: () -> Content) -> some View {
         content()
             .foregroundStyle(highlighted ? POTagsTheme.searchHighlightInk : Color.white)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(highlighted ? POTagsTheme.searchHighlightYellow : Color.black.opacity(0.52))
-            )
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .background(Capsule(style: .continuous).fill(highlighted ? POTagsTheme.searchHighlightYellow : Color.black.opacity(0.52)))
     }
 }
 
@@ -315,20 +312,14 @@ private struct SensitiveMediaContent<Content: View>: View {
 
 /// 隔离的悬停单格原生多文件拖拽宿主：仅在鼠标悬停或拖拽期间挂载 AppKit NSView，滚动零桥接开销
 private struct CellDragTriggerHost: View {
-    let selectionState: SelectionState
-    let token: AssetSelectionToken
-    let urlsProvider: () -> [URL]
-    let onDragInteractionActive: (Bool) -> Void
-    let onDragWillBegin: () -> Void
-    let onPrimaryClick: () -> Void
-
+    let selectionState: SelectionState; let token: AssetSelectionToken
+    let urlsProvider: () -> [URL]; let onDragInteractionActive: (Bool) -> Void
+    let onDragWillBegin: () -> Void; let onPrimaryClick: () -> Void
     var body: some View {
         if !selectionState.isMultiSelectMode || token.isSelected {
             MultiFileDragTriggerOverlay(
-                urlsProvider: urlsProvider,
-                onDragInteractionActive: onDragInteractionActive,
-                onDragWillBegin: onDragWillBegin,
-                onPrimaryClick: onPrimaryClick
+                urlsProvider: urlsProvider, onDragInteractionActive: onDragInteractionActive,
+                onDragWillBegin: onDragWillBegin, onPrimaryClick: onPrimaryClick
             )
         }
     }
@@ -337,11 +328,7 @@ private struct CellDragTriggerHost: View {
 /// 隔离的多选复选圆点：仅在用户显式进入多选模式时出现，且通过单格 `token` 实现 O(1) 精准失效
 private struct SelectionCheckButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let assetId: String
-    let selectionState: SelectionState
-    let token: AssetSelectionToken
-    let onToggle: () -> Void
-
+    let assetId: String; let selectionState: SelectionState; let token: AssetSelectionToken; let onToggle: () -> Void
     var body: some View {
         Group {
             if selectionState.isMultiSelectMode {
@@ -365,10 +352,7 @@ private struct SelectionCheckButton: View {
 /// 隔离的同心外描边选中环（通过单格 `token` 实现 O(1) 失效，选中某张图零牵连其余可见格）
 private struct SelectionRingOverlay: View {
     @Environment(\.colorScheme) private var colorScheme
-    let selectionState: SelectionState
-    let token: AssetSelectionToken
-    let isHovered: Bool
-
+    let selectionState: SelectionState; let token: AssetSelectionToken; let isHovered: Bool
     var body: some View {
         let isSelected = selectionState.isMultiSelectMode && token.isSelected
         RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -380,20 +364,21 @@ private struct SelectionRingOverlay: View {
     }
 }
 
-/// 隔离的 Hero 坐标采集器：仅在悬停或主选中单格挂载 onGeometryChange，滚动期 0 开销且避免牵连其余单元格重绘
+/// 隔离的 Hero 坐标采集器：写入非观测字典，零 SwiftUI 重绘开销，覆盖所有可见单元格
 private struct HeroCellFrameObserver: View {
-    let assetId: String
-    let selectionState: SelectionState
-    let isHovered: Bool
-    let heroState: HeroTransitionState
-
+    let assetId: String; let heroState: HeroTransitionState
     var body: some View {
-        if isHovered || selectionState.primarySelectedAssetId == assetId {
-            Color.clear
-                .allowsHitTesting(false)
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("potagsWindowRoot")) } action: {
-                    heroState.recordCellFrame($0, for: assetId)
-                }
-        }
+        Color.clear.allowsHitTesting(false)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("potagsWindowRoot")) } action: {
+                heroState.recordCellFrame($0, for: assetId)
+            }
+    }
+}
+
+/// 隔离的源单元格隐藏修饰器：仅当该资产正由 QuickLook 或 Hero 浮层接管时隐藏原位（避免重影）
+private struct HeroCellHiddenSourceModifier: ViewModifier {
+    let assetId: String; let heroState: HeroTransitionState?
+    func body(content: Content) -> some View {
+        content.opacity(heroState?.hiddenSourceAssetId == assetId ? 0 : 1)
     }
 }

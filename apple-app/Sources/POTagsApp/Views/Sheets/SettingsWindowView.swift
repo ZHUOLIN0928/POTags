@@ -8,7 +8,7 @@ public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
     case intelligence = "智能整理"
     case models = "模型"
     case colorLUT = "色彩与 LUT"
-    case library = "图库与存储"
+    case library = "资源库"
     case export = "导出"
     case privacy = "隐私与安全"
     case advanced = "高级"
@@ -22,7 +22,7 @@ public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         case .intelligence: return "sparkles"
         case .models: return "cpu"
         case .colorLUT: return "camera.filters"
-        case .library: return "externaldrive"
+        case .library: return "books.vertical"
         case .export: return "square.and.arrow.up"
         case .privacy: return "lock.shield"
         case .advanced: return "slider.horizontal.3"
@@ -31,7 +31,7 @@ public enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
 }
 
 /// 原生 macOS 26 侧栏风设置窗口（⌘, 呼出）：
-/// - 8 个清晰分组（含专属「模型」管理页），侧栏切换带丝滑弹簧淡入动画；
+/// - 9 个清晰分组（含专属「资源库」与「模型」管理页），侧栏切换带丝滑弹簧淡入动画；
 /// - 全部页面隐藏常驻滚动条，宽度 100% 一致；零灰字备注，特色项提供 `(i)` 悬停/点击注释气泡。
 public struct SettingsWindowView: View {
     @Environment(\.colorScheme) private var colorScheme

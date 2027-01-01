@@ -44,47 +44,59 @@ public struct LibraryManagerSheetView: View {
     public var body: some View {
         let request = LibraryHealthSnapshot.Request(paths: store.knownLibraries.map(\.dbDir), refreshID: refreshID)
         let workspace = NSWorkspace.shared.notificationCenter
-        ZStack(alignment: .bottom) {
-            VStack(spacing: 0) {
-                if let issue = store.startupLibraryIssue, isStartupRecovery {
-                    InlineFeedbackBanner(message: issue, isError: true)
-                        .padding(.horizontal, 18)
-                        .padding(.top, 16)
-                        .padding(.bottom, 8)
+        ZStack(alignment: .topTrailing) {
+            ZStack(alignment: .bottom) {
+                VStack(spacing: 0) {
+                    if let issue = store.startupLibraryIssue, isStartupRecovery {
+                        InlineFeedbackBanner(message: issue, isError: true)
+                            .padding(.horizontal, 18)
+                            .padding(.top, 16)
+                            .padding(.bottom, 8)
+                    }
+
+                    HStack(spacing: 0) {
+                        leftSidebarPane
+                            .frame(width: 264)
+                            .background(POTagsTheme.surface(for: colorScheme))
+
+                        Divider()
+
+                        rightDetailPane
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(POTagsTheme.canvas(for: colorScheme))
+                    }
                 }
 
-                HStack(spacing: 0) {
-                    leftSidebarPane
-                        .frame(width: 264)
-                        .background(POTagsTheme.surface(for: colorScheme))
-
-                    Divider()
-
-                    rightDetailPane
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(POTagsTheme.canvas(for: colorScheme))
+                if let toastMessage {
+                    sheetToastCapsule(message: toastMessage, isError: toastIsError)
+                        .padding(.bottom, 18)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
 
-            if let toastMessage {
-                sheetToastCapsule(message: toastMessage, isError: toastIsError)
-                    .padding(.bottom, 18)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            if !isStartupRecovery {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(POTagsTheme.iconSmall)
+                }
+                .buttonStyle(GhostIconButtonStyle(size: 28, filledBackground: true))
+                .keyboardShortcut(.escape, modifiers: [])
+                .help("关闭资源库管理器")
+                .accessibilityLabel("关闭")
+                .padding(.top, 18)
+                .padding(.trailing, 18)
             }
         }
         .animation(POTagsTheme.springQuickFade, value: toastMessage)
         .confirmationDialog(
             "清空「\(pendingClearRecord?.name ?? "")」的全部索引？",
-            isPresented: Binding(
-                get: { pendingClearRecord != nil },
-                set: { if !$0 { pendingClearRecord = nil } }
-            ),
+            isPresented: Binding(get: { pendingClearRecord != nil }, set: { if !$0 { pendingClearRecord = nil } }),
             titleVisibility: .visible
         ) {
             Button("清空索引", role: .destructive) {
-                if let target = pendingClearRecord {
-                    performClearIndex(for: target)
-                }
+                if let target = pendingClearRecord { performClearIndex(for: target) }
                 pendingClearRecord = nil
             }
             Button("取消", role: .cancel) { pendingClearRecord = nil }
@@ -98,12 +110,8 @@ public struct LibraryManagerSheetView: View {
         .onReceive(workspace.publisher(for: NSWorkspace.didUnmountNotification)) { _ in refreshID &+= 1 }
         .onAppear {
             store.knownLibraries = store.libraryRegistry.loadRecords()
-            if selectedDbDir == nil {
-                selectedDbDir = store.activeLibraryDbDir
-            }
-            if store.knownLibraries.isEmpty {
-                isCreatingNew = true
-            }
+            if selectedDbDir == nil { selectedDbDir = store.activeLibraryDbDir }
+            if store.knownLibraries.isEmpty { isCreatingNew = true }
         }
     }
 
@@ -112,7 +120,7 @@ public struct LibraryManagerSheetView: View {
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("资源库")
-                    .font(POTagsTheme.fontBodyStrong)
+                    .font(POTagsTheme.fontTitle2)
                 Spacer()
                 Button { refreshID &+= 1 } label: {
                     Image(systemName: "arrow.clockwise").font(POTagsTheme.iconSmall)
@@ -131,20 +139,9 @@ public struct LibraryManagerSheetView: View {
                 .accessibilityLabel("重命名当前资源库")
                 .help("重命名当前资源库")
                 .popover(isPresented: $showRenamePopover, arrowEdge: .bottom) { renamePopoverContent }
-                if !isStartupRecovery {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(POTagsTheme.iconSmall)
-                    }
-                    .buttonStyle(GhostIconButtonStyle(size: 26))
-                    .keyboardShortcut(.escape, modifiers: [])
-                    .help("关闭资源库管理器")
-                }
             }
             .padding(.horizontal, 14)
-            .padding(.top, 16)
+            .padding(.top, 18)
 
             ScrollView {
                 LazyVStack(spacing: 6) {
@@ -278,6 +275,7 @@ public struct LibraryManagerSheetView: View {
             LibraryManagerCreatePane(
                 store: store,
                 name: $draftNewName,
+                reserveCloseButtonSpace: !isStartupRecovery,
                 onCancel: {
                     if !store.knownLibraries.isEmpty {
                         isCreatingNew = false
@@ -298,6 +296,7 @@ public struct LibraryManagerSheetView: View {
                 record: rec,
                 health: status,
                 isActiveLibrary: isActive,
+                reserveCloseButtonSpace: !isStartupRecovery,
                 onSwitchAndOpen: {
                     Task {
                         let err = await store.openExistingLibrary(dbDir: rec.dbDir, fallbackName: rec.name)
@@ -320,13 +319,9 @@ public struct LibraryManagerSheetView: View {
                 onRemoveFromList: {
                     store.removeLibraryFromRegistry(dbDir: rec.dbDir)
                     selectedDbDir = store.knownLibraries.first?.dbDir
-                    if store.knownLibraries.isEmpty {
-                        isCreatingNew = true
-                    }
+                    if store.knownLibraries.isEmpty { isCreatingNew = true }
                 },
-                onShowToast: { msg, isErr in
-                    presentSheetToast(msg, isError: isErr)
-                }
+                onShowToast: { msg, isErr in presentSheetToast(msg, isError: isErr) }
             )
             .id(rec.dbDir)
         } else if selectedRecord != nil {
@@ -349,11 +344,7 @@ public struct LibraryManagerSheetView: View {
         toastIsError = isError
         toastMessage = message
         toastDismissTask = Task {
-            do {
-                try await Task.sleep(for: .milliseconds(2600))
-            } catch {
-                return
-            }
+            do { try await Task.sleep(for: .milliseconds(2600)) } catch { return }
             toastMessage = nil
         }
     }

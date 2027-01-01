@@ -11,6 +11,7 @@ struct LightboxTopBar: View {
     let totalCount: Int
     let hasLiveVideo: Bool
     let isPlayingLivePhoto: Bool
+    let isImmersivePreview: Bool
     let isSystemFullScreen: Bool
     let zoomScale: CGFloat
     let canRehideSensitive: Bool
@@ -21,6 +22,7 @@ struct LightboxTopBar: View {
     let searchMatch: AssetSearchMatch?
     let onClose: () -> Void
     let onToggleImmersive: () -> Void
+    let onToggleFullscreen: () -> Void
     let onResetZoom: () -> Void
     let onToggleLivePhoto: () -> Void
     let onToggleLUT: () -> Void
@@ -160,6 +162,15 @@ struct LightboxTopBar: View {
                     }
 
                     Button(action: onToggleImmersive) {
+                        Image(systemName: "rectangle.center.inset.filled")
+                            .font(POTagsTheme.iconRegular)
+                            .foregroundStyle(isImmersivePreview ? Color.accentColor : Color.primary)
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(ToolbarIconButtonStyle(isActive: isImmersivePreview))
+                    .help(isImmersivePreview ? "关闭沉浸预览" : "开启沉浸预览（无边框氛围模式）")
+
+                    Button(action: onToggleFullscreen) {
                         Image(systemName: isSystemFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                             .font(POTagsTheme.iconRegular)
                             .frame(width: 20, height: 20)

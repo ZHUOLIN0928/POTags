@@ -25,11 +25,25 @@ public final class LUTState {
     }
     public private(set) var groupedLUTs: [LUTDeviceGroup] = []
     public var downloadingPackIds: Set<String> = []
+    public var busyAssetIds: Set<String> = []
+    public var lastUsedManualLUT: DiscoveredLUTItem?
+    public var openPopoverRequestNonce: Int = 0
+    public var openPopoverTargetAssetId: String?
+    public var neighborPrewarmTask: Task<Void, Never>?
     public var isScanningLocal: Bool = false
     public var lastStatusMessage: String?
     public var lastErrorMessage: String?
 
     public init() {}
+
+    public func isBusy(for assetId: String) -> Bool {
+        busyAssetIds.contains(assetId)
+    }
+
+    public func requestOpenPopover(for assetId: String) {
+        openPopoverTargetAssetId = assetId
+        openPopoverRequestNonce &+= 1
+    }
 
     public func luts(forPackId packId: String) -> [DiscoveredLUTItem] {
         groupedLUTs.first(where: { $0.id == packId })?.items ?? []
@@ -96,10 +110,9 @@ public extension AppStore {
         lutState.discoveredLUTs = found
     }
 
-    /// 针对当前大图/视频探测设备与色彩空间并匹配对应还原 LUT：
-    /// - 无论全局还原模式当前开启或关闭，均探测原片是否为 Log 灰片并给出匹配 LUT，
-    ///   以便用户一键切换「开启还原模式 / 关闭还原模式」时 0 延迟即时切换；
-    /// - 仅在检测到 Log 原片且全局开启自动拉取时，才对未知设备触发 GitHub 拉取。
+    /// 针对当前大图/视频探测设备与色彩空间并匹配对应还原 LUT（纯本地 0 网络阻塞）：
+    /// - 优先识别同目录 Sidecar `.cube`（同名优先），其次匹配本机/外置盘设备 LUT 库；
+    /// - 任何 GitHub 远程拉取均移出关键渲染路径，由后台异步任务执行，绝不阻塞本地还原。
     func resolveAutoLUT(
         for asset: AssetSummary,
         filePath: String,
@@ -108,29 +121,62 @@ public extension AppStore {
         if lutState.discoveredLUTs.isEmpty {
             await refreshLocalLUTInventory()
         }
-        let profile = await CubeLUTEngine.probeColorProfile(
+        let sidecar = await lutManager.findSidecarLUT(forMediaPath: filePath)
+        var profile = await CubeLUTEngine.probeColorProfile(
             filePath: filePath,
             mediaKind: asset.mediaKind,
             cameraMake: asset.cameraMake,
             cameraModel: asset.cameraModel,
             sampleImage: sampleImage
         )
+        let autoEnabled = preferences.enableAutoLUTRestore
+
+        if let sidecar {
+            if sidecar.isExactStemMatch {
+                if !profile.isLogFootage {
+                    profile = DetectedMediaColorProfile(
+                        make: profile.make,
+                        model: profile.model,
+                        transferFunction: profile.transferFunction,
+                        colorPrimaries: profile.colorPrimaries,
+                        ycbcrMatrix: profile.ycbcrMatrix,
+                        colorSpaceSummary: profile.colorSpaceSummary,
+                        isLogFootage: true,
+                        detectedDeviceKey: profile.detectedDeviceKey ?? sidecar.item.devicePackId,
+                        displayDeviceLabel: profile.displayDeviceLabel,
+                        logConfidenceReason: "同目录同名 Sidecar LUT"
+                    )
+                }
+                return (profile, sidecar.item, autoEnabled)
+            }
+            if profile.isLogFootage {
+                return (profile, sidecar.item, autoEnabled)
+            }
+            return (profile, sidecar.item, false)
+        }
+
         guard profile.isLogFootage else {
             return (profile, nil, false)
         }
 
-        let shouldApply = preferences.enableAutoLUTRestore
         if let matched = await lutManager.matchBestLUT(
             for: profile,
             preferredByDevice: preferences.preferredLUTByDevice
         ) {
-            return (profile, matched, shouldApply)
+            return (profile, matched, autoEnabled)
         }
+        return (profile, nil, false)
+    }
 
-        guard shouldApply, preferences.autoFetchUnknownDeviceLUT else {
-            return (profile, nil, false)
+    /// 离线关键路径之外的后台 GitHub 未知设备 LUT 拉取（绝不阻塞当前视图渲染）
+    func fetchBackgroundLUTIfNeeded(for profile: DetectedMediaColorProfile) async -> DiscoveredLUTItem? {
+        guard profile.isLogFootage,
+              preferences.enableAutoLUTRestore,
+              preferences.autoFetchUnknownDeviceLUT else {
+            return nil
         }
         let packId = profile.detectedDeviceKey ?? sanitizeDevicePackId(profile.displayDeviceLabel)
+        guard !lutState.downloadingPackIds.contains(packId) else { return nil }
         let query: String = {
             if let pack = LUTCatalogManager.builtInDevicePacks.first(where: { $0.id == packId }) {
                 return pack.githubSearchQuery
@@ -150,10 +196,91 @@ public extension AppStore {
             )
             lutState.discoveredLUTs = await lutManager.currentDiscoveredLUTs()
             showSuccessToast("已自动从 GitHub 获取 \(profile.displayDeviceLabel) 还原 LUT")
-            return (profile, fetched, true)
+            return fetched
         } catch {
-            return (profile, nil, false)
+            return nil
         }
+    }
+
+    /// 低优先级后台预探测并预渲染相邻帧（+1 / -1）的 LUT 成品，使连续翻看 Log 片段瞬切
+    func prewarmNeighborLUTs(aroundIndex index: Int, detailPixels: Int) {
+        lutState.neighborPrewarmTask?.cancel()
+        let neighbors = [index + 1, index - 1].filter { $0 >= 0 && $0 < assets.count }
+        guard !neighbors.isEmpty else {
+            lutState.neighborPrewarmTask = nil
+            return
+        }
+        let targets = neighbors.map { assets[$0] }
+        lutState.neighborPrewarmTask = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self, !Task.isCancelled else { return }
+            for neighbor in targets {
+                guard !Task.isCancelled else { return }
+                guard let path = await self.resolveLocalFilePath(for: neighbor.assetId),
+                      !Task.isCancelled else { continue }
+                let (_, matched, shouldAutoApply) = await self.resolveAutoLUT(for: neighbor, filePath: path)
+                guard !Task.isCancelled, shouldAutoApply, let lut = matched else { continue }
+                if neighbor.mediaKind == .video {
+                    _ = try? CubeLUTEngine.shared.loadLUT(atPath: lut.filePath)
+                    continue
+                }
+                if CubeLUTEngine.shared.cachedRenderedImage(
+                    filePath: path, lutPath: lut.filePath, targetMaxPixels: detailPixels
+                ) != nil {
+                    continue
+                }
+                var img = ThumbnailCache.shared.cachedMemoryImage(for: path, maxPixelSize: detailPixels)
+                if img == nil {
+                    img = await ThumbnailCache.shared.thumbnail(
+                        for: path,
+                        mediaKind: neighbor.mediaKind,
+                        maxPixelSize: detailPixels,
+                        priority: .prefetch
+                    )
+                }
+                guard !Task.isCancelled, let img else { continue }
+                let lutPath = lut.filePath
+                _ = await Task.detached(priority: .utility) {
+                    CubeLUTEngine.shared.applyLUT(
+                        to: img,
+                        filePath: path,
+                        lutPath: lutPath,
+                        targetMaxPixels: detailPixels
+                    )
+                }.value
+            }
+        }
+    }
+
+    func cancelNeighborLUTPrewarm() {
+        lutState.neighborPrewarmTask?.cancel()
+        lutState.neighborPrewarmTask = nil
+    }
+
+    func resolveLUTMediaPath(for assetId: String) async -> String? {
+        if let fast = fastPreviewPath(for: assetId) { return fast }
+        return await resolveLocalFilePath(for: assetId)
+    }
+
+    func renderCachedOrDetachedLUT(
+        sourceImage: CGImage,
+        filePath: String,
+        lutPath: String,
+        targetMaxPixels: Int
+    ) async -> CGImage? {
+        if let cached = CubeLUTEngine.shared.cachedRenderedImage(
+            filePath: filePath, lutPath: lutPath, targetMaxPixels: targetMaxPixels
+        ) {
+            return cached
+        }
+        return await Task.detached(priority: .userInitiated) {
+            CubeLUTEngine.shared.applyLUT(
+                to: sourceImage,
+                filePath: filePath,
+                lutPath: lutPath,
+                targetMaxPixels: targetMaxPixels
+            )
+        }.value
     }
 
     /// 设置页按设备一键从 GitHub 下载对应还原 LUT 至外置盘

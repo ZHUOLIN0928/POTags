@@ -8,23 +8,34 @@ public enum DuplicateReview {
         return "exact"
     }
 
-    /// Never guess a keeper based on sort order (e.g. a partial page or a stale cache).
+    /// Require at least two online members from the same library/group and one keeper.
+    /// Offline members or backend `group_size` > loaded online count do not block reviewing online items.
     public static func candidates(in members: [AssetSummary]) -> [String] {
-        guard members.count > 1, let first = members.first else { return [] }
+        let onlineMembers = members.filter(\.isOnline)
+        guard onlineMembers.count > 1, let first = onlineMembers.first else { return [] }
         var seen = Set<String>()
         var group: String?
+        var declaredGroupSize: Int?
         var keeperCount = 0
         var review: [String] = []
-        for asset in members {
-            guard asset.originLibraryId == first.originLibraryId, asset.isOnline,
+        for asset in onlineMembers {
+            guard asset.originLibraryId == first.originLibraryId,
                   seen.insert(asset.assetId).inserted,
                   let payload = asset.signals?.first(where: { $0.signalType == "phash" })?.payloadJson?.objectValue,
                   payload["is_duplicate"]?.boolValue == true,
                   let groupId = payload["group_id"]?.stringValue, !groupId.isEmpty,
                   group == nil || group == groupId,
-                  payload["group_size"] == .number(Double(members.count)),
                   let keep = payload["recommended_keep"]?.boolValue
             else { return [] }
+            if case .number(let rawSize)? = payload["group_size"] {
+                let size = Int(rawSize.rounded())
+                guard size >= 2 else { return [] }
+                if let declaredGroupSize {
+                    guard declaredGroupSize == size else { return [] }
+                } else {
+                    declaredGroupSize = size
+                }
+            }
             group = groupId
             if keep {
                 keeperCount += 1

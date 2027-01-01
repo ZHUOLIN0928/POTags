@@ -7,6 +7,7 @@ struct LibraryManagerCreatePane: View {
     @Bindable var store: AppStore
 
     @Binding var name: String
+    var reserveCloseButtonSpace: Bool = false
     let onCancel: () -> Void
     let onCreated: (String) -> Void
 
@@ -25,6 +26,7 @@ struct LibraryManagerCreatePane: View {
                 Button("返回") { onCancel() }
                     .buttonStyle(QuietSecondaryButtonStyle())
             }
+            .padding(.trailing, reserveCloseButtonSpace ? 36 : 0)
 
             if let errorMessage {
                 InlineFeedbackBanner(message: errorMessage, isError: true) {

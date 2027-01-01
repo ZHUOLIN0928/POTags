@@ -100,13 +100,10 @@ public struct PhotoGridView: View {
 
                             if isDuplicatesGroupedView {
                                 DuplicateGroupsGridView(
-                                    store: store,
-                                    columns: columns,
-                                    dragURLsProvider: { dragURLs(for: $0) },
-                                    onPrimaryTap: { handlePrimaryTap(assetId: $0) },
+                                    store: store, columns: columns, stickyHeaderState: stickyHeaderState,
+                                    dragURLsProvider: { dragURLs(for: $0) }, onPrimaryTap: { handlePrimaryTap(assetId: $0) },
                                     onToggleSelect: { isGridFocused = true; store.handleGridSelection(assetId: $0, commandPressed: true, shiftPressed: false) },
-                                    onDragInteractionActive: { handleDragInteractionActive($0) },
-                                    onDragWillBegin: { cancelMarquee() }
+                                    onDragInteractionActive: { handleDragInteractionActive($0) }, onDragWillBegin: { cancelMarquee() }
                                 )
                             } else if store.preferences.groupByMonth && !store.gridItems.isEmpty {
                                 let activeSearchMatches = store.searchHighlightState.activeQuery.isEmpty ? nil : store.searchHighlightState.matchesByAssetId
@@ -164,7 +161,7 @@ public struct PhotoGridView: View {
                                         .id(item.assetId)
                                         .onAppear {
                                             anchorTracker.markAppeared(item.assetId)
-                                            store.prefetchAround(assetId: item.assetId)
+                                            store.prefetchDirectionallyAround(assetId: item.assetId, isScrollingDown: stickyHeaderState.currentScrollDirectionIsDown)
                                             // One extension per page, even if many cells appear together.
                                             if displayedGridLimit == visibleItems.count,
                                                visibleItems.count < store.gridItems.count,
@@ -184,14 +181,20 @@ public struct PhotoGridView: View {
                                 }
                                 .scaleEffect(reduceMotion ? 1.0 : (pinchVisualScale * zoomMorphScale), anchor: .center)
                                 .opacity(filterFadeOpacity).padding(.horizontal, 10)
-                                .padding(.top, hasTopBanner ? 0 : 72).padding(.bottom, 76).transition(.opacity)
+                                .padding(.top, hasTopBanner ? 0 : 84).padding(.bottom, 76).transition(.opacity)
                             }
                             PhotoGridScopedSearchFooter(store: store)
                         }
-                        .animation(POTagsTheme.springSelect, value: store.preferences.groupByMonth)
-                        .overlay {
-                            MarqueeSelectionBoxOverlay(state: marqueeOverlay)
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("photoGridViewport")).minY } action: { minY in
+                            stickyHeaderState.updateViewportScroll(
+                                contentMinY: minY,
+                                isFlatGrid: !store.preferences.groupByMonth && !isDuplicatesGroupedView && !store.gridItems.isEmpty,
+                                anchorTracker: anchorTracker, assets: store.assets, indexById: store.assetIndexById,
+                                flatTopThreshold: hasTopBanner ? 110.0 : 44.0
+                            )
                         }
+                        .animation(POTagsTheme.springSelect, value: store.preferences.groupByMonth)
+                        .overlay { MarqueeSelectionBoxOverlay(state: marqueeOverlay) }
                         .coordinateSpace(name: "photoGridSpace")
                         .contentShape(Rectangle())
                         .simultaneousGesture(store.selectionState.isMultiSelectMode && !store.preferences.groupByMonth ? marqueeSelectionGesture : nil)
@@ -276,7 +279,7 @@ public struct PhotoGridView: View {
                 PhotoGridHeaderBar(
                     store: store, onBackFromPerson: onBackFromPerson, leadingSafeInset: leadingSafeInset,
                     stickyHeaderState: stickyHeaderState,
-                    isStickyMonthEnabled: store.preferences.groupByMonth && !isDuplicatesGroupedView && !store.gridItems.isEmpty,
+                    isStickyMonthEnabled: !isDuplicatesGroupedView && !store.gridItems.isEmpty,
                     containerWidth: containerWidth
                 )
             }

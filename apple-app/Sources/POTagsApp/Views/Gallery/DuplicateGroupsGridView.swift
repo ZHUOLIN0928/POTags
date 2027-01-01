@@ -3,18 +3,21 @@ import POTagsCore
 
 /// Apple Photos 极简风格重复照片分组视图：
 /// - 零嵌套卡片框、零顶部提示条、零冗余胶囊，直接在纯画布上以极细分割线与充裕留白分隔每组；
-/// - 仅在最佳保留项下方标出克制单色勾选标记与像素/体积，复用 `PhotoGridCell` 保持 120Hz 原生交互。
+/// - 仅在最佳保留项下方标出克制单色勾选标记与像素/体积，支持分组分页加载保持 120Hz 原生交互。
 struct DuplicateGroupsGridView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(HeroTransitionState.self) private var heroState: HeroTransitionState?
     @Bindable var store: AppStore
     let columns: [GridItem]
+    var stickyHeaderState: GridStickyHeaderState? = nil
     let dragURLsProvider: (AssetGridItem) -> [URL]
     let onPrimaryTap: (String) -> Void
     let onToggleSelect: (String) -> Void
     let onDragInteractionActive: (Bool) -> Void
     let onDragWillBegin: () -> Void
+
+    @ViewState private var visibleBucketLimit: Int = 16
 
     private var groups: [DuplicateGroupBucket] {
         store.cachedDuplicateBuckets
@@ -22,6 +25,7 @@ struct DuplicateGroupsGridView: View {
 
     var body: some View {
         let buckets = groups
+        let displayedBuckets = buckets.prefix(visibleBucketLimit)
         let allRedundantIds = buckets.flatMap(\.nonRecommendedIds)
         let thumbBucket = store.thumbnailBucketPixelSize
 
@@ -41,7 +45,7 @@ struct DuplicateGroupsGridView: View {
                 .padding(.bottom, 16)
             }
 
-            ForEach(Array(buckets.enumerated()), id: \.element.id) { index, bucket in
+            ForEach(Array(displayedBuckets.enumerated()), id: \.element.id) { index, bucket in
                 if index > 0 {
                     Rectangle()
                         .fill(POTagsTheme.hairline(for: colorScheme))
@@ -49,11 +53,35 @@ struct DuplicateGroupsGridView: View {
                         .padding(.vertical, 22)
                 }
                 duplicateGroupSection(bucket: bucket, thumbBucket: thumbBucket)
+                    .onAppear {
+                        if visibleBucketLimit == displayedBuckets.count,
+                           displayedBuckets.count < buckets.count,
+                           displayedBuckets.suffix(3).contains(where: { $0.id == bucket.id }) {
+                            visibleBucketLimit = min(buckets.count, visibleBucketLimit + 12)
+                        }
+                    }
             }
         }
+        .onAppear { expandVisibleBuckets(for: store.selectionState.primarySelectedAssetId) }
+        .onChange(of: store.selectionState.primarySelectedAssetId) { _, newId in expandVisibleBuckets(for: newId) }
+        .onChange(of: store.gridRefreshNonce) { _, _ in
+            visibleBucketLimit = 16
+            expandVisibleBuckets(for: store.selectionState.primarySelectedAssetId)
+        }
         .padding(.horizontal, 16)
-        .padding(.top, 78)
+        .padding(.top, 84)
         .padding(.bottom, 76)
+    }
+
+    private func expandVisibleBuckets(for assetId: String?) {
+        guard let assetId else { return }
+        let buckets = groups
+        guard visibleBucketLimit < buckets.count,
+              let bucketIdx = buckets.firstIndex(where: { bucket in
+                  bucket.members.contains(where: { $0.id == assetId })
+              }),
+              bucketIdx >= visibleBucketLimit else { return }
+        visibleBucketLimit = min(buckets.count, bucketIdx + 4)
     }
 
     private func duplicateGroupSection(bucket: DuplicateGroupBucket, thumbBucket: Int) -> some View {
@@ -132,7 +160,10 @@ struct DuplicateGroupsGridView: View {
                         .equatable()
                         .id(member.id)
                         .onAppear {
-                            store.prefetchAround(assetId: member.id)
+                            store.prefetchDirectionallyAround(
+                                assetId: member.id,
+                                isScrollingDown: stickyHeaderState?.currentScrollDirectionIsDown ?? true
+                            )
                         }
 
                         memberFooter(member)
@@ -157,6 +188,8 @@ struct DuplicateGroupsGridView: View {
                     .help(member.keepReasonDisplay ?? "建议保留，请对比细节")
                     .font(POTagsTheme.fontMicro)
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Text("· \(meta)")
                     .font(POTagsTheme.fontMicro)
                     .monospacedDigit()
@@ -172,6 +205,7 @@ struct DuplicateGroupsGridView: View {
                     .truncationMode(.tail)
             }
         }
+        .frame(maxWidth: .infinity, minHeight: 16, maxHeight: 16, alignment: .leading)
         .padding(.horizontal, 2)
     }
 }

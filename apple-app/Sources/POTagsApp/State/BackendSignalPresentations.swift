@@ -267,7 +267,7 @@ public struct DuplicateGroupBucket: Identifiable, Equatable, Sendable {
         }
 
         return groupOrder.compactMap { gid -> DuplicateGroupBucket? in
-            guard let entry = grouped[gid] else { return nil }
+            guard let entry = grouped[gid], entry.members.count >= 2 else { return nil }
             let sortedMembers = entry.members.sorted { lhs, rhs in
                 if lhs.recommendedKeep != rhs.recommendedKeep { return lhs.recommendedKeep }
                 return (lhs.asset.totalByteSize) > (rhs.asset.totalByteSize)

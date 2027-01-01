@@ -3,11 +3,9 @@ import AppKit
 import POTagsCore
 
 /// 原生 macOS 26/27 `List(selection:)` 侧边栏：
-/// - 严禁 Glass-on-Glass：底部采用贴合窗口大圆角的克制无玻璃紧凑状态行；
-/// - 实用工具区明确提供“后台活动”与“设置”直达入口（零隐藏入口，同时支持 ⌘,）；
-/// - 人物详情期间保持“人物”高亮；支持相簿右键重命名/删除/导出与拖拽照片入簿。
+/// - 底部采用贴合窗口圆角的悬浮胶囊控制条（资源库快切 + 全局进度环 + 设置入口）；
+/// - 实用工具区聚焦照片整理能力；人物详情期间保持“人物”高亮；支持相簿右键与拖拽照片入簿。
 public struct SidebarView: View {
-    @Environment(\.openSettings) private var openSettings
     @Bindable var store: AppStore
 
     @ViewState private var renamingAlbum: AlbumSummary?
@@ -186,29 +184,6 @@ public struct SidebarView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(SubtleCardButtonStyle(cornerRadius: 6, fillWhenIdle: false))
-
-                HStack(spacing: 10) {
-                    Image(systemName: "gauge.with.dots.needle.33percent")
-                        .font(POTagsTheme.iconMedium)
-                        .frame(width: 22, alignment: .center)
-                    Text("后台活动")
-                        .font(POTagsTheme.fontSidebarItem)
-                        .lineLimit(1)
-                    Spacer()
-                    SidebarActiveJobsCountBadge(jobsState: store.jobsState)
-                }
-                .padding(.vertical, 4.5)
-                .tag(SidebarDestination.backgroundTasks)
-
-                Button {
-                    openSettings()
-                    NSApp.activate(ignoringOtherApps: true)
-                } label: {
-                    sidebarItem(title: "设置", symbol: "gearshape", count: nil)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(SubtleCardButtonStyle(cornerRadius: 6, fillWhenIdle: false))
-                .help("打开应用设置 (⌘,)")
             } header: {
                 sidebarSectionTitle("实用工具")
             }
@@ -216,12 +191,9 @@ public struct SidebarView: View {
             .listStyle(.sidebar)
             .nativeSoftVerticalEdgeBlur()
             .forceOverlayScrollbars()
-
-            BackgroundTasksFooterRow(store: store)
-                .frame(height: 58)
-
-            SidebarLibrarySwitcherRow(store: store)
-                .frame(height: 52)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                SidebarBottomCapsuleBar(store: store)
+            }
         }
         .sheet(item: $renamingAlbum) { album in
             renameAlbumSheet(album)
@@ -378,10 +350,4 @@ private struct SidebarPeopleCount: View {
 private struct SidebarPlacesCount: View {
     let placesState: PlacesIndexState
     var body: some View { SidebarCountBadge(count: placesState.topPlaces.count) }
-}
-
-/// 隔离的后台任务活跃计数徽标：后台任务推进仅刷新这一个数字，绝不牵连整个侧边栏列表重绘
-private struct SidebarActiveJobsCountBadge: View {
-    let jobsState: JobsState
-    var body: some View { SidebarCountBadge(count: jobsState.activeJobCount) }
 }

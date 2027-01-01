@@ -25,6 +25,7 @@ actor PriorityDecodeLimiter {
     private let maxTotal: Int
     private let maxPrefetch: Int
     private let maxRaw: Int
+    private let guaranteedPrefetchSlots: Int
 
     private var activeTotal: Int = 0
     private var activePrefetch: Int = 0
@@ -33,10 +34,11 @@ actor PriorityDecodeLimiter {
     private var visibleStack: [Waiter] = []
     private var prefetchQueue: [Waiter] = []
 
-    init(maxTotal: Int = 10, maxPrefetch: Int = 4, maxRaw: Int = 2) {
+    init(maxTotal: Int = 12, maxPrefetch: Int = 4, maxRaw: Int = 2) {
         self.maxTotal = maxTotal
         self.maxPrefetch = maxPrefetch
         self.maxRaw = maxRaw
+        self.guaranteedPrefetchSlots = maxTotal > maxPrefetch ? min(2, maxPrefetch) : 0
     }
 
     func acquire(waiterId: UUID, priority: ThumbnailRequestPriority, isRaw: Bool) async -> DecodeSlotLease? {
@@ -59,7 +61,7 @@ actor PriorityDecodeLimiter {
                     visibleStack.append(waiter)
                 case .prefetch:
                     prefetchQueue.append(waiter)
-                    while prefetchQueue.count > 48 {
+                    while prefetchQueue.count > 160 {
                         let dropped = prefetchQueue.removeFirst()
                         dropped.continuation.resume(returning: nil)
                     }
@@ -109,11 +111,19 @@ actor PriorityDecodeLimiter {
     private func canAcquireImmediately(priority: ThumbnailRequestPriority, isRaw: Bool) -> Bool {
         guard activeTotal < maxTotal else { return false }
         if isRaw && activeRaw >= maxRaw { return false }
+        let activeVisible = activeTotal - activePrefetch
         switch priority {
         case .visible:
-            return true
+            if activeVisible < maxTotal - guaranteedPrefetchSlots {
+                return true
+            }
+            return prefetchQueue.isEmpty && activePrefetch == 0
         case .prefetch:
-            return activePrefetch < maxPrefetch && visibleStack.isEmpty
+            guard activePrefetch < maxPrefetch else { return false }
+            if activePrefetch < guaranteedPrefetchSlots {
+                return true
+            }
+            return visibleStack.isEmpty
         }
     }
 
@@ -129,7 +139,22 @@ actor PriorityDecodeLimiter {
 
     private func dispatchNextIfPossible() {
         while activeTotal < maxTotal {
-            if let vIdx = visibleStack.lastIndex(where: { !$0.isRaw || activeRaw < maxRaw }) {
+            let activeVisible = activeTotal - activePrefetch
+            if activeVisible < maxTotal - guaranteedPrefetchSlots,
+               let vIdx = visibleStack.lastIndex(where: { !$0.isRaw || activeRaw < maxRaw }) {
+                let nextVisible = visibleStack.remove(at: vIdx)
+                markAcquired(priority: .visible, isRaw: nextVisible.isRaw)
+                nextVisible.continuation.resume(
+                    returning: DecodeSlotLease(wasPrefetch: false, isRaw: nextVisible.isRaw)
+                )
+            } else if activePrefetch < guaranteedPrefetchSlots,
+                      let pIdx = prefetchQueue.firstIndex(where: { !$0.isRaw || activeRaw < maxRaw }) {
+                let nextPrefetch = prefetchQueue.remove(at: pIdx)
+                markAcquired(priority: .prefetch, isRaw: nextPrefetch.isRaw)
+                nextPrefetch.continuation.resume(
+                    returning: DecodeSlotLease(wasPrefetch: true, isRaw: nextPrefetch.isRaw)
+                )
+            } else if let vIdx = visibleStack.lastIndex(where: { !$0.isRaw || activeRaw < maxRaw }) {
                 let nextVisible = visibleStack.remove(at: vIdx)
                 markAcquired(priority: .visible, isRaw: nextVisible.isRaw)
                 nextVisible.continuation.resume(

@@ -32,6 +32,12 @@ public struct LightboxDetailView: View {
     @ViewState var hasLiveVideo: Bool = false
     @ViewState var endObserver: NSObjectProtocol?
     @ViewState var isHoveringCanvas: Bool = false
+    @ViewState var isHoveringTopEdge: Bool = false
+    @ViewState var isHoveringBottomEdge: Bool = false
+    @ViewState var stageHeight: CGFloat = 700
+    @ViewState var topHoverHideTask: Task<Void, Never>?
+    @ViewState var bottomHoverHideTask: Task<Void, Never>?
+    @ViewState var immersivePortalEntryAssetId: String? = nil
     @ViewState var liveTextAnalysis: ImageAnalysis?
     @ViewState var liveTextCache: [String: ImageAnalysis] = [:]
     @ViewState var liveTextCacheOrder: [String] = []
@@ -62,49 +68,51 @@ public struct LightboxDetailView: View {
         self.onRequestClose = onRequestClose
     }
 
-    var currentIndex: Int {
-        store.assetIndexById[asset.assetId] ?? 0
-    }
-
-    var targetDetailPixels: Int {
-        store.preferences.lightboxQuality.maxPixelSize
-    }
+    var currentIndex: Int { store.assetIndexById[asset.assetId] ?? 0 }
+    var targetDetailPixels: Int { store.preferences.lightboxQuality.maxPixelSize }
 
     private var resolvedDisplayedImage: CGImage? {
         if loadedAssetId == asset.assetId {
-            if isLUTEnabled, activeLUT != nil, let restored = lutRestoredImage {
-                return restored
-            }
-            if let img = highResImage ?? previewImage {
-                return img
-            }
+            if isLUTEnabled, activeLUT != nil, let restored = lutRestoredImage { return restored }
+            if let img = highResImage ?? previewImage { return img }
         }
-        if let path = store.fastPreviewPath(for: asset.assetId) {
-            return ThumbnailCache.shared.cachedMemoryImage(for: path, maxPixelSize: targetDetailPixels, fallbackPixelSize: 512)
-                ?? ThumbnailCache.shared.cachedMemoryImage(for: path, maxPixelSize: 360)
-        }
-        return nil
+        guard let path = store.fastPreviewPath(for: asset.assetId) else { return nil }
+        return ThumbnailCache.shared.cachedMemoryImage(for: path, maxPixelSize: targetDetailPixels, fallbackPixelSize: 512)
+            ?? ThumbnailCache.shared.cachedMemoryImage(for: path, maxPixelSize: 360)
     }
 
     private var shouldHideChromeForZoom: Bool {
         isActivelyZooming || (store.preferences.hideChromeOnZoom && currentZoomScale > 1.05)
     }
 
-    private var showChrome: Bool {
-        !isImmersiveOverlay && !shouldHideChromeForZoom
+    private var showChrome: Bool { !isImmersiveOverlay && !shouldHideChromeForZoom }
+    private var showTopBar: Bool { !shouldHideChromeForZoom && (!isImmersiveOverlay || isHoveringTopEdge) }
+
+    private func setTopEdgeHover(_ hovering: Bool) {
+        topHoverHideTask?.cancel()
+        if hovering { isHoveringTopEdge = true; return }
+        topHoverHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(240))
+            if !Task.isCancelled { isHoveringTopEdge = false }
+        }
+    }
+
+    private func setBottomEdgeHover(_ hovering: Bool) {
+        bottomHoverHideTask?.cancel()
+        if hovering { isHoveringBottomEdge = true; return }
+        bottomHoverHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(240))
+            if !Task.isCancelled { isHoveringBottomEdge = false }
+        }
     }
 
     private var visibleFilmstripIndices: [Int] {
         guard !store.assets.isEmpty else { return [] }
-        let lo = max(0, currentIndex - 1)
-        let hi = min(store.assets.count - 1, currentIndex + 1)
-        return Array(lo...hi)
+        return Array(max(0, currentIndex - 1)...min(store.assets.count - 1, currentIndex + 1))
     }
 
     private func cachedImageForFilmstrip(asset item: AssetSummary) -> CGImage? {
-        if item.assetId == asset.assetId {
-            return resolvedDisplayedImage
-        }
+        if item.assetId == asset.assetId { return resolvedDisplayedImage }
         if let path = store.fastPreviewPath(for: item.assetId) {
             let primarySize = item.mediaKind == .video ? 512 : targetDetailPixels
             return ThumbnailCache.shared.cachedMemoryImage(for: path, maxPixelSize: primarySize, fallbackPixelSize: 512)
@@ -143,6 +151,7 @@ public struct LightboxDetailView: View {
                                 livePlayer: loadedAssetId == item.assetId ? livePlayer : nil,
                                 isPlayingLivePhoto: isPlayingLivePhoto,
                                 isImmersive: isImmersiveOverlay,
+                                shouldAnimateImmersiveEntrance: immersivePortalEntryAssetId == item.assetId,
                                 isSensitiveProtected: isSensitiveProtected,
                                 liveTextAnalysis: liveTextAnalysis,
                                 isLiveTextHighlighted: $isLiveTextHighlighted,
@@ -165,36 +174,36 @@ public struct LightboxDetailView: View {
                                     )
                                 },
                                 onZoomStateChange: { zoom, pinching in
-                                    if abs(currentZoomScale - zoom) > 0.01 {
-                                        currentZoomScale = zoom
-                                    }
-                                    if isActivelyZooming != pinching {
-                                        isActivelyZooming = pinching
-                                    }
+                                    if abs(currentZoomScale - zoom) > 0.01 { currentZoomScale = zoom }
+                                    if isActivelyZooming != pinching { isActivelyZooming = pinching }
                                 },
-                                onSingleTap: {
-                                    store.toggleImmersivePreview()
-                                }
+                                onSingleTap: { store.toggleImmersivePreview() }
                             )
                             .transition(.identity)
                         } else if let neighborImg = cachedImageForFilmstrip(asset: item) {
                             let neighborProtected = store.isSensitiveContentProtected(for: item, detail: nil)
-                            Image(decorative: neighborImg, scale: 1.0)
-                                .resizable()
-                                .scaledToFit()
-                                .blur(radius: neighborProtected ? 34 : 0)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .allowsHitTesting(false)
-                                .transition(.identity)
+                            Group {
+                                if isImmersiveOverlay && item.mediaKind != .video {
+                                    ImmersiveBorderlessPortalView(
+                                        assetId: item.assetId, cgImage: neighborImg, insetScale: 0.88, animateEntrance: false
+                                    )
+                                    .blur(radius: neighborProtected ? 34 : 0)
+                                } else {
+                                    Image(decorative: neighborImg, scale: 1.0)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .blur(radius: neighborProtected ? 34 : 0)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .allowsHitTesting(false)
+                            .transaction { $0.animation = nil }
+                            .transition(.identity)
                         } else {
-                            Color.clear
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .allowsHitTesting(false)
-                                .transition(.identity)
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false).transition(.identity)
                         }
                     }
                     .id(item.assetId)
-                    .transaction { $0.animation = nil }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .offset(x: CGFloat(idx) * slideStride)
                 }
@@ -224,29 +233,26 @@ public struct LightboxDetailView: View {
             }
 
             // 独立 Chrome 浮层容器：将显隐动画严格局限在控件层，绝不污染底层胶片带平推
+            let showZoomCapsule = asset.mediaKind != .video && !isSensitiveProtected && !isActivelyZooming
+                && (currentZoomScale > 1.02 || isHoveringBottomEdge)
             ZStack {
-                if showChrome {
+                if showTopBar {
                     VStack {
                         LightboxTopBar(
-                            store: store,
-                            asset: asset,
-                            currentIndex: currentIndex,
-                            totalCount: store.assets.count,
-                            hasLiveVideo: hasLiveVideo,
-                            isPlayingLivePhoto: isPlayingLivePhoto,
-                            isSystemFullScreen: isSystemFullScreen,
+                            store: store, asset: asset, currentIndex: currentIndex, totalCount: store.assets.count,
+                            hasLiveVideo: hasLiveVideo, isPlayingLivePhoto: isPlayingLivePhoto,
+                            isImmersivePreview: isImmersiveOverlay, isSystemFullScreen: isSystemFullScreen,
                             zoomScale: currentZoomScale,
                             canRehideSensitive: isSensitiveAsset && !isSensitiveProtected && store.preferences.enableSensitiveContentBlur,
                             canMarkPrivacySafe: privacyGuard?.suggestVault == true || isSensitiveAsset,
-                            activeLUT: activeLUT,
-                            isLUTEnabled: isLUTEnabled,
-                            detectedColorProfile: detectedColorProfile,
+                            activeLUT: activeLUT, isLUTEnabled: isLUTEnabled, detectedColorProfile: detectedColorProfile,
                             searchMatch: store.searchHighlightState.isOverlayVisible ? store.searchHighlightState.match(for: asset.assetId) : nil,
                             onClose: {
                                 stopAllPlayers()
                                 if let onRequestClose { onRequestClose() } else { store.closeLightbox() }
                             },
-                            onToggleImmersive: { store.toggleSystemFullscreenPreview() },
+                            onToggleImmersive: { store.toggleImmersivePreview() },
+                            onToggleFullscreen: { store.toggleSystemFullscreenPreview() },
                             onResetZoom: { store.dispatchLightboxZoom(.reset) },
                             onToggleLivePhoto: { toggleLivePhotoPlayback() },
                             onToggleLUT: { toggleGlobalLUTRestoreMode() },
@@ -258,32 +264,23 @@ public struct LightboxDetailView: View {
                             },
                             onSpacePressed: { handleSpaceAction() }
                         )
-                        .padding(.leading, 18 + leadingSafeInset)
-                        .padding(.trailing, 18)
-                        .padding(.top, 14)
+                        .onHover { if isImmersiveOverlay { setTopEdgeHover($0) } }
+                        .padding(.leading, 18 + leadingSafeInset).padding(.trailing, 18).padding(.top, 14)
 
                         Spacer()
                     }
                     .transition(.opacity)
                 } else {
                     LightboxHiddenShortcutBridge(
-                        canGoPrev: currentIndex > 0,
-                        canGoNext: currentIndex < store.assets.count - 1,
+                        canGoPrev: currentIndex > 0, canGoNext: currentIndex < store.assets.count - 1,
                         onEscape: { handleCloseOrExitEscape() },
                         onPrev: { performSlideNavigation(delta: -1) },
                         onNext: { performSlideNavigation(delta: 1) },
                         onSpace: handleSpaceAction
                     )
-
-                    if isSystemFullScreen && isImmersiveOverlay && isHoveringCanvas && !shouldHideChromeForZoom {
-                        LightboxImmersiveExitBar {
-                            store.toggleSystemFullscreenPreview()
-                        }
-                        .transition(.opacity)
-                    }
                 }
 
-                if currentZoomScale > 1.05 && !isActivelyZooming {
+                if showZoomCapsule {
                     VStack {
                         Spacer()
                         LightboxZoomCapsule(
@@ -293,6 +290,7 @@ public struct LightboxDetailView: View {
                             onZoomIn: { store.dispatchLightboxZoom(.zoomIn) },
                             onReset: { store.dispatchLightboxZoom(.reset) }
                         )
+                        .onHover { setBottomEdgeHover($0) }
                         .padding(.bottom, 22)
                     }
                     .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
@@ -300,10 +298,8 @@ public struct LightboxDetailView: View {
 
                 if showChrome && isHoveringCanvas {
                     LightboxDirectionalArrows(
-                        canGoPrev: currentIndex > 0,
-                        canGoNext: currentIndex < store.assets.count - 1,
-                        onPrev: { performSlideNavigation(delta: -1) },
-                        onNext: { performSlideNavigation(delta: 1) }
+                        canGoPrev: currentIndex > 0, canGoNext: currentIndex < store.assets.count - 1,
+                        onPrev: { performSlideNavigation(delta: -1) }, onNext: { performSlideNavigation(delta: 1) }
                     )
                     .transition(.opacity)
                 }
@@ -311,75 +307,66 @@ public struct LightboxDetailView: View {
                 if liveTextAnalysis != nil && !isPlayingLivePhoto && showChrome && asset.mediaKind != .video {
                     let ocrSearchHit = store.searchHighlightState.isOverlayVisible
                         && (store.searchHighlightState.match(for: asset.assetId)?.matchedBadges.contains(.ocrText) == true)
-                    VStack {
-                        Spacer()
-                        HStack {
-                            Spacer()
-                            Button {
-                                withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
-                                    isLiveTextHighlighted.toggle()
-                                }
-                            } label: {
-                                Image(systemName: "text.viewfinder")
-                                    .font(POTagsTheme.iconRegular)
-                                    .foregroundStyle(
-                                        ocrSearchHit
-                                            ? POTagsTheme.searchHighlightInk
-                                            : (isLiveTextHighlighted ? Color.accentColor : Color.primary)
-                                    )
-                                    .frame(width: 38, height: 38)
-                                    .background {
-                                        if ocrSearchHit {
-                                            Circle().fill(POTagsTheme.searchHighlightYellow)
-                                        }
-                                    }
-                            }
-                            .buttonStyle(FloatingGlassControlButtonStyle(isCircle: true, size: 38))
-                            .help(isLiveTextHighlighted ? "取消高亮图中文字" : "实况文本 · 高亮并选取图中文字")
-                            .padding(.trailing, 20)
-                            .padding(.bottom, 18)
+                    LightboxLiveTextFloatingButton(isHighlighted: isLiveTextHighlighted, isOCRSearchHit: ocrSearchHit) {
+                        withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
+                            isLiveTextHighlighted.toggle()
                         }
                     }
                     .transition(.opacity)
                 }
             }
+            .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: showTopBar)
+            .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: showZoomCapsule)
             .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: showChrome)
             .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: isHoveringCanvas)
             .animation(POTagsTheme.motion(POTagsTheme.springHover, reduceMotion: reduceMotion), value: liveTextAnalysis != nil)
             .animation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion), value: isSensitiveProtected)
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+            if h > 100 && abs(stageHeight - h) > 1 { stageHeight = h }
+        }
+        .onContinuousHover(coordinateSpace: .local) { phase in
+            switch phase {
+            case .active(let pt):
+                if !isHoveringCanvas { isHoveringCanvas = true }
+                if isImmersiveOverlay { setTopEdgeHover(pt.y <= 78) }
+                setBottomEdgeHover(stageHeight > 160 && pt.y >= stageHeight - 104)
+            case .ended:
+                isHoveringCanvas = false
+                setTopEdgeHover(false)
+                setBottomEdgeHover(false)
+            }
+        }
         .background(
             LightboxKeyboardMonitor(
-                onSpace: { handleSpaceAction() },
-                onLeft: { performSlideNavigation(delta: -1) },
-                onRight: { performSlideNavigation(delta: 1) },
-                onEscape: { handleCloseOrExitEscape() }
+                onSpace: { handleSpaceAction() }, onLeft: { performSlideNavigation(delta: -1) },
+                onRight: { performSlideNavigation(delta: 1) }, onEscape: { handleCloseOrExitEscape() }
             )
             .allowsHitTesting(false)
         )
         .onAppear {
             animatedPageIndex = CGFloat(currentIndex)
             hasInitializedPageIndex = true
+            immersivePortalEntryAssetId = isImmersiveOverlay ? asset.assetId : nil
+        }
+        .onChange(of: isImmersiveOverlay) { _, immersive in
+            immersivePortalEntryAssetId = immersive ? asset.assetId : nil
+            if !immersive { topHoverHideTask?.cancel(); isHoveringTopEdge = false }
         }
         .onChange(of: currentIndex) { _, nextIdx in
+            immersivePortalEntryAssetId = nil
             if !hasInitializedPageIndex {
-                animatedPageIndex = CGFloat(nextIdx)
-                hasInitializedPageIndex = true
+                animatedPageIndex = CGFloat(nextIdx); hasInitializedPageIndex = true
             } else {
                 withAnimation(POTagsTheme.motion(POTagsTheme.springPage, reduceMotion: reduceMotion)) {
                     animatedPageIndex = CGFloat(nextIdx)
                 }
             }
         }
-        .onChange(of: store.preferences.enableAutoLUTRestore) { _, enabled in
-            syncGlobalLUTRestoreMode(enabled)
-        }
-        .onHover { isHoveringCanvas = $0 }
-        .task(id: "\(asset.assetId)-\(asset.isOnline)-\(targetDetailPixels)") {
-            await loadMediaForCurrentAsset()
-        }
+        .onChange(of: store.preferences.enableAutoLUTRestore) { _, enabled in syncGlobalLUTRestoreMode(enabled) }
+        .task(id: "\(asset.assetId)-\(asset.isOnline)-\(targetDetailPixels)") { await loadMediaForCurrentAsset() }
         .onDisappear {
-            stopAllPlayers()
+            topHoverHideTask?.cancel(); bottomHoverHideTask?.cancel(); stopAllPlayers()
         }
     }
 

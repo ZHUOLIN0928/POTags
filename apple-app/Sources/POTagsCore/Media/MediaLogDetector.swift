@@ -15,30 +15,70 @@ public enum MediaLogDetector {
         public let detectedDeviceTokens: [String]
     }
 
+    public struct ColorDescriptionInfo: Sendable {
+        public let isLog: Bool
+        public let isHDR: Bool
+        public let logLabel: String?
+        public let colorSpaceLabel: String?
+
+        public init(isLog: Bool, isHDR: Bool, logLabel: String?, colorSpaceLabel: String?) {
+            self.isLog = isLog
+            self.isHDR = isHDR
+            self.logLabel = logLabel
+            self.colorSpaceLabel = colorSpaceLabel
+        }
+    }
+
     private static let explicitLogTokens: [(needle: String, label: String)] = [
+        ("apple log 2", "Apple Log 2"),
+        ("applelog2", "Apple Log 2"),
+        ("apple_log_2", "Apple Log 2"),
+        ("com.apple.prores.log2", "Apple ProRes Log 2"),
+        ("apple log", "Apple Log"),
+        ("applelog", "Apple Log"),
+        ("apple_log", "Apple Log"),
+        ("com.apple.prores.log", "Apple ProRes Log"),
         ("d-log m", "DJI D-Log M"),
         ("d-logm", "DJI D-Log M"),
         ("d_log_m", "DJI D-Log M"),
-        ("d-log", "DJI D-Log"),
         ("dlog_m", "DJI D-Log M"),
+        ("dlogm", "DJI D-Log M"),
+        ("d-log", "DJI D-Log"),
         ("dlog", "DJI D-Log"),
-        ("apple log", "Apple Log"),
-        ("applelog", "Apple Log"),
-        ("com.apple.prores.log", "Apple ProRes Log"),
         ("s-log3", "Sony S-Log3"),
         ("slog3", "Sony S-Log3"),
         ("s-log2", "Sony S-Log2"),
         ("slog2", "Sony S-Log2"),
+        ("s-gamut3", "Sony S-Gamut3"),
+        ("sgamut3", "Sony S-Gamut3"),
         ("f-log2", "Fujifilm F-Log2"),
         ("flog2", "Fujifilm F-Log2"),
         ("f-log", "Fujifilm F-Log"),
+        ("flog", "Fujifilm F-Log"),
         ("c-log3", "Canon C-Log3"),
         ("clog3", "Canon C-Log3"),
         ("c-log2", "Canon C-Log2"),
+        ("clog2", "Canon C-Log2"),
+        ("c-log", "Canon C-Log"),
+        ("clog", "Canon C-Log"),
         ("n-log", "Nikon N-Log"),
         ("nlog", "Nikon N-Log"),
         ("v-log", "Panasonic V-Log"),
-        ("vlog", "Panasonic V-Log")
+        ("vlog", "Panasonic V-Log"),
+        ("arri logc4", "ARRI LogC4"),
+        ("logc4", "ARRI LogC4"),
+        ("arri logc3", "ARRI LogC3"),
+        ("logc3", "ARRI LogC3"),
+        ("arri logc", "ARRI LogC"),
+        ("log-c", "ARRI LogC"),
+        ("logc", "ARRI LogC"),
+        ("red log3g10", "RED Log3G10"),
+        ("log3g10", "RED Log3G10"),
+        ("redwidegamut", "RED Log3G10")
+    ]
+
+    private static let boundaryGuardedTokens: Set<String> = [
+        "vlog", "dlog", "nlog", "clog", "clog2", "clog3", "flog", "logc", "c-log"
     ]
 
     private static let deviceTokens: [String] = [
@@ -46,12 +86,14 @@ public enum MediaLogDetector {
         "osmopocket3", "osmo pocket 3", "pp-101", "pocket 3", "pocket3",
         "osmoaction5", "osmo action 5", "action 5", "action5",
         "osmoaction4", "osmo action 4", "action 4", "action4",
+        "mavic 4", "mavic 3", "air 3", "inspire 3", "ronin 4d",
         "iphone 17 pro", "iphone 16 pro", "iphone 15 pro",
-        "fx30", "fx3", "a7s", "a7m4", "zve1",
-        "x-h2", "x-t5", "gfx100",
-        "eos r5", "eos r6", "c70",
+        "fx30", "fx3", "fx6", "fx9", "a7s", "a7m4", "a7rv", "zv-e1", "zve1",
+        "x-h2s", "x-h2", "x-t5", "x-s20", "gfx100",
+        "eos r5c", "eos r5", "eos r6", "r5c", "c70", "c80", "c400",
         "nikon z8", "nikon z9", "z6iii",
-        "lumix", "gh6", "gh7", "s5ii"
+        "lumix", "gh6", "gh7", "s5iix", "s5ii",
+        "alexa", "amira", "v-raptor", "komodo"
     ]
 
     /// 扫描容器头尾 256KB 的可见 ASCII 字符串，捕获 AVFoundation 未暴露的私有 Log/设备原子
@@ -123,12 +165,70 @@ public enum MediaLogDetector {
 
     private static func matchesLogToken(lower: String, needle: String) -> Bool {
         guard lower.contains(needle) else { return false }
-        // 避免 "catalog" / "dialog" / "blog" / "vlog" 误伤（如文件名或元数据含 "dialog" / "analog" / "lutcamera"）
-        if needle == "vlog" || needle == "dlog" || needle == "nlog" || needle == "clog3" {
+        // 避免 "catalog" / "dialog" / "analog" / "logic" / "vlogger" 误伤
+        if boundaryGuardedTokens.contains(needle) {
             let pattern = "(^|[^a-z0-9])\(NSRegularExpression.escapedPattern(for: needle))([^a-z0-9]|$)"
             return lower.range(of: pattern, options: .regularExpression) != nil
         }
         return true
+    }
+
+    /// 规范化 CoreMedia / ImageIO 色彩传递函数与色域原色（识别 Apple Log/Log 2、HDR HLG/PQ、Rec.2020 等）
+    public static func classifyColorDescription(
+        transferFunction: String?,
+        colorPrimaries: String?,
+        ycbcrMatrix: String?
+    ) -> ColorDescriptionInfo {
+        let tf = transferFunction?.lowercased() ?? ""
+        let pr = colorPrimaries?.lowercased() ?? ""
+        let mx = ycbcrMatrix?.lowercased() ?? ""
+
+        let logLabel: String? = {
+            if tf.contains("applelog2") || tf.contains("apple_log_2") || tf.contains("apple log 2") { return "Apple Log 2" }
+            if tf.contains("applelog") || tf.contains("apple_log") || tf.contains("apple log") { return "Apple Log" }
+            if tf.contains("logc4") { return "ARRI LogC4" }
+            if tf.contains("logc") || tf.contains("log-c") { return "ARRI LogC" }
+            if tf.contains("log3g10") { return "RED Log3G10" }
+            if tf.contains("slog3") || tf.contains("s-log3") { return "Sony S-Log3" }
+            if tf.contains("slog2") || tf.contains("s-log2") { return "Sony S-Log2" }
+            if tf.contains("clog3") || tf.contains("c-log3") { return "Canon C-Log3" }
+            if tf.contains("clog2") || tf.contains("c-log2") { return "Canon C-Log2" }
+            if tf.contains("flog2") || tf.contains("f-log2") { return "Fujifilm F-Log2" }
+            if tf.contains("flog") || tf.contains("f-log") { return "Fujifilm F-Log" }
+            if tf.contains("nlog") || tf.contains("n-log") { return "Nikon N-Log" }
+            if tf.contains("vlog") || tf.contains("v-log") { return "Panasonic V-Log" }
+            if tf.contains("dlog") || tf.contains("d-log") { return "DJI D-Log" }
+            if tf.contains("log") || tf.contains("linear") { return "Log 色彩曲线" }
+            return nil
+        }()
+
+        let isHLG = tf.contains("hlg") || tf.contains("2100_hlg") || tf.contains("arib_std_b67")
+        let isPQ = tf.contains("2084") || tf.contains("pq")
+        let isHDR = isHLG || isPQ
+
+        let primariesLabel: String? = {
+            if pr.contains("2020") || mx.contains("2020") { return "Rec.2020" }
+            if pr.contains("p3") { return "Display P3" }
+            if pr.contains("709") || mx.contains("709") { return "Rec.709" }
+            if pr.contains("srgb") { return "sRGB" }
+            return nil
+        }()
+
+        let colorSpaceLabel: String? = {
+            if let logLabel {
+                return primariesLabel != nil ? "\(logLabel) (\(primariesLabel!))" : logLabel
+            }
+            if isHLG { return primariesLabel != nil ? "\(primariesLabel!) · HLG" : "HLG HDR" }
+            if isPQ { return primariesLabel != nil ? "\(primariesLabel!) · PQ" : "PQ HDR" }
+            return primariesLabel
+        }()
+
+        return ColorDescriptionInfo(
+            isLog: logLabel != nil,
+            isHDR: isHDR,
+            logLabel: logLabel,
+            colorSpaceLabel: colorSpaceLabel
+        )
     }
 
     private static func extractPrintableASCIIRuns(from data: Data, minLength: Int, maxLength: Int) -> [String] {
@@ -160,7 +260,7 @@ public enum MediaLogDetector {
     /// 2. 高光柔和滚降未顶格 (`p98 <= 0.91`)；
     /// 3. 整体动态反差收窄 (`p95 - p05 <= 0.58`)；
     /// 4. 宽色域未还原前饱和度偏低 (`meanSaturation <= 0.24`)。
-    public static func analyzePixelLogFlatness(cgImage: CGImage) -> Bool {
+    public static func analyzePixelLogFlatness(cgImage: CGImage, gentle: Bool = false) -> Bool {
         let size = 64
         var pixels = [UInt8](repeating: 0, count: size * size * 4)
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
@@ -207,6 +307,9 @@ public enum MediaLogDetector {
         let p98 = luminances[Int(Float(count - 1) * 0.98)]
         let meanSat = satSum / Float(validCount)
 
+        if gentle {
+            return p02 >= 0.045 && p98 <= 0.93 && (p95 - p05) <= 0.62 && meanSat <= 0.28
+        }
         return p02 >= 0.055 && p98 <= 0.91 && (p95 - p05) <= 0.58 && meanSat <= 0.24
     }
 

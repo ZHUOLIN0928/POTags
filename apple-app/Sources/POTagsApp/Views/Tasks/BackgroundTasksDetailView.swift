@@ -3,7 +3,7 @@ import POTagsCore
 
 public enum TaskStatusFilter: String, CaseIterable, Identifiable {
     case all = "全部"
-    case active = "队列"
+    case active = "进行中"
     case attention = "需重试"
     case completed = "已完成"
 
@@ -11,8 +11,8 @@ public enum TaskStatusFilter: String, CaseIterable, Identifiable {
 }
 
 /// 后台活动完整详情视图：
-/// - 顶栏采用真正的 `ProgressiveTopEdgeBlur` 渐进模糊底衬，滚动进度条绝不穿透文字；
-/// - 启用浮动 `.overlay` 滚动条（零右侧白槽）；同心圆角卡片与大气按钮比例。
+/// - 顶栏采用渐进模糊底衬，主视口先展示合并总进度；
+/// - 默认隐藏全库重算类维护按钮，仅在存在失败项时提供重试入口，全库维护收纳于次级 `...` 菜单。
 public struct BackgroundTasksDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -52,6 +52,9 @@ public struct BackgroundTasksDetailView: View {
 
     public var body: some View {
         let status = store.jobsState.status
+        let stale = store.jobsState.statusUnavailable
+        let summary = status.mergedSummary(statusUnavailable: stale)
+
         ZStack(alignment: .top) {
             POTagsTheme.canvas(for: colorScheme)
                 .ignoresSafeArea()
@@ -62,20 +65,15 @@ public struct BackgroundTasksDetailView: View {
                         HStack(spacing: 12) {
                             statusFilterBar
                             Spacer()
-                            semanticReanalyzeMenu
                             policyPicker
                         }
                         VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                statusFilterBar
-                                Spacer()
-                                semanticReanalyzeMenu
-                            }
+                            statusFilterBar
                             policyPicker
                         }
                     }
 
-                    if store.jobsState.statusUnavailable {
+                    if stale {
                         HStack {
                             Label("暂时无法更新全部任务状态", systemImage: "exclamationmark.triangle")
                             Spacer()
@@ -86,7 +84,7 @@ public struct BackgroundTasksDetailView: View {
                         .font(POTagsTheme.fontFootnote)
                     } else if store.videoCount > 0, store.dataSourceMode != .goldenFixtures,
                               !status.jobs.contains(where: { $0.jobType == "video_timeline" }) {
-                        Label("引擎未单独报告视频时间轴进度", systemImage: "info.circle")
+                        Label("暂未获取视频分析进度", systemImage: "info.circle")
                             .font(POTagsTheme.fontFootnote)
                             .foregroundStyle(.secondary)
                     }
@@ -94,7 +92,7 @@ public struct BackgroundTasksDetailView: View {
                     if let budget = status.resourceBudget {
                         DisclosureGroup {
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), alignment: .leading)], spacing: 14) {
-                                budgetMetric(title: "引擎内存", value: "\(budget.memoryFootprintMb) MB")
+                                budgetMetric(title: "占用内存", value: "\(budget.memoryFootprintMb) MB")
                                 if let cpu = budget.cpuUsagePct {
                                     budgetMetric(title: "系统 CPU", value: "\(Int(cpu.rounded()))%")
                                 }
@@ -103,7 +101,7 @@ public struct BackgroundTasksDetailView: View {
                                 }
                                 budgetMetric(title: "供电状态", value: budget.onAcPower ? "外接电源" : "电池节能")
                                 budgetMetric(
-                                    title: "调度状态",
+                                    title: "运行模式",
                                     value: status.globalPolicy == .auto
                                         ? (budget.autoTierLabel ?? "智能均衡")
                                         : status.globalPolicy.shortLabel
@@ -153,22 +151,24 @@ public struct BackgroundTasksDetailView: View {
             .nativeSoftTopEdgeBlur()
             .forceOverlayScrollbars()
 
-            // True Progressive Top Edge Blur + Drag Guard + Floating Header
             ZStack(alignment: .top) {
                 ProgressiveTopEdgeBlur(height: 92)
                 TopBarWindowDragGuard().frame(height: 68)
 
-                HStack {
+                HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("后台活动")
                             .font(POTagsTheme.fontTitle2)
                             .tracking(-0.4)
-                        Text(store.jobsState.statusUnavailable ? "状态未更新" : status.activeSummary)
+                        Text(summary.headline)
                             .font(POTagsTheme.fontFootnote)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+
+                    maintenanceOverflowMenu
+
                     Button {
                         store.returnFromBackgroundTasks()
                     } label: {
@@ -184,6 +184,18 @@ public struct BackgroundTasksDetailView: View {
                 .padding(.top, 14)
             }
         }
+        .confirmationDialog("重新分析全部照片？", isPresented: $confirmLibraryRerun) {
+            Button("重新分析全部", role: .destructive) {
+                let scope = libraryRerunScope
+                Task {
+                    guard scope == store.jobScope else { return }
+                    await store.reanalyzeSemanticIndex(forceAll: true)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将重新理解全库照片内容，不会修改原片。")
+        }
     }
 
     private var policyPicker: some View {
@@ -193,46 +205,32 @@ public struct BackgroundTasksDetailView: View {
         .frame(width: 312)
     }
 
-    private var semanticReanalyzeMenu: some View {
+    private var maintenanceOverflowMenu: some View {
         Menu {
             Button {
                 Task { await store.reanalyzeSemanticIndex(forceAll: false) }
             } label: {
-                Label("仅补做缺失与失败项", systemImage: "arrow.triangle.2.circlepath")
+                Label("补充未完成的照片", systemImage: "arrow.triangle.2.circlepath")
             }
             Button {
                 libraryRerunScope = store.jobScope
                 confirmLibraryRerun = true
             } label: {
-                Label("重新识别全库", systemImage: "sparkles")
+                Label("重新分析全部照片…", systemImage: "sparkles")
             }
         } label: {
-            Label("重新语义识别", systemImage: "sparkles")
-                .font(POTagsTheme.fontFootnoteMedium)
+            Image(systemName: "ellipsis.circle")
+                .font(POTagsTheme.iconLarge)
+                .frame(width: 40, height: 40)
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .fixedSize()
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(
-            Capsule(style: .continuous)
-                .fill(POTagsTheme.elevatedSurface(for: colorScheme))
-        )
-        .help("手动补跑缺失项，或清空旧向量后重新识别全库")
+        .nativeLiquidGlassCapsule(interactive: true, clear: false)
+        .help("更多维护选项")
+        .accessibilityLabel("更多维护选项")
         .disabled(store.jobsState.statusUnavailable || store.dataSourceMode == .goldenFixtures
                   || store.jobsState.status.globalPolicy == .paused)
-        .confirmationDialog("重新识别整个图库？", isPresented: $confirmLibraryRerun) {
-            Button("重新识别全库", role: .destructive) {
-                let scope = libraryRerunScope
-                Task {
-                    guard scope == store.jobScope else { return }
-                    await store.reanalyzeSemanticIndex(forceAll: true)
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("已有语义向量将被清空并重建，不会修改原片。")
-        }
     }
 
     private var statusFilterBar: some View {
@@ -295,6 +293,7 @@ public struct BackgroundTasksDetailView: View {
 
     private func jobRow(_ job: BackgroundJob) -> some View {
         let done = job.isFinishedSuccessfully
+        let detailText = job.displayDetailLabel
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 if done {
@@ -308,7 +307,7 @@ public struct BackgroundTasksDetailView: View {
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Text(job.title)
+                        Text(job.displayTitle)
                             .font(POTagsTheme.fontBodyStrong)
                         Text(job.requiresUrgentRetryAlert ? "需重试" : (job.isMinorSkippedCompletion ? "跳过 \(job.failedItems) 项" : job.status.displayName))
                             .font(POTagsTheme.fontMicro)
@@ -317,8 +316,8 @@ public struct BackgroundTasksDetailView: View {
                             .padding(.vertical, 3)
                             .background(Capsule(style: .continuous).fill(POTagsTheme.elevatedSurface(for: colorScheme)))
                     }
-                    if !job.currentItemLabel.isEmpty {
-                        Text(job.currentItemLabel)
+                    if !detailText.isEmpty {
+                        Text(detailText)
                             .font(POTagsTheme.fontFootnote)
                             .foregroundStyle(POTagsTheme.secondaryText(for: colorScheme))
                             .lineLimit(1)
@@ -338,7 +337,7 @@ public struct BackgroundTasksDetailView: View {
             if !done {
                 ProgressView(value: job.progress)
                     .progressViewStyle(.linear)
-                    .accessibilityLabel("\(job.title)进度")
+                    .accessibilityLabel("\(job.displayTitle)进度")
                     .accessibilityValue(job.spokenProgress)
                     .tint(progressTintColor(for: job))
             }

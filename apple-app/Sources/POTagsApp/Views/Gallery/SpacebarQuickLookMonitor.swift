@@ -323,6 +323,7 @@ struct HeroTransitionOverlayView: View {
                     .offset(x: clipRect.origin.x, y: clipRect.origin.y)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .opacity(heroState.overlayOpacity)
             .ignoresSafeArea()
             .allowsHitTesting(false)
         }

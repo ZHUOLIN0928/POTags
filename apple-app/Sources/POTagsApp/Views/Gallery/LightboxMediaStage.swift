@@ -16,6 +16,7 @@ struct LightboxMediaStage: View {
     let livePlayer: AVPlayer?
     let isPlayingLivePhoto: Bool
     let isImmersive: Bool
+    let shouldAnimateImmersiveEntrance: Bool
     let isSensitiveProtected: Bool
     let liveTextAnalysis: ImageAnalysis?
     @Binding var isLiveTextHighlighted: Bool
@@ -80,43 +81,60 @@ struct LightboxMediaStage: View {
                     onTapCanvas: onSingleTap
                 )
             } else if let img = displayedImage {
-                let useImmersivePortal = isImmersive && asset.mediaKind != .video && !isPlayingLivePhoto && !isZoomedIn && !isLiveTextLocked
-                let showLiveTextLayer = !useImmersivePortal && liveTextAnalysis != nil && !isPlayingLivePhoto && !isPinching && !isZoomedIn
+                let isStillImmersivePortal = isImmersive && asset.mediaKind != .video && !isPlayingLivePhoto && !isLiveTextLocked
+                let currentVisualScale = visualScale(for: effectiveZoom, immersivePortal: isStillImmersivePortal)
+                let portalScale = currentVisualScale / 0.88
+                let portalOpacity = isStillImmersivePortal
+                    ? Double(1.0 - smoothstep((effectiveZoom - 1.06) / 0.28))
+                    : 0.0
+                let sharpImageOpacity = isStillImmersivePortal
+                    ? Double(smoothstep((effectiveZoom - 1.005) / 0.10))
+                    : 1.0
+                let showLiveTextLayer = !isStillImmersivePortal && liveTextAnalysis != nil && !isPlayingLivePhoto && !isPinching && !isZoomedIn
                 ZStack {
-                    if useImmersivePortal {
-                        // Continuous C-infinity native Metal optical portal (still photos in immersive mode only)
-                        ImmersiveBorderlessPortalView(assetId: asset.assetId, cgImage: img)
-                            .blur(radius: isSensitiveProtected ? 34 : 0)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .transition(.opacity)
-                    } else {
-                        // 常驻纯 GPU Image 承载层：双击 1× ↔ 2.5× 与双指捏合始终连续插值，绝不因切换视图身份导致跳变
-                        Image(decorative: img, scale: 1.0)
-                            .resizable()
-                            .scaledToFit()
-                            .blur(radius: isSensitiveProtected ? 34 : 0)
-                            .scaleEffect(effectiveZoom)
-                            .offset(effectiveOffset)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if isStillImmersivePortal {
+                        // Continuous C-infinity native Metal optical portal: stays mounted across zoom (zero 1.02× jump!)
+                        ImmersiveBorderlessPortalView(
+                            assetId: asset.assetId,
+                            cgImage: img,
+                            insetScale: 0.88,
+                            animateEntrance: shouldAnimateImmersiveEntrance
+                        )
+                        .blur(radius: isSensitiveProtected ? 34 : 0)
+                        .scaleEffect(portalScale)
+                        .offset(effectiveOffset)
+                        .opacity(portalOpacity)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .transition(.opacity)
+                    }
 
-                        if let analysis = liveTextAnalysis {
-                            NativeVisionKitLiveTextView(
-                                cgImage: img,
-                                analysis: analysis,
-                                isTextHighlighted: $isLiveTextHighlighted,
-                                onLockPhotoChanged: { locked in
-                                    isLiveTextLocked = locked
-                                }
-                            )
-                            .blur(radius: isSensitiveProtected ? 34 : 0)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .opacity(showLiveTextLayer ? 1 : 0)
-                            .allowsHitTesting(showLiveTextLayer)
-                        }
+                    // 常驻纯 GPU Image 承载层：始终与 Metal 视口保持同一几何缩放因子，平滑接管高倍率缩放无跳变
+                    Image(decorative: img, scale: 1.0)
+                        .resizable()
+                        .scaledToFit()
+                        .blur(radius: isSensitiveProtected ? 34 : 0)
+                        .scaleEffect(currentVisualScale)
+                        .offset(effectiveOffset)
+                        .opacity(sharpImageOpacity)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if !isStillImmersivePortal, let analysis = liveTextAnalysis {
+                        NativeVisionKitLiveTextView(
+                            cgImage: img,
+                            analysis: analysis,
+                            isTextHighlighted: $isLiveTextHighlighted,
+                            onLockPhotoChanged: { locked in
+                                isLiveTextLocked = locked
+                            }
+                        )
+                        .blur(radius: isSensitiveProtected ? 34 : 0)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .opacity(showLiveTextLayer ? 1 : 0)
+                        .allowsHitTesting(showLiveTextLayer)
                     }
 
                     // Apple Photos 风格搜索命中黄色高亮层（GeometryReader 自适应尺寸，绝不反向撑爆父容器）
-                    if !useImmersivePortal,
+                    if !isStillImmersivePortal,
                        isSearchHighlightVisible,
                        let match = searchMatch,
                        (!match.matchedTextBlocks.isEmpty || !match.matchedFaces.isEmpty || !match.matchedObjects.isEmpty),
@@ -143,16 +161,11 @@ struct LightboxMediaStage: View {
                             .transition(.opacity)
                     }
 
-                    // 底部居中搜索命中黄色提示胶囊（可点击显隐高亮框）
                     if let match = searchMatch, match.hasVisualHighlights, !isImmersive && !isZoomedIn {
                         VStack {
                             Spacer()
-                            SearchHighlightStatusPill(
-                                match: match,
-                                isVisible: isSearchHighlightVisible,
-                                onToggle: onToggleSearchHighlight
-                            )
-                            .padding(.bottom, 24)
+                            SearchHighlightStatusPill(match: match, isVisible: isSearchHighlightVisible, onToggle: onToggleSearchHighlight)
+                                .padding(.bottom, 24)
                         }
                         .transition(.opacity)
                     }
@@ -161,14 +174,11 @@ struct LightboxMediaStage: View {
                         VStack {
                             Spacer()
                             HStack(spacing: 6) {
-                                Image(systemName: "externaldrive.badge.minus")
-                                    .font(POTagsTheme.iconSmall)
-                                Text("原片离线")
-                                    .font(POTagsTheme.fontFootnoteMedium)
+                                Image(systemName: "externaldrive.badge.minus").font(POTagsTheme.iconSmall)
+                                Text("原片离线").font(POTagsTheme.fontFootnoteMedium)
                             }
                             .foregroundStyle(Color.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
+                            .padding(.horizontal, 14).padding(.vertical, 7)
                             .background(Capsule(style: .continuous).fill(Color.black.opacity(0.62)))
                             .padding(.bottom, 18)
                         }
@@ -215,8 +225,19 @@ struct LightboxMediaStage: View {
         }
     }
 
+    private func smoothstep(_ t: CGFloat) -> CGFloat {
+        let x = max(0, min(1, t))
+        return x * x * (3 - 2 * x)
+    }
+
+    private func visualScale(for zoom: CGFloat, immersivePortal: Bool) -> CGFloat {
+        guard immersivePortal else { return zoom }
+        let inset: CGFloat = 0.88 + 0.12 * smoothstep((zoom - 1.0) / 0.35)
+        return inset * zoom
+    }
+
     private func reportZoomState(_ zoom: CGFloat, pinching: Bool, force: Bool = false) {
-        guard force || pinching != lastReportedPinching || abs(zoom - lastReportedZoom) >= 0.06 else { return }
+        guard force || pinching != lastReportedPinching || abs(zoom - lastReportedZoom) >= 0.015 else { return }
         lastReportedZoom = zoom
         lastReportedPinching = pinching
         onZoomStateChange(zoom, pinching)
@@ -279,8 +300,10 @@ struct LightboxMediaStage: View {
 
     private func clampedOffset(_ proposed: CGSize, for zoom: CGFloat) -> CGSize {
         let fitted = fittedImageSize
-        let maxX = max(0, (fitted.width * zoom - stageSize.width) * 0.5)
-        let maxY = max(0, (fitted.height * zoom - stageSize.height) * 0.5)
+        let isStillPortal = isImmersive && asset.mediaKind != .video && !isPlayingLivePhoto && !isLiveTextLocked
+        let effScale = visualScale(for: zoom, immersivePortal: isStillPortal)
+        let maxX = max(0, (fitted.width * effScale - stageSize.width) * 0.5)
+        let maxY = max(0, (fitted.height * effScale - stageSize.height) * 0.5)
         return CGSize(
             width: max(-maxX, min(maxX, proposed.width)),
             height: max(-maxY, min(maxY, proposed.height))
@@ -296,10 +319,10 @@ struct LightboxMediaStage: View {
             animate = true
         case .zoomOut:
             let reduced = baseZoomScale / 1.45
-            target = reduced < 1.12 ? 1.0 : reduced
+            target = reduced < 1.10 ? 1.0 : reduced
             animate = true
         case .setScale(let requested):
-            target = requested < 1.06 ? 1.0 : max(1.0, min(8.0, requested))
+            target = requested < 1.03 ? 1.0 : max(1.0, min(8.0, requested))
             animate = false
         case .reset:
             target = 1.0
@@ -322,18 +345,10 @@ struct LightboxMediaStage: View {
         reportZoomState(target, pinching: false, force: true)
     }
 
-    private func resetZoom() {
-        applyZoomCommand(.reset)
-    }
-
     private func toggleDoubleClickZoom() {
         let target: CGFloat = isZoomedIn ? 1.0 : 2.5
         withAnimation(POTagsTheme.motion(POTagsTheme.springSelect, reduceMotion: reduceMotion)) {
-            baseZoomScale = target
-            pinchFactor = 1.0
-            isPinching = false
-            dragDelta = .zero
-            baseOffset = .zero
+            baseZoomScale = target; pinchFactor = 1.0; isPinching = false; dragDelta = .zero; baseOffset = .zero
         }
         reportZoomState(target, pinching: false, force: true)
     }
@@ -342,39 +357,25 @@ struct LightboxMediaStage: View {
 /// 纯 AVPlayerLayer 承载实况照片视频（透明背景、无控件干扰、零 Metal drawingGroup 冲突）
 private struct LivePhotoVideoLayerView: NSViewRepresentable {
     let player: AVPlayer
-
     func makeNSView(context: Context) -> PlayerLayerHostView {
-        let view = PlayerLayerHostView()
-        view.playerLayer.player = player
-        return view
+        let view = PlayerLayerHostView(); view.playerLayer.player = player; return view
     }
-
     func updateNSView(_ nsView: PlayerLayerHostView, context: Context) {
-        if nsView.playerLayer.player !== player {
-            nsView.playerLayer.player = player
-        }
+        if nsView.playerLayer.player !== player { nsView.playerLayer.player = player }
     }
-
     final class PlayerLayerHostView: NSView {
         let playerLayer = AVPlayerLayer()
-
         override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)
-            wantsLayer = true
-            layer?.backgroundColor = NSColor.clear.cgColor
-            playerLayer.videoGravity = .resizeAspect
-            playerLayer.backgroundColor = NSColor.clear.cgColor
+            wantsLayer = true; layer?.backgroundColor = NSColor.clear.cgColor
+            playerLayer.videoGravity = .resizeAspect; playerLayer.backgroundColor = NSColor.clear.cgColor
             layer?.addSublayer(playerLayer)
         }
-
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
         override func layout() {
             super.layout()
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            playerLayer.frame = bounds
-            CATransaction.commit()
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            playerLayer.frame = bounds; CATransaction.commit()
         }
     }
 }
